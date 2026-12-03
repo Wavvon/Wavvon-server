@@ -10,6 +10,7 @@ mod wire;
 use anyhow::{Context, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs;
@@ -81,9 +82,17 @@ pub struct Identity {
     pub security_level: u32,
 }
 
+/// A fresh Ed25519 key from the OS RNG. ed25519-dalek 3 takes a rand_core 0.10
+/// RNG; filling the seed ourselves keeps the rest of the workspace on rand 0.8.
+pub fn random_signing_key() -> SigningKey {
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *seed);
+    SigningKey::from_bytes(&seed)
+}
+
 impl Identity {
     pub fn generate() -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = random_signing_key();
         Self {
             signing_key,
             security_nonce: 0,
