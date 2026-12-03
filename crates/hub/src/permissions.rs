@@ -101,6 +101,9 @@ permission_catalogue! {
     /// moderation power, so an event host can hold it on one room without
     /// being able to mute anyone.
     VOICE_STAGE => "voice.stage", HubAndChannel,
+    /// Taking a member out of a voice room without ending their membership:
+    /// they stay on the hub and may rejoin at once.
+    VOICE_KICK => "voice.kick", HubAndChannel,
 
     // ── Stickers ────────────────────────────────────────────────────────
     /// Packs and their stickers, including "add to a pack" from chat.

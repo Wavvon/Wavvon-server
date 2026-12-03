@@ -750,6 +750,11 @@ pub enum WsServerMessage {
     /// before forwarding this, so a client can refetch its channel list.
     #[serde(rename = "access_changed")]
     AccessChanged,
+    /// A moderator took this member out of `channel_id` (voice kick). The
+    /// connection leaves the room before forwarding this, so a client only
+    /// closes its call UI; the member stays on the hub and may rejoin.
+    #[serde(rename = "voice_kicked")]
+    VoiceKicked { channel_id: String },
     #[serde(rename = "message")]
     ChatMessage {
         channel_id: String,

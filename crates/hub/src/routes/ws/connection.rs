@@ -407,6 +407,16 @@ pub(super) async fn handle_socket(
                 if matches!(msg, WsServerMessage::AccessChanged) {
                     recheck_access(&mut cs, &state).await;
                 }
+                if let WsServerMessage::VoiceKicked { channel_id } = &msg {
+                    if cs.voice_channel.as_deref() == Some(channel_id.as_str()) {
+                        let _ = voice::handle_voice_leave(
+                            &mut cs,
+                            &state,
+                            WsClientMessage::VoiceLeave { channel_id: channel_id.clone() },
+                        )
+                        .await;
+                    }
+                }
                 let json = serde_json::to_string(&msg).unwrap();
                 if ws_tx.send(Message::Text(json.into())).await.is_err() {
                     break;

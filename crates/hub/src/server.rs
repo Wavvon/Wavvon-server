@@ -635,6 +635,10 @@ pub fn create_router_full(
             post(routes::moderation::pin_voice).delete(routes::moderation::unpin_voice),
         )
         .route(
+            "/channels/{channel_id}/voice-kick/{pubkey}",
+            post(routes::moderation::voice_kick),
+        )
+        .route(
             "/alliances",
             get(routes::alliances::list_alliances).post(routes::alliances::create_alliance),
         )
