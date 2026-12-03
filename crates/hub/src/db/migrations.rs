@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 20;
+pub const SCHEMA_VERSION: i32 = 21;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -486,6 +486,18 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             ] {
                 sqlx::query(ddl).execute(&mut *conn).await?;
             }
+        }
+        // Proof-of-work is paid once, at the door (#484). Every member outside
+        // the lobby has already passed it.
+        21 => {
+            sqlx::query(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS pow_cleared BOOLEAN NOT NULL DEFAULT FALSE",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query("UPDATE users SET pow_cleared = TRUE WHERE is_member AND lobby_status <> 'lobby'")
+                .execute(conn)
+                .await?;
         }
         _ => unreachable!("no schema step {version}"),
     }

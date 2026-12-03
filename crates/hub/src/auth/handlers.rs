@@ -314,6 +314,16 @@ pub async fn verify(
     .fetch_one(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    // Proof-of-work is the price of the door, paid once (#484): a member who
+    // passed it is not gated by a floor raised later. A member still confined
+    // to the lobby has not passed it.
+    let pow_cleared: bool = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT is_member AND pow_cleared FROM users WHERE public_key = $1), FALSE)",
+    )
+    .bind(&canonical_pubkey)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     let trusted_issuers = crate::routes::certs::load_trusted_issuers(&state).await;
     let trusted_types = crate::routes::certs::load_trusted_types(&state).await;
     let fast_lane_on = !trusted_issuers.is_empty() || !trusted_types.is_empty();
@@ -372,7 +382,7 @@ pub async fn verify(
     // harmless no-op here.
     let mut claimed_security_level: u32 = 0;
 
-    if min_level > 0 && !owner_exempt && !certified {
+    if min_level > 0 && !owner_exempt && !certified && !pow_cleared {
         let nonce = req.security_nonce.unwrap_or(0);
         let claimed_level = req.security_level.unwrap_or(0);
 
@@ -408,7 +418,7 @@ pub async fn verify(
     .and_then(|v| v.parse().ok())
     .unwrap_or(0);
 
-    if min_pow_level > 0 && !certified {
+    if min_pow_level > 0 && !certified && !pow_cleared {
         match &req.pow_proof {
             None => {
                 return Err((StatusCode::FORBIDDEN, "pow_required".to_string()));
@@ -703,7 +713,7 @@ pub async fn verify(
         "peer".to_string()
     } else if owner_exempt {
         "member".to_string()
-    } else if lobby_enabled && effective_pow_level < min_level {
+    } else if lobby_enabled && effective_pow_level < min_level && !pow_cleared {
         "lobby".to_string()
     } else {
         "member".to_string()
@@ -833,6 +843,15 @@ pub async fn verify(
             )
             .await?;
         }
+    }
+
+    // Through the door with a member session: the PoW floor is behind them.
+    if scope == "member" && !peer && !pow_cleared {
+        sqlx::query("UPDATE users SET pow_cleared = TRUE WHERE public_key = $1 AND is_member")
+            .bind(&canonical_pubkey)
+            .execute(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     }
 
     // Hub federation path: register the caller in the `peers` table so the
@@ -1063,7 +1082,7 @@ pub async fn admit_member(
     // used to stick, refusing them certs and alliance voice and skipping the
     // approval queue on a hub that has one.
     sqlx::query(
-        "UPDATE users SET is_member = TRUE,
+        "UPDATE users SET is_member = TRUE, pow_cleared = FALSE,
             approval_status = CASE
                 WHEN approval_status <> 'left' THEN approval_status
                 WHEN (SELECT value FROM hub_settings WHERE key = 'require_approval') = 'true'
