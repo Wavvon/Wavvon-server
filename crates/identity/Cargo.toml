@@ -1,6 +1,6 @@
 [package]
 name = "wavvon-identity"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Wavvon wire format: signed envelopes, signing bytes and the crypto they use"
@@ -16,7 +16,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 # ed25519-dalek — cryptographic signing for decentralized identity
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 
 # rand — random number generation (needed to create new keypairs)
 rand = "0.8"
@@ -46,7 +46,7 @@ hmac = "0.12"
 
 # x25519-dalek — X25519 Diffie-Hellman for E2E DM encryption.
 # Derived from the Ed25519 seed so no separate key storage is needed.
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 
 # aes-gcm — AES-256-GCM authenticated encryption for DM ciphertext.
 aes-gcm = "0.10"
@@ -54,7 +54,8 @@ aes-gcm = "0.10"
 # curve25519-dalek — low-level Curve25519 arithmetic (CompressedEdwardsY,
 # Montgomery conversion). Indirect dep via ed25519-dalek / x25519-dalek;
 # declared directly here so we can use the point-conversion API in ecies.rs.
-curve25519-dalek = "4"
+# 5.1 is the first release without RUSTSEC-2026-0620.
+curve25519-dalek = "5.1"
 
 [dev-dependencies]
 base64 = { workspace = true }
