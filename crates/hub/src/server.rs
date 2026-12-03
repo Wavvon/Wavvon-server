@@ -282,6 +282,16 @@ pub fn create_router_full(
             "/moderation/history/{pubkey}",
             get(routes::banlist::user_history),
         )
+        // Soft-flag matches, raised by the hub rather than asked one member at
+        // a time.
+        .route(
+            "/moderation/banlist-flags",
+            get(routes::banlist::list_flags),
+        )
+        .route(
+            "/moderation/banlist-flags/{id}/dismiss",
+            post(routes::banlist::dismiss_flag),
+        )
         .route(
             "/admin/banlist/overrides",
             get(routes::banlist::list_overrides).post(routes::banlist::add_override),

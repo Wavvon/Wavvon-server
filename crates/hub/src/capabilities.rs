@@ -176,6 +176,10 @@ pub const CAPABILITIES: &[&str] = &[
     // A message may carry `masquerade { name, avatar_url }`, shown instead
     // of the sender's own, with the real sender beside it (bridges, webhooks).
     "messages.masquerade",
+    // `GET /moderation/banlist-flags` and its dismiss route: the hub raises an
+    // item when a `soft-flag` ban-list source lists someone it admits, or a
+    // member a sync newly finds listed. A client shows the list only here.
+    "moderation.banlistflags",
     // The permission catalogue is served by the hub and no longer copied into
     // each client: GET /permissions lists every id with its scope, and
     // GET /users/{pubkey}/permissions/why explains one answer. A client that
