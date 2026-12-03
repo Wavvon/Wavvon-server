@@ -498,3 +498,77 @@ async fn revoking_read_reaches_an_open_socket() {
         "a revoked channel kept flowing: {leaked:?}"
     );
 }
+
+/// Moderates `member` while they sit in a voice room, then checks they are out
+/// of the room and that the same socket still answers.
+async fn moderated_in_voice(path: impl Fn(&str) -> String, body_key: &str) {
+    let (base, state, _guard) = start_hub().await;
+    let owner_token = authenticate_http(&base, &Identity::generate()).await;
+    let member = Identity::generate();
+    let member_token = authenticate_http(&base, &member).await;
+    let room = create_channel(&base, &owner_token, "room").await;
+
+    let (mut tx, mut rx) = connect_ws(&base, &member_token).await;
+    send_text(
+        &mut tx,
+        json!({ "type": "voice_join", "channel_id": room.id, "udp_port": 0 }),
+    )
+    .await;
+    let joined = next_frame_of(
+        &mut rx,
+        &["voice_joined", "error"],
+        std::time::Duration::from_secs(15),
+    )
+    .await
+    .expect("the hub answered neither way");
+    assert_eq!(joined["type"], "voice_joined", "{joined:?}");
+
+    let r = reqwest::Client::new()
+        .post(format!("{base}{}", path(&room.id)))
+        .bearer_auth(&owner_token)
+        .json(&json!({ body_key: member.public_key_hex(), "reason": "test" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+
+    let pk = member.public_key_hex();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let present = state
+            .voice_channels
+            .read()
+            .await
+            .get(&room.id)
+            .is_some_and(|p| p.contains_key(&pk));
+        if !present {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the member stayed in the voice room"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    send_text(&mut tx, json!({ "type": "ping", "nonce": 7 })).await;
+    let pong = next_frame_of(&mut rx, &["pong"], std::time::Duration::from_secs(5)).await;
+    assert!(pong.is_some(), "the member's socket was closed");
+}
+
+/// #490: a voice mute takes the member out of voice and nothing else. It used
+/// to close every socket of theirs, disconnecting them from the whole hub.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_voice_mute_leaves_the_socket_open() {
+    moderated_in_voice(|_| "/moderation/voice-mutes".into(), "target_public_key").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_voice_mute_leaves_the_socket_open() {
+    moderated_in_voice(|ch| format!("/channels/{ch}/voice-mutes"), "pubkey").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_ban_leaves_the_socket_open() {
+    moderated_in_voice(|ch| format!("/channels/{ch}/bans"), "pubkey").await;
+}
