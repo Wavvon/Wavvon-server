@@ -80,6 +80,9 @@ pub async fn tick(state: &AppState) -> anyhow::Result<()> {
            AND NOT EXISTS (
                SELECT 1 FROM cert_issuances ci
                WHERE ci.subject_pubkey = u.public_key
+                 -- A badge is a labelled cert, not a membership one: a member
+                 -- holding a badge was otherwise never issued theirs.
+                 AND ci.payload_json::jsonb ->> 'label' IS NULL
                  AND ci.standing = 'good'
                  AND ci.revoked_at IS NULL
                  AND ci.expires_at > $3

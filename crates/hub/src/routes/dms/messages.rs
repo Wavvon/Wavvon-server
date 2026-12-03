@@ -954,7 +954,7 @@ pub async fn receive_federated_dm(
 /// whose owner never named it — has no link here, and so no home hub list this
 /// hub can find. That is a limit of what the hub knows, not of the mirroring:
 /// it is the same condition under which a *sender's* hub declines to fan out.
-async fn master_of(state: &AppState, member: &str) -> Option<String> {
+pub(crate) async fn master_of(state: &AppState, member: &str) -> Option<String> {
     let from_users: Option<String> =
         sqlx::query_scalar("SELECT master_pubkey FROM users WHERE public_key = $1")
             .bind(member)

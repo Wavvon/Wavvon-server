@@ -167,6 +167,12 @@ pub const CAPABILITIES: &[&str] = &[
     // advertising only `list.cursor` would page an endpoint that ignores the
     // cursor and hand back the first page over and over.
     "list.cursor.lists",
+    // Leaving, a hub kick and a ban end membership the same way, and
+    // `GET /users/{pubkey}/profile` of a former member carries
+    // `former_member: true` with the name alone (plus `exit` for a caller who
+    // may kick or ban). On an older hub a kicked or banned member's profile
+    // was served whole, so a client shows "former member" only here.
+    "members.former",
     // A message may carry `masquerade { name, avatar_url }`, shown instead
     // of the sender's own, with the real sender beside it (bridges, webhooks).
     "messages.masquerade",

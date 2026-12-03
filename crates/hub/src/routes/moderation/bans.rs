@@ -13,44 +13,8 @@ use crate::routes::moderation_models::*;
 use crate::routes::paging::PageQuery;
 use crate::state::AppState;
 
+use super::exit::{end_membership, Exit};
 use super::models::{require_can_moderate, BanRow, MuteRow};
-
-/// Membership ends on kick/ban: clear `is_member` and strip the target's
-/// roles in one transaction (a banned key must not keep the everyone floor;
-/// /users hides non-members) and tell connected clients to
-/// refresh their member list. The users row is deliberately kept so old
-/// messages stay attributed.
-async fn end_membership(state: &AppState, target: &str) -> Result<(), (StatusCode, String)> {
-    let db_err = |e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
-    let mut tx = state.db.begin().await.map_err(db_err)?;
-    sqlx::query("UPDATE users SET is_member = FALSE WHERE public_key = $1")
-        .bind(target)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-    sqlx::query("DELETE FROM user_roles WHERE user_public_key = $1")
-        .bind(target)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-    tx.commit().await.map_err(db_err)?;
-    state.close_sessions_of(target).await;
-
-    // MemberOffline prompts clients to drop/grey the row now; the next
-    // /users refetch removes them entirely.
-    let ws_msg = crate::routes::chat_models::WsServerMessage::MemberOffline {
-        public_key: target.to_string(),
-    };
-    let json: std::sync::Arc<str> =
-        std::sync::Arc::from(serde_json::to_string(&ws_msg).unwrap().as_str());
-    let _ = state.chat_tx.send((
-        crate::routes::chat_models::ChatEvent::MemberOffline {
-            public_key: target.to_string(),
-        },
-        json,
-    ));
-    Ok(())
-}
 
 // --- Ban ---
 
@@ -129,19 +93,13 @@ pub async fn ban_user(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    // Delete their sessions so they're immediately logged out
-    sqlx::query("DELETE FROM sessions WHERE public_key = $1")
-        .bind(&req.target_public_key)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-    end_membership(&state, &req.target_public_key).await?;
-
-    // A ban withdraws what this hub vouched for: trusting hubs see the
-    // revocation on their next poll. A temporary ban too; automatic issuance
-    // gives back what still applies once it lifts.
-    crate::routes::certs::revoke_cert_for(&state, &req.target_public_key).await?;
+    end_membership(
+        &state,
+        &req.target_public_key,
+        Exit::Banned,
+        Some(&user.public_key),
+    )
+    .await?;
 
     tracing::info!(
         "Banned user: {}",
@@ -409,17 +367,15 @@ pub async fn kick_user(
     )
     .await?;
 
-    // Delete their sessions to force re-auth
-    sqlx::query("DELETE FROM sessions WHERE public_key = $1")
-        .bind(&req.target_public_key)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-    // Strip membership. On re-auth the target is treated as a brand-new
-    // joiner (initial roles reassigned; invite required on invite-only
-    // hubs) — exactly what "kick" should mean.
-    end_membership(&state, &req.target_public_key).await?;
+    // A hub kick is a ban that lasts no time: the same cleanup, no ban row.
+    // Coming back is a fresh join through the front door.
+    end_membership(
+        &state,
+        &req.target_public_key,
+        Exit::Kicked,
+        Some(&user.public_key),
+    )
+    .await?;
 
     tracing::info!(
         "Kicked user: {}",

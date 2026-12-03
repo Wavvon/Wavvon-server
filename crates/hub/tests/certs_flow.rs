@@ -845,7 +845,7 @@ async fn patch_accepts_the_shape_the_admin_ui_sends() {
 /// A ban withdraws what the hub vouched for: certificates and badges issued
 /// before it used to stay valid until they expired.
 #[tokio::test]
-async fn a_ban_revokes_the_members_certificates_and_badges() {
+async fn a_ban_revokes_the_membership_certificate_and_keeps_a_given_badge() {
     let (state, server) = setup().await;
     let owner = Identity::generate();
     let owner_token = do_auth(&server, &owner).await;
@@ -881,5 +881,16 @@ async fn a_ban_revokes_the_members_certificates_and_badges() {
         .await
         .assert_status(axum::http::StatusCode::CREATED);
 
-    assert_eq!(live().await, 0, "a temporary ban revokes too");
+    // A badge given by hand is kept for good (decisions.md, "Leaving a hub, by
+    // choice or not, leaves only the record behind"): only the membership
+    // certificate goes, a temporary ban included.
+    let kept: Vec<String> = sqlx::query_scalar(
+        "SELECT payload_json::jsonb ->> 'label' FROM cert_issuances
+         WHERE subject_pubkey = $1 AND revoked_at IS NULL",
+    )
+    .bind(&member_pk)
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(kept, vec!["Raid Leader".to_string()]);
 }

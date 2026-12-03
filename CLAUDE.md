@@ -314,6 +314,17 @@ them. `WAVVON_AUTH_RATE_BURST` / `WAVVON_AUTH_RATE_PER_SEC` exist for that;
 the defaults are unchanged. If you are debugging "the client keeps landing on
 the welcome screen", check for 429s before anything else.
 
+**Leaving, a hub kick and a ban end membership the same way.** All three go
+through `routes/moderation/exit.rs`: the name and what the person wrote stay,
+and so do badges kept for good. Everything else the hub held for them goes:
+profile, sessions, push subscriptions, DH key, group DM seats, RSVPs,
+programs, webhooks, home-hub services, the membership certificate and
+conditional badges. Only the event (`member.left`, `member.kicked`,
+`member.banned`) and the ban row differ. Something new that a member owns on
+the hub belongs in that cleanup too; a table left out of it outlives the
+membership silently. A *voice* kick is different: it only takes someone out
+of one room.
+
 **Recovery/attestation signing uses the identity key the hub knows the user by**
 (the roster pubkey), NOT a derived multi-device master key — contacts are
 designated and requests approved against hub-known pubkeys. The master key signs

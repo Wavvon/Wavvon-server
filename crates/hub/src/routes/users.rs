@@ -342,6 +342,94 @@ pub struct UserProfileResponse {
     /// `resolve_name_color`.
     #[serde(default)]
     pub name_color: Option<String>,
+    /// No longer a member (left, kicked or banned): every field but the name
+    /// is empty (decisions.md, "Leaving a hub, by choice or not, leaves only
+    /// the record behind").
+    pub former_member: bool,
+    /// How the membership ended. Only for a caller who may kick or ban.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit: Option<ExitRecord>,
+}
+
+#[derive(Serialize)]
+pub struct ExitRecord {
+    /// "left", "kicked" or "banned".
+    pub kind: String,
+    pub at: i64,
+    pub by: Option<String>,
+    /// The ban reason, while the ban stands.
+    pub reason: Option<String>,
+}
+
+/// The profile of someone who is no longer a member: their name, and for a
+/// moderator how it ended.
+async fn former_member_profile(
+    state: &AppState,
+    caller: &str,
+    pubkey: String,
+) -> Result<UserProfileResponse, (StatusCode, String)> {
+    let db_err = |e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
+    let (display_name, joined_at, kind, at, by): (
+        Option<String>,
+        i64,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT display_name, first_seen_at, exit_kind, exit_at, exit_by FROM users WHERE public_key = $1",
+    )
+    .bind(&pubkey)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err)?;
+
+    let perms = crate::permissions::user_permissions(&state.db, caller).await?;
+    let may_see = [
+        crate::permissions::MODERATION_KICK,
+        crate::permissions::MODERATION_BAN_TEMPORARY,
+        crate::permissions::MODERATION_BAN_PERMANENT,
+    ]
+    .iter()
+    .any(|p| perms.has(p));
+    let exit = match (kind, at) {
+        (Some(kind), Some(at)) if may_see => {
+            let reason: Option<String> =
+                sqlx::query_scalar("SELECT reason FROM bans WHERE target_public_key = $1")
+                    .bind(&pubkey)
+                    .fetch_optional(&state.db)
+                    .await
+                    .map_err(db_err)?
+                    .flatten();
+            Some(ExitRecord {
+                kind,
+                at,
+                by,
+                reason,
+            })
+        }
+        _ => None,
+    };
+
+    Ok(UserProfileResponse {
+        public_key: pubkey,
+        display_name,
+        avatar: None,
+        bio: None,
+        pronouns: None,
+        status_message: None,
+        activities: None,
+        accent_color: None,
+        cover: None,
+        show_hubs: false,
+        favorite_hubs: Vec::new(),
+        joined_at,
+        roles: Vec::new(),
+        badges: Vec::new(),
+        birthday: None,
+        name_color: None,
+        former_member: true,
+        exit,
+    })
 }
 
 /// GET /users/:pubkey/profile
@@ -350,6 +438,18 @@ pub async fn get_user_profile(
     user: AuthUser,
     Path(pubkey): Path<String>,
 ) -> Result<Json<UserProfileResponse>, (StatusCode, String)> {
+    let is_member: Option<bool> =
+        sqlx::query_scalar("SELECT is_member FROM users WHERE public_key = $1")
+            .bind(&pubkey)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if is_member == Some(false) {
+        return Ok(Json(
+            former_member_profile(&state, &user.public_key, pubkey).await?,
+        ));
+    }
+
     let row: Option<UserProfileRow> = sqlx::query_as(
         "SELECT display_name, avatar, first_seen_at, bio, pronouns, status_message, activities, accent_color, cover, favorite_hubs, show_hubs, birthday, name_color FROM users WHERE public_key = $1",
     )
@@ -478,6 +578,8 @@ pub async fn get_user_profile(
         badges: badge_summaries,
         birthday,
         name_color,
+        former_member: false,
+        exit: None,
     }))
 }
 
