@@ -611,6 +611,61 @@ pub async fn pin_voice(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// POST /channels/{channel_id}/voice-kick/{pubkey}
+///
+/// Takes a member out of one voice room. Needs `voice.kick` in this channel
+/// and a higher role than the member. Their sockets leave the room (WebRTC
+/// transport and screen share end with it) and get `voice_kicked`; nothing
+/// else changes, so they stay on the hub and may rejoin at once.
+pub async fn voice_kick(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path((channel_id, pubkey)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    perms.require(permissions::VOICE_KICK)?;
+    let target = permissions::user_permissions(&state.db, &pubkey).await?;
+    if target.max_priority >= perms.max_priority {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Cannot moderate a user with equal or higher priority".to_string(),
+        ));
+    }
+
+    let present = {
+        let vc = state.voice_channels.read().await;
+        vc.get(&channel_id)
+            .is_some_and(|participants| participants.contains_key(&pubkey))
+    };
+    if !present {
+        return Err((
+            StatusCode::CONFLICT,
+            "That member is not in this voice channel.".to_string(),
+        ));
+    }
+
+    state
+        .send_to_user(
+            &pubkey,
+            WsServerMessage::VoiceKicked {
+                channel_id: channel_id.clone(),
+            },
+        )
+        .await;
+
+    crate::apps::events::publish_hub_event(
+        &state,
+        "voice.kicked",
+        Some(&user.public_key),
+        Some(&pubkey),
+        Some(&channel_id),
+        serde_json::json!({}),
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// DELETE /channels/{channel_id}/voice-pins/{pubkey}
 ///
 /// Takes a member off the stage. Whoever holds `voice.stage` here may unpin

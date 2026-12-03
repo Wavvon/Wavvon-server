@@ -572,3 +572,86 @@ async fn a_channel_voice_mute_leaves_the_socket_open() {
 async fn a_channel_ban_leaves_the_socket_open() {
     moderated_in_voice(|ch| format!("/channels/{ch}/bans"), "pubkey").await;
 }
+
+/// #489: a voice kick takes the member out of one room and nothing else. The
+/// socket stays open, the member is told, and may rejoin at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_voice_kick_leaves_the_room_and_keeps_the_member() {
+    let (base, state, _guard) = start_hub().await;
+    let owner_token = authenticate_http(&base, &Identity::generate()).await;
+    let member = Identity::generate();
+    let pk = member.public_key_hex();
+    let member_token = authenticate_http(&base, &member).await;
+    let room = create_channel(&base, &owner_token, "room").await;
+    let client = reqwest::Client::new();
+    let kick_url = format!("{base}/channels/{}/voice-kick/{pk}", room.id);
+
+    let absent = client
+        .post(&kick_url)
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(absent, 409, "nobody in the room to kick");
+
+    let (mut tx, mut rx) = connect_ws(&base, &member_token).await;
+    let join = json!({ "type": "voice_join", "channel_id": room.id, "udp_port": 0 });
+    send_text(&mut tx, join.clone()).await;
+    let joined = next_frame_of(
+        &mut rx,
+        &["voice_joined", "error"],
+        std::time::Duration::from_secs(15),
+    )
+    .await
+    .expect("the hub answered neither way");
+    assert_eq!(joined["type"], "voice_joined", "{joined:?}");
+
+    let self_kick = client
+        .post(&kick_url)
+        .bearer_auth(&member_token)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(self_kick, 403, "a voice kick needs voice.kick");
+
+    let r = client
+        .post(&kick_url)
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+
+    let kicked = next_frame_of(
+        &mut rx,
+        &["voice_kicked"],
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("the member was not told");
+    assert_eq!(kicked["channel_id"], room.id.as_str());
+    assert!(
+        !state
+            .voice_channels
+            .read()
+            .await
+            .get(&room.id)
+            .is_some_and(|p| p.contains_key(&pk)),
+        "the member stayed in the voice room"
+    );
+
+    send_text(&mut tx, join).await;
+    let rejoined = next_frame_of(
+        &mut rx,
+        &["voice_joined", "error"],
+        std::time::Duration::from_secs(15),
+    )
+    .await
+    .expect("the hub answered neither way");
+    assert_eq!(
+        rejoined["type"], "voice_joined",
+        "a voice kick is not a ban: {rejoined:?}"
+    );
+}

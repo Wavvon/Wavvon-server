@@ -233,6 +233,11 @@ pub const CAPABILITIES: &[&str] = &[
     // learns of a raised hand by polling, and the member granted the floor
     // never learns it, so a client offers the raise-hand flow only here.
     "voice.hands",
+    // `POST /channels/{id}/voice-kick/{pubkey}` (`voice.kick`) takes a member
+    // out of one voice room and sends them `voice_kicked`; membership is
+    // untouched. A client offers the action, and handles the message without
+    // reconnecting, only here.
+    "voice.kick",
     // `voice.screen_share` and `voice.camera` are separate grants from
     // `voice.join` (#277). A client may hide the share and camera buttons where
     // the member lacks them only on a hub that says so; an older hub gates
