@@ -256,10 +256,6 @@ pub fn create_router_full(
             get(routes::hub_theme::get_theme_preview),
         )
         .route(
-            "/admin/settings/pow",
-            get(routes::hub::get_pow_settings).patch(routes::hub::patch_pow_settings),
-        )
-        .route(
             "/admin/settings/lockdown",
             get(routes::lockdown::get_lockdown).put(routes::lockdown::put_lockdown),
         )
