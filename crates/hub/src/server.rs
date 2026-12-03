@@ -807,7 +807,6 @@ pub fn create_router_full(
             "/identity/{pubkey}/certs",
             get(routes::certs::list_user_certs),
         )
-        .route("/certs/revocations", get(routes::certs::get_revocations))
         .route("/certs/types", get(routes::certs::list_cert_types))
         // ---- Badge catalogue (achievement-badges.md) ----
         .route("/badges/defs", get(routes::badge_defs::list_defs))

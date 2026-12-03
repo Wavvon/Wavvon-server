@@ -19,7 +19,6 @@ mod birthday_timezone_flow;
 mod body_limits_flow;
 mod bootstrap_flow;
 mod capabilities_flow;
-mod cert_revocation_relay_flow;
 mod certs_flow;
 mod challenge_flow;
 mod channel_ban_flow;

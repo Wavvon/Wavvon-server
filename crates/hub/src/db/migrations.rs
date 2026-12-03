@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 21;
+pub const SCHEMA_VERSION: i32 = 22;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -496,6 +496,13 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             .execute(&mut *conn)
             .await?;
             sqlx::query("UPDATE users SET pow_cleared = TRUE WHERE is_member AND lobby_status <> 'lobby'")
+                .execute(conn)
+                .await?;
+        }
+        // Stored copies of other hubs' certs were never written outside a test:
+        // a presented cert is confirmed by a live pull from its issuer (#485).
+        22 => {
+            sqlx::query("DROP TABLE IF EXISTS user_certs, cert_revocation_sync")
                 .execute(conn)
                 .await?;
         }
@@ -1834,35 +1841,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_cert_issuances_subject
          ON cert_issuances(subject_pubkey, issued_at DESC)",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS user_certs (
-            id            TEXT PRIMARY KEY,
-            master_pubkey TEXT NOT NULL,
-            issuer_pubkey TEXT NOT NULL,
-            issuer_url    TEXT NOT NULL,
-            payload_json  TEXT NOT NULL,
-            signature     TEXT NOT NULL,
-            expires_at    BIGINT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_user_certs_master ON user_certs(master_pubkey)")
-        .execute(pool)
-        .await?;
-
-    // Cert revocation relay sync bookkeeping (per issuer).
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS cert_revocation_sync (
-            issuer_pubkey  TEXT PRIMARY KEY,
-            issuer_url     TEXT NOT NULL,
-            last_synced_at BIGINT NOT NULL DEFAULT 0
-        )",
     )
     .execute(pool)
     .await?;
