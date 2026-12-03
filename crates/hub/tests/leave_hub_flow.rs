@@ -11,7 +11,7 @@ async fn join(server: &common::TestHarness, who: &Identity) -> String {
 }
 
 #[tokio::test]
-async fn leaving_clears_the_profile_and_the_roles_but_keeps_the_row() {
+async fn leaving_clears_the_profile_and_the_roles_but_keeps_the_name() {
     let server = common::setup().await;
     let owner = Identity::generate();
     common::authenticate(&server, &owner).await;
@@ -62,10 +62,11 @@ async fn leaving_clears_the_profile_and_the_roles_but_keeps_the_row() {
     let (display_name, bio, status) =
         row.expect("the pubkey stays as an anchor for what it authored");
     assert_eq!(
-        display_name, None,
-        "the profile is what the hub held on their behalf"
+        display_name.as_deref(),
+        Some("Wanda"),
+        "the name stays with what they wrote"
     );
-    assert_eq!(bio, None);
+    assert_eq!(bio, None, "the rest of the profile goes");
     assert_eq!(status, "left");
 
     let roles: i64 =

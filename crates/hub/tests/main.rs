@@ -44,6 +44,7 @@ mod event_propagation_flow;
 mod event_slots_flow;
 mod events_flow;
 mod events_hub_wide_flow;
+mod exit_flow;
 mod farm_admission_flow;
 mod farm_siblings_flow;
 mod federation_flow;

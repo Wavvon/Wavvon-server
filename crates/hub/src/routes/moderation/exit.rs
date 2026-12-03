@@ -1,0 +1,131 @@
+//! The end of a membership, by choice or not (decisions.md, "Leaving a hub,
+//! by choice or not, leaves only the record behind"). Leaving (`DELETE /me`),
+//! a hub kick and a ban all come through here and clean up the same way; only
+//! the event they publish, and the ban row a ban adds, differ.
+//!
+//! What stays: the `users` row with its display name (it anchors bans and
+//! attributes what the person wrote), messages, posts, replies, poll votes,
+//! the audit log, and badges kept for good. Everything else the hub held for
+//! them goes.
+
+use axum::http::StatusCode;
+
+use crate::state::AppState;
+
+/// How a membership ended, as recorded in `users.exit_kind`.
+#[derive(Clone, Copy)]
+pub enum Exit {
+    Left,
+    Kicked,
+    Banned,
+}
+
+impl Exit {
+    fn as_str(self) -> &'static str {
+        match self {
+            Exit::Left => "left",
+            Exit::Kicked => "kicked",
+            Exit::Banned => "banned",
+        }
+    }
+}
+
+/// The database half, which needs no running hub: the CLI's ban calls it
+/// directly. `master` is the identity's master key when known, for the
+/// home-hub services keyed by it.
+pub async fn end_membership_records(
+    db: &sqlx::PgPool,
+    target: &str,
+    master: Option<&str>,
+    exit: Exit,
+    by: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let now = crate::auth::handlers::unix_timestamp();
+    let mut tx = db.begin().await?;
+
+    // 'left' makes a return a fresh join: approval again where the hub has it.
+    sqlx::query(
+        "UPDATE users SET
+            avatar = NULL, bio = NULL, pronouns = NULL, interests = NULL,
+            status_message = NULL, activities = NULL, accent_color = NULL,
+            cover = NULL, favorite_hubs = NULL, show_hubs = NULL,
+            findable_by_allies = FALSE, widget_hidden = FALSE, birthday = NULL,
+            name_color = NULL, presence_status = NULL, presence_custom = NULL,
+            approval_status = 'left', is_member = FALSE,
+            exit_kind = $2, exit_at = $3, exit_by = $4
+         WHERE public_key = $1",
+    )
+    .bind(target)
+    .bind(exit.as_str())
+    .bind(now)
+    .bind(by)
+    .execute(&mut *tx)
+    .await?;
+
+    for sql in [
+        "DELETE FROM user_roles WHERE user_public_key = $1",
+        "DELETE FROM sessions WHERE public_key = $1",
+        "DELETE FROM push_subscriptions WHERE user_pubkey = $1",
+        "DELETE FROM dh_keys WHERE pubkey = $1",
+        "DELETE FROM event_rsvps WHERE user_pubkey = $1",
+        "DELETE FROM event_move_assignments WHERE user_pubkey = $1",
+        "DELETE FROM raise_hand_requests WHERE pubkey = $1",
+        "DELETE FROM app_commands WHERE pubkey = $1",
+        "DELETE FROM app_subscriptions WHERE app_pubkey = $1",
+        "DELETE FROM app_profiles WHERE pubkey = $1",
+        "DELETE FROM webhooks WHERE created_by_pubkey = $1",
+        "DELETE FROM outgoing_webhooks WHERE created_by_pubkey = $1",
+        "DELETE FROM recovery_contacts WHERE owner_pubkey = $1",
+        "DELETE FROM recovery_settings WHERE owner_pubkey = $1",
+    ] {
+        sqlx::query(sql).bind(target).execute(&mut *tx).await?;
+    }
+
+    // Home-hub services: a hub that ended the membership is no home.
+    let keys: Vec<&str> = std::iter::once(target).chain(master).collect();
+    for sql in [
+        "DELETE FROM prefs_blobs WHERE master_pubkey = ANY($1)",
+        "DELETE FROM home_hub_designations WHERE master_pubkey = ANY($1)",
+        "DELETE FROM pairing_offers WHERE master_pubkey = ANY($1)",
+    ] {
+        sqlx::query(sql).bind(&keys).execute(&mut *tx).await?;
+    }
+
+    tx.commit().await?;
+    crate::routes::certs::revoke_issuances(db, target, now).await
+}
+
+/// Ends `target`'s membership on a running hub: the records above, the
+/// standing-revoked certificate for pull-path verifiers, group DM seats, and
+/// every open socket (voice, screen share and stage go with it). The caller
+/// publishes its own event (`member.left`, `member.kicked`, `member.banned`).
+pub async fn end_membership(
+    state: &AppState,
+    target: &str,
+    exit: Exit,
+    by: Option<&str>,
+) -> Result<(), (StatusCode, String)> {
+    let db_err = |e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
+    let master = crate::routes::dms::master_of(state, target).await;
+    end_membership_records(&state.db, target, master.as_deref(), exit, by)
+        .await
+        .map_err(db_err)?;
+    crate::routes::certs::revoke_cert_for(state, target).await?;
+    crate::routes::dms::drop_group_seats(state, target).await;
+    state.close_sessions_of(target).await;
+
+    // MemberOffline prompts clients to drop the row now; the next /users
+    // refetch removes them entirely.
+    let ws_msg = crate::routes::chat_models::WsServerMessage::MemberOffline {
+        public_key: target.to_string(),
+    };
+    let json: std::sync::Arc<str> =
+        std::sync::Arc::from(serde_json::to_string(&ws_msg).unwrap().as_str());
+    let _ = state.chat_tx.send((
+        crate::routes::chat_models::ChatEvent::MemberOffline {
+            public_key: target.to_string(),
+        },
+        json,
+    ));
+    Ok(())
+}

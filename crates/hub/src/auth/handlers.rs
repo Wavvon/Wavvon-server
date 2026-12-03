@@ -1047,6 +1047,7 @@ pub async fn admit_member(
     // approval queue on a hub that has one.
     sqlx::query(
         "UPDATE users SET is_member = TRUE, pow_cleared = FALSE,
+            exit_kind = NULL, exit_at = NULL, exit_by = NULL,
             approval_status = CASE
                 WHEN approval_status <> 'left' THEN approval_status
                 WHEN (SELECT value FROM hub_settings WHERE key = 'require_approval') = 'true'

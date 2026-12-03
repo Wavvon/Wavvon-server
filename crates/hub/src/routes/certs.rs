@@ -721,28 +721,41 @@ pub(crate) async fn revoke_issuance_by_id(db: &sqlx::PgPool, id: &str) -> Result
     Ok(())
 }
 
-/// Marks every live certificate and badge issued to a member revoked in the
-/// ledger, so `GET /identity/{pubkey}/certs` stops serving them.
-/// Takes the pool alone so the CLI's ban can call it too.
+/// A rule badge that holds only while its condition does (`keep_while`), as
+/// opposed to one kept for good. Hand-given and program badges are kept.
+const CONDITIONAL_BADGE: &str = "d.keep_while AND d.rule <> 'manual' AND d.program_pubkey IS NULL";
+
+/// What a member loses with their membership (decisions.md, "Leaving a hub,
+/// by choice or not, leaves only the record behind"): every membership
+/// certificate and every conditional badge is revoked in the ledger, so
+/// `GET /identity/{pubkey}/certs` stops serving them. Badges kept for good
+/// stay and show again if they come back; a conditional one is awarded again
+/// by the next tick once they qualify as a member. Takes the pool alone so
+/// the CLI's ban can call it too.
 pub async fn revoke_issuances(
     db: &sqlx::PgPool,
     subject_pubkey: &str,
     now: i64,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    sqlx::query(&format!(
         "UPDATE cert_issuances SET revoked_at = $1, standing = 'revoked'
-         WHERE subject_pubkey = $2 AND revoked_at IS NULL",
-    )
+         WHERE subject_pubkey = $2 AND revoked_at IS NULL
+           AND (payload_json::jsonb ->> 'label' IS NULL
+                OR id IN (SELECT a.cert_id FROM badge_awards a
+                          JOIN badge_defs d ON d.id = a.badge_id
+                          WHERE a.subject_pubkey = $2 AND {CONDITIONAL_BADGE}))"
+    ))
     .bind(now)
     .bind(subject_pubkey)
     .execute(db)
     .await?;
-    // Their badge awards go with the certs: a rule badge comes back on a later
-    // tick once the ban lifts, a hand-granted one does not.
-    sqlx::query("DELETE FROM badge_awards WHERE subject_pubkey = $1")
-        .bind(subject_pubkey)
-        .execute(db)
-        .await?;
+    sqlx::query(&format!(
+        "DELETE FROM badge_awards a USING badge_defs d
+         WHERE d.id = a.badge_id AND a.subject_pubkey = $1 AND {CONDITIONAL_BADGE}"
+    ))
+    .bind(subject_pubkey)
+    .execute(db)
+    .await?;
     Ok(())
 }
 

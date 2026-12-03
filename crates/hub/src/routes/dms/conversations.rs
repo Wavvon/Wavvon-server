@@ -395,3 +395,36 @@ pub async fn remove_conversation_member(
 
     Ok(StatusCode::NO_CONTENT)
 }
+
+/// Takes someone whose membership ended out of every group conversation on
+/// this hub, the way leaving one does, minus the signature: the hub removes
+/// them, not the member. 1-on-1 conversations stay, they belong to two people.
+pub(crate) async fn drop_group_seats(state: &AppState, member: &str) {
+    let groups: Vec<String> = match sqlx::query_scalar(
+        "DELETE FROM conversation_members m USING conversations c
+         WHERE c.id = m.conversation_id AND c.conv_type = 'group' AND m.public_key = $1
+         RETURNING m.conversation_id",
+    )
+    .bind(member)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("dropping group DM seats failed: {e}");
+            return;
+        }
+    };
+    let now = crate::auth::handlers::unix_timestamp();
+    for conversation_id in groups {
+        if let Err((_, e)) = settle(state, &conversation_id, member, None, now).await {
+            tracing::warn!("recording a dropped DM seat failed: {e}");
+        }
+        let _ = state.dm_tx.send(crate::state::DmEvent::MemberChanged {
+            conversation_id,
+            actor: member.to_string(),
+            added: vec![],
+            removed: vec![member.to_string()],
+        });
+    }
+}

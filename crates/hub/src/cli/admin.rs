@@ -81,7 +81,22 @@ pub async fn run() -> Result<()> {
                         .execute(&db)
                         .await?;
                     wavvon_hub::ban_evasion::flag_banned(&db, &pubkey, None, now).await?;
-                    wavvon_hub::routes::certs::revoke_issuances(&db, &pubkey, now).await?;
+                    // The same cleanup as a ban from the hub, minus what only
+                    // a running hub holds (open sockets, group DM seats).
+                    let master: Option<String> =
+                        sqlx::query_scalar("SELECT master_pubkey FROM users WHERE public_key = $1")
+                            .bind(&pubkey)
+                            .fetch_optional(&db)
+                            .await?
+                            .flatten();
+                    wavvon_hub::routes::moderation::exit::end_membership_records(
+                        &db,
+                        &pubkey,
+                        master.as_deref(),
+                        wavvon_hub::routes::moderation::exit::Exit::Banned,
+                        None,
+                    )
+                    .await?;
                     println!("Banned {pubkey}");
                 }
                 "unban" => {
