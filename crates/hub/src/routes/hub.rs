@@ -379,45 +379,6 @@ pub async fn approve_user(
     Ok(StatusCode::OK)
 }
 
-/// GET /admin/settings/pow — returns the current min_pow_level setting.
-pub async fn get_pow_settings(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-) -> Result<Json<PowSettingsResponse>, (StatusCode, String)> {
-    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-    perms.require(HUB_SETTINGS)?;
-
-    let min_pow_level: u8 = read_setting(&state.db, "min_pow_level")
-        .await
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-
-    Ok(Json(PowSettingsResponse { min_pow_level }))
-}
-
-/// PATCH /admin/settings/pow — updates the min_pow_level setting.
-pub async fn patch_pow_settings(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-    Json(req): Json<PowSettingsRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-    perms.require(HUB_SETTINGS)?;
-
-    upsert_setting(&state.db, "min_pow_level", &req.min_pow_level.to_string()).await?;
-    Ok(StatusCode::OK)
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct PowSettingsResponse {
-    pub min_pow_level: u8,
-}
-
-#[derive(Deserialize)]
-pub struct PowSettingsRequest {
-    pub min_pow_level: u8,
-}
-
 /// Read-only admin view of hub-wide settings for the Overview tab.
 pub async fn get_hub_settings(
     State(state): State<Arc<AppState>>,

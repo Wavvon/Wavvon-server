@@ -82,7 +82,6 @@ mod peer_session_flow;
 mod personal_axis_retention_flow;
 mod pins_flow;
 mod polls_flow;
-mod pow_flow;
 mod presence_multi_session_flow;
 mod preview_flow;
 mod proximity_voice_flow;

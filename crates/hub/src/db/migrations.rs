@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 22;
+pub const SCHEMA_VERSION: i32 = 23;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -506,6 +506,13 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                 .execute(conn)
                 .await?;
         }
+        // One proof-of-work floor (#492): min_security_level stays, the
+        // second floor no client could meet goes.
+        23 => {
+            sqlx::query("DELETE FROM hub_settings WHERE key = 'min_pow_level'")
+                .execute(conn)
+                .await?;
+        }
         _ => unreachable!("no schema step {version}"),
     }
     Ok(())
@@ -705,7 +712,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
         ("lobby_welcome_md", ""),
         ("challenge_mode", "off"),
         ("challenge_difficulty", "easy"),
-        ("min_pow_level", "0"),
         ("cert_auto_issue", "true"),
         ("cert_standing_days", "30"),
         ("cert_validity_days", "90"),
