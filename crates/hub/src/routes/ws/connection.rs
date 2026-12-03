@@ -1260,7 +1260,15 @@ async fn recheck_access(cs: &mut ConnState, state: &Arc<AppState>) {
         .await
         .get(&cs.public_key)
         .is_some_and(|g| g.contains(&vc));
-    if !may_join && !granted {
+    // A voice mute, hub-wide or for this room, keeps the member out of voice
+    // the way it refuses a join.
+    let muted = crate::routes::moderation::is_voice_muted(&state.db, &cs.public_key)
+        .await
+        .unwrap_or(false)
+        || crate::routes::moderation::is_channel_voice_muted(&state.db, &vc, &cs.public_key)
+            .await
+            .unwrap_or(false);
+    if muted || (!may_join && !granted) {
         let _ =
             voice::handle_voice_leave(cs, state, WsClientMessage::VoiceLeave { channel_id: vc })
                 .await;

@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
 use wavvon_farm::db;
@@ -30,7 +29,7 @@ fn load_or_create_keypair(path: &Path) -> Result<(SigningKey, bool)> {
             .map_err(|_| anyhow::anyhow!("Secret key must be 32 bytes"))?;
         Ok((SigningKey::from_bytes(&array), false))
     } else {
-        let keypair = SigningKey::generate(&mut OsRng);
+        let keypair = wavvon_identity::random_signing_key();
         let saved = SavedFarmIdentity {
             secret_key: hex::encode(keypair.to_bytes()),
         };
