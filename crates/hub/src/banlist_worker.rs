@@ -177,6 +177,7 @@ pub async fn sync_one_source(state: &AppState, source_url: &str) {
                         tracing::info!(
                             "banlist_worker: synced {upserted} entries from {source_url}"
                         );
+                        crate::routes::moderation::close_sessions_of_federally_banned(state).await;
                     }
                 } else {
                     tracing::warn!("banlist_worker: {source_url} response missing 'payload' field");

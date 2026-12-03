@@ -16,6 +16,7 @@ pub use channel_mod::{
 // Enforcement helpers — re-exported at the `crate::routes::moderation` path so
 // messages.rs, dms.rs, and auth middleware can call them without path changes.
 pub use helpers::{
-    get_federation_banlist, is_banned, is_channel_banned, is_channel_voice_muted,
-    is_denied_by_federated_policy, is_federated_banned, is_muted, is_voice_muted,
+    close_sessions_of_federally_banned, get_federation_banlist, is_banned, is_channel_banned,
+    is_channel_voice_muted, is_denied_by_federated_policy, is_federated_banned, is_muted,
+    is_voice_muted,
 };

@@ -191,6 +191,7 @@ pub async fn update_source(
     if updated.rows_affected() == 0 {
         return Err((StatusCode::NOT_FOUND, "Source not found".to_string()));
     }
+    crate::routes::moderation::close_sessions_of_federally_banned(&state).await;
 
     Ok(StatusCode::OK)
 }
@@ -352,6 +353,7 @@ pub async fn add_override(
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    crate::routes::moderation::close_sessions_of_federally_banned(&state).await;
 
     Ok((
         StatusCode::CREATED,
@@ -378,6 +380,8 @@ pub async fn delete_override(
         .execute(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    // Lifting a whitelist uncovers whatever a source says.
+    crate::routes::moderation::close_sessions_of_federally_banned(&state).await;
 
     Ok(StatusCode::NO_CONTENT)
 }

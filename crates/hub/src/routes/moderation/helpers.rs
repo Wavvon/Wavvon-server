@@ -163,6 +163,47 @@ pub async fn is_federated_banned(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))
 }
 
+/// Ends the sessions of everyone the federated-ban policy now denies, the way
+/// a local ban does: session rows deleted, open sockets closed, voice and
+/// screen share ended. Call it after anything that can turn a denial on (a
+/// sync, a source added or switched to `hard-reject`, an override set or
+/// lifted). `/auth/verify` and the farm-token path already refuse a new
+/// session, so ending the live ones is what keeps the member out. Membership
+/// is kept: lifting the entry lets them back in.
+pub async fn close_sessions_of_federally_banned(state: &crate::state::AppState) {
+    // Narrowed to keys some entry or override names; the policy itself is
+    // decided by `is_federated_banned`, never re-spelled as SQL here.
+    let candidates: Vec<String> = match sqlx::query_scalar(
+        "SELECT public_key FROM users
+         WHERE COALESCE(master_pubkey, public_key) IN (
+             SELECT target_master_pubkey FROM federated_bans
+             UNION SELECT target_pubkey FROM federated_ban_overrides
+                   WHERE override_type = 'blacklist')",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("federated ban enforcement: could not list candidates: {e}");
+            return;
+        }
+    };
+    for pk in candidates {
+        if !matches!(is_federated_banned(&state.db, &pk).await, Ok(true)) {
+            continue;
+        }
+        if let Err(e) = sqlx::query("DELETE FROM sessions WHERE public_key = $1")
+            .bind(&pk)
+            .execute(&state.db)
+            .await
+        {
+            tracing::warn!("federated ban enforcement: could not end sessions of {pk}: {e}");
+        }
+        state.close_sessions_of(&pk).await;
+    }
+}
+
 // ---- Federated ban list endpoint ----
 
 /// GET /federation/banlist

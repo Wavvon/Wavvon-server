@@ -172,3 +172,163 @@ async fn a_revocation_closes_the_devices_open_socket() {
     .await;
     assert!(closed, "the revocation left the device's socket open");
 }
+
+// A federated hard-reject ends the live sessions the way a local ban does
+// (#487). Before, only new logins and message submission were refused: an
+// open tab kept reading every channel and stayed in voice.
+
+async fn banlist_server(issuer: &Identity, target: &str) -> String {
+    let payload = json!({
+        "issuer_pubkey": issuer.public_key_hex(),
+        "issued_at": 1,
+        "entries": [{ "master_pubkey": target, "reason": "spam", "added_at": 1 }],
+    });
+    let sig = issuer.sign(serde_json::to_string(&payload).unwrap().as_bytes());
+    let body = json!({ "payload": payload, "signature": hex::encode(sig.to_bytes()) });
+    let app = axum::Router::new().route(
+        "/federation/banlist",
+        axum::routing::get(move || {
+            let b = body.clone();
+            async move { axum::Json(b) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    url
+}
+
+async fn assert_token_refused(base: &str, token: &str) {
+    let r = reqwest::Client::new()
+        .get(format!("{base}/me"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        401,
+        "the member's session outlived the hard-reject"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hard_reject_sync_closes_the_members_open_socket() {
+    let (base, state, _guard) = start_hub().await;
+    let _owner = authenticate(&base, &Identity::generate()).await;
+    let member = Identity::generate();
+    let token = authenticate(&base, &member).await;
+
+    let issuer = Identity::generate();
+    let url = banlist_server(&issuer, &member.public_key_hex()).await;
+    sqlx::query(
+        "INSERT INTO federated_ban_sources (url, policy, added_at) VALUES ($1, 'hard-reject', 0)",
+    )
+    .bind(&url)
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    let closed = closed_by_server(&base, &token, async {
+        wavvon_hub::banlist_worker::sync_one_source(&state, &url).await;
+    })
+    .await;
+    assert!(closed, "a hard-reject sync left the member's socket open");
+    assert_token_refused(&base, &token).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_a_source_to_hard_reject_closes_the_members_open_socket() {
+    let (base, state, _guard) = start_hub().await;
+    let owner_token = authenticate(&base, &Identity::generate()).await;
+    let member = Identity::generate();
+    let token = authenticate(&base, &member).await;
+
+    let issuer = Identity::generate().public_key_hex();
+    sqlx::query(
+        "INSERT INTO federated_ban_sources (url, policy, added_at, issuer_pubkey)
+         VALUES ('https://source.example', 'soft-flag', 0, $1)",
+    )
+    .bind(&issuer)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO federated_bans (source_hub_pubkey, target_master_pubkey, added_at, synced_at)
+         VALUES ($1, $2, 0, 0)",
+    )
+    .bind(&issuer)
+    .bind(member.public_key_hex())
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let closed = closed_by_server(&base, &token, async {
+        let r = client
+            .patch(format!("{base}/admin/banlist/sources"))
+            .bearer_auth(&owner_token)
+            .json(&json!({ "url": "https://source.example", "policy": "hard-reject" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+    })
+    .await;
+    assert!(
+        closed,
+        "switching to hard-reject left the member's socket open"
+    );
+    assert_token_refused(&base, &token).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blacklist_override_closes_the_members_open_socket() {
+    let (base, _state, _guard) = start_hub().await;
+    let owner_token = authenticate(&base, &Identity::generate()).await;
+    let member = Identity::generate();
+    let token = authenticate(&base, &member).await;
+
+    let client = reqwest::Client::new();
+    let closed = closed_by_server(&base, &token, async {
+        let r = client
+            .post(format!("{base}/admin/banlist/overrides"))
+            .bearer_auth(&owner_token)
+            .json(
+                &json!({ "target_pubkey": member.public_key_hex(), "override_type": "blacklist" }),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "{}", r.status());
+    })
+    .await;
+    assert!(closed, "a blacklist override left the member's socket open");
+    assert_token_refused(&base, &token).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_soft_flag_source_leaves_the_member_connected() {
+    let (base, state, _guard) = start_hub().await;
+    let _owner = authenticate(&base, &Identity::generate()).await;
+    let member = Identity::generate();
+    let token = authenticate(&base, &member).await;
+
+    let issuer = Identity::generate();
+    let url = banlist_server(&issuer, &member.public_key_hex()).await;
+    sqlx::query(
+        "INSERT INTO federated_ban_sources (url, policy, added_at) VALUES ($1, 'soft-flag', 0)",
+    )
+    .bind(&url)
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    let closed = closed_by_server(&base, &token, async {
+        wavvon_hub::banlist_worker::sync_one_source(&state, &url).await;
+    })
+    .await;
+    assert!(!closed, "a soft-flag entry closed the member's socket");
+}
