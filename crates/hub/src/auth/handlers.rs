@@ -1062,6 +1062,7 @@ pub async fn admit_member(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     crate::routes::lockdown::after_join(state).await;
+    crate::routes::banlist::raise_soft_flags(db, Some(public_key)).await;
 
     // The display name is usually still unset at first contact (the profile
     // is filled in afterwards), so it is best-effort.

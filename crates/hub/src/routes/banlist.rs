@@ -192,6 +192,7 @@ pub async fn update_source(
         return Err((StatusCode::NOT_FOUND, "Source not found".to_string()));
     }
     crate::routes::moderation::close_sessions_of_federally_banned(&state).await;
+    raise_soft_flags(&state.db, None).await;
 
     Ok(StatusCode::OK)
 }
@@ -382,6 +383,7 @@ pub async fn delete_override(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     // Lifting a whitelist uncovers whatever a source says.
     crate::routes::moderation::close_sessions_of_federally_banned(&state).await;
+    raise_soft_flags(&state.db, None).await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -585,4 +587,111 @@ pub async fn user_history(
             )
             .collect(),
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Soft-flag matches (moderation-enhancements.md, Feature 1)
+// ---------------------------------------------------------------------------
+
+/// Raises a moderation item for every member a `soft-flag` source lists:
+/// someone admitted while listed, or a member a sync newly finds listed.
+/// One item per member and source, ever: a dismissed match is not raised
+/// again at the next sync. A whitelist override means a moderator already
+/// decided, so it raises nothing. `only` narrows to one member (admission).
+pub async fn raise_soft_flags(db: &sqlx::PgPool, only: Option<&str>) {
+    if let Err(e) = sqlx::query(
+        "INSERT INTO banlist_flags
+             (id, subject_pubkey, source_hub_pubkey, reason, listed_at, raised_at)
+         SELECT gen_random_uuid()::text, u.public_key, fb.source_hub_pubkey, fb.reason,
+                fb.added_at, $2
+         FROM federated_bans fb
+         JOIN federated_ban_sources fbs
+           ON fbs.issuer_pubkey = fb.source_hub_pubkey AND fbs.policy = 'soft-flag'
+         JOIN users u
+           ON COALESCE(u.master_pubkey, u.public_key) = fb.target_master_pubkey AND u.is_member
+         WHERE ($1::text IS NULL OR u.public_key = $1)
+           AND NOT EXISTS (SELECT 1 FROM federated_ban_overrides o
+                           WHERE o.target_pubkey = fb.target_master_pubkey
+                             AND o.override_type = 'whitelist')
+         ON CONFLICT (subject_pubkey, source_hub_pubkey) DO NOTHING",
+    )
+    .bind(only)
+    .bind(crate::auth::handlers::unix_timestamp())
+    .execute(db)
+    .await
+    {
+        tracing::warn!("raising soft-flag items failed: {e}");
+    }
+}
+
+#[derive(Deserialize)]
+pub struct FlagsQuery {
+    /// `pending` (default) or `dismissed`.
+    pub status: Option<String>,
+    pub limit: Option<i64>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct BanlistFlag {
+    pub id: String,
+    pub subject_pubkey: String,
+    pub source_hub_pubkey: String,
+    pub reason: Option<String>,
+    /// When the source listed them.
+    pub listed_at: i64,
+    pub raised_at: i64,
+    pub status: String,
+}
+
+/// GET /moderation/banlist-flags — members a `soft-flag` source lists,
+/// newest first. Advisory: nothing happens to the member. Same permission as
+/// `GET /moderation/history/{pubkey}`.
+pub async fn list_flags(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Query(q): Query<FlagsQuery>,
+) -> Result<Json<Vec<BanlistFlag>>, (StatusCode, String)> {
+    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
+    perms.require(permissions::MODERATION_BAN_PERMANENT)?;
+
+    let rows = sqlx::query_as::<_, BanlistFlag>(
+        "SELECT id, subject_pubkey, source_hub_pubkey, reason, listed_at, raised_at, status
+         FROM banlist_flags
+         WHERE status = $1
+           AND ($2::text IS NULL OR (raised_at, id) <
+                ((SELECT raised_at FROM banlist_flags WHERE id = $2), $2))
+         ORDER BY raised_at DESC, id DESC
+         LIMIT $3",
+    )
+    .bind(q.status.as_deref().unwrap_or("pending"))
+    .bind(q.cursor.as_deref())
+    .bind(q.limit.unwrap_or(50).clamp(1, 200))
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    Ok(Json(rows))
+}
+
+/// POST /moderation/banlist-flags/{id}/dismiss — the moderator has seen it.
+pub async fn dismiss_flag(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
+    perms.require(permissions::MODERATION_BAN_PERMANENT)?;
+
+    let done = sqlx::query(
+        "UPDATE banlist_flags SET status = 'dismissed', reviewed_by = $2 WHERE id = $1",
+    )
+    .bind(&id)
+    .bind(&user.public_key)
+    .execute(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if done.rows_affected() == 0 {
+        return Err((StatusCode::NOT_FOUND, "No such item".to_string()));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }

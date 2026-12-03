@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 24;
+pub const SCHEMA_VERSION: i32 = 25;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -519,6 +519,24 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS exit_kind TEXT,
                                   ADD COLUMN IF NOT EXISTS exit_at BIGINT,
                                   ADD COLUMN IF NOT EXISTS exit_by TEXT",
+            )
+            .execute(conn)
+            .await?;
+        }
+        // Soft-flag ban-list matches raised for moderators (#486).
+        25 => {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS banlist_flags (
+                    id                TEXT PRIMARY KEY,
+                    subject_pubkey    TEXT NOT NULL,
+                    source_hub_pubkey TEXT NOT NULL,
+                    reason            TEXT,
+                    listed_at         BIGINT NOT NULL,
+                    raised_at         BIGINT NOT NULL,
+                    status            TEXT NOT NULL DEFAULT 'pending',
+                    reviewed_by       TEXT,
+                    UNIQUE (subject_pubkey, source_hub_pubkey)
+                )",
             )
             .execute(conn)
             .await?;
