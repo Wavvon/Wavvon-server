@@ -6,7 +6,6 @@ pub mod ban_evasion;
 pub mod banlist_worker;
 pub mod bootstrap;
 pub mod capabilities;
-pub mod cert_revocation_worker;
 pub mod cert_worker;
 pub mod db;
 pub mod dm_worker;

@@ -275,20 +275,14 @@ pub async fn admin_list(
 
 /// Returns non-revoked, non-expired certs this hub has issued for a user.
 /// This is the "pull by pubkey" path from §4 of the design: a receiving hub
-/// can fetch issued certs directly from the issuing hub.
-///
-/// Also serves as the home-hub portfolio endpoint: when a client calls
-/// `PUT /identity/:pubkey/certs` to deposit a cert, it appears here too
-/// (stored in user_certs). This route combines both: issuing-hub issuances
-/// (cert_issuances) and deposited cross-hub certs (user_certs).
+/// confirms a presented cert by fetching it from the issuing hub.
 pub async fn list_user_certs(
     State(state): State<Arc<AppState>>,
     Path(pubkey): Path<String>,
 ) -> Result<Json<Vec<Certification>>, (StatusCode, String)> {
     let now = unix_timestamp();
 
-    // 1. Certs this hub issued for the user (from cert_issuances ledger).
-    let issued = sqlx::query_as::<_, UserCertRow>(
+    let rows = sqlx::query_as::<_, UserCertRow>(
         "SELECT payload_json, signature FROM cert_issuances
          WHERE subject_pubkey = $1 AND standing = 'good' AND revoked_at IS NULL AND expires_at > $2",
     )
@@ -298,20 +292,8 @@ pub async fn list_user_certs(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    // 2. Cross-hub certs deposited into the portfolio (user_certs).
-    let deposited = sqlx::query_as::<_, UserCertRow>(
-        "SELECT payload_json, signature FROM user_certs
-         WHERE master_pubkey = $1 AND expires_at > $2",
-    )
-    .bind(&pubkey)
-    .bind(now)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-    let all_rows = issued.into_iter().chain(deposited);
-
-    let out: Result<Vec<_>, _> = all_rows
+    let out: Result<Vec<_>, _> = rows
+        .into_iter()
         .map(|r| {
             let payload: CertPayload = serde_json::from_str(&r.payload_json).map_err(|e| {
                 (
@@ -331,67 +313,6 @@ pub async fn list_user_certs(
 
     let certs: Vec<Certification> = out?.into_iter().flatten().collect();
     Ok(Json(certs))
-}
-
-// ---------------------------------------------------------------------------
-// Public: GET /certs/revocations?since=<unix_ts>
-// ---------------------------------------------------------------------------
-
-/// Query parameters for the revocations endpoint.
-#[derive(Deserialize)]
-pub struct RevocationsQuery {
-    /// If provided, only revocations that occurred at or after this Unix
-    /// timestamp are returned. Omit to retrieve all revocations.
-    pub since: Option<i64>,
-}
-
-/// One entry in the revocations list.
-#[derive(Serialize)]
-pub struct RevocationEntry {
-    pub id: String,
-    pub subject_pubkey: String,
-    pub revoked_at: i64,
-}
-
-#[derive(sqlx::FromRow)]
-struct RevocationDbRow {
-    pub id: String,
-    pub subject_pubkey: String,
-    pub revoked_at: i64,
-}
-
-/// GET /certs/revocations?since=<unix_ts>
-///
-/// Public, no auth required. Returns every cert_issuances row that has been
-/// revoked (revoked_at IS NOT NULL). Other hubs poll this to sync their local
-/// revocation state without needing a push mechanism.
-pub async fn get_revocations(
-    State(state): State<Arc<AppState>>,
-    Query(params): Query<RevocationsQuery>,
-) -> Result<Json<Vec<RevocationEntry>>, (StatusCode, String)> {
-    let since = params.since.unwrap_or(0);
-
-    let rows = sqlx::query_as::<_, RevocationDbRow>(
-        "SELECT id, subject_pubkey, revoked_at
-         FROM cert_issuances
-         WHERE revoked_at IS NOT NULL AND revoked_at >= $1
-         ORDER BY revoked_at DESC",
-    )
-    .bind(since)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-    let entries = rows
-        .into_iter()
-        .map(|r| RevocationEntry {
-            id: r.id,
-            subject_pubkey: r.subject_pubkey,
-            revoked_at: r.revoked_at,
-        })
-        .collect();
-
-    Ok(Json(entries))
 }
 
 // ---------------------------------------------------------------------------
@@ -800,9 +721,8 @@ pub(crate) async fn revoke_issuance_by_id(db: &sqlx::PgPool, id: &str) -> Result
     Ok(())
 }
 
-/// Re-issue with standing="revoked" and mark the old row revoked_at.
 /// Marks every live certificate and badge issued to a member revoked in the
-/// ledger, which is what `GET /certs/revocations` serves to trusting hubs.
+/// ledger, so `GET /identity/{pubkey}/certs` stops serving them.
 /// Takes the pool alone so the CLI's ban can call it too.
 pub async fn revoke_issuances(
     db: &sqlx::PgPool,
