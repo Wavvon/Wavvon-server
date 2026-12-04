@@ -55,6 +55,8 @@ async fn a_crest_follows_the_badge_level_and_only_members_hold_one() {
     assert_eq!(crest["levels"].as_array().unwrap().len(), 3);
     assert_eq!(crest["levels"][1]["name"], "Cadet");
     assert_eq!(crest["show_join_button"], false);
+    // A hub that never renamed itself still has a name: the one /info shows.
+    assert!(!crest["hub_name"].as_str().unwrap().is_empty());
 
     let pk = member.public_key_hex();
     let held: serde_json::Value = server.get(&format!("/crest/{pk}")).await.json();

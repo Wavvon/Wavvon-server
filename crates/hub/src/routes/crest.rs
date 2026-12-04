@@ -151,7 +151,7 @@ pub async fn load_own(state: &AppState) -> ApiResult<Crest> {
         .collect();
     Ok(Crest {
         enabled,
-        hub_name: read_setting(db, "hub_name").await.unwrap_or_default(),
+        hub_name: crate::routes::hub::current_hub_name(state).await,
         hub_public_key: state.hub_identity.public_key_hex(),
         badge_id,
         show_join_button: read_setting(db, "crest_show_join").await.as_deref() != Some("false"),
