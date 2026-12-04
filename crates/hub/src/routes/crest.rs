@@ -780,9 +780,10 @@ fn sanitize(mut crest: Crest) -> Crest {
 }
 
 /// GET /crests/image/{hash}: this hub's copy of another hub's crest image.
+/// Public like a sticker: an `<img>` sends no token, the bytes are a public
+/// crest, and the hash names content rather than anybody.
 pub async fn get_cached_image(
     State(state): State<Arc<AppState>>,
-    _user: AuthUser,
     Path(hash): Path<String>,
 ) -> ApiResult<Response> {
     let row: Option<(Vec<u8>, String)> =
