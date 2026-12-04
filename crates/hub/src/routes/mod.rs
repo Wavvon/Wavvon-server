@@ -12,6 +12,7 @@ pub mod challenge;
 pub mod channel_permissions;
 pub mod channels;
 pub mod chat_models;
+pub mod crest;
 pub mod dh_keys;
 pub mod directory;
 pub mod dm_models;

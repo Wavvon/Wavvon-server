@@ -818,6 +818,16 @@ pub fn create_router_full(
             get(routes::certs::list_user_certs),
         )
         .route("/certs/types", get(routes::certs::list_cert_types))
+        // ---- Hub crest (hub-crest.md) ----
+        .route("/crest", get(routes::crest::get_crest))
+        .route("/crest/image/{level}", get(routes::crest::get_image))
+        .route("/crest/{pubkey}", get(routes::crest::get_held))
+        .route("/crests/image/{hash}", get(routes::crest::get_cached_image))
+        .route("/admin/crest", axum::routing::put(routes::crest::put_crest))
+        .route(
+            "/admin/crest/policy",
+            get(routes::crest::get_policy).put(routes::crest::put_policy),
+        )
         // ---- Badge catalogue (achievement-badges.md) ----
         .route("/badges/defs", get(routes::badge_defs::list_defs))
         .route("/admin/badge-defs", post(routes::badge_defs::create_def))

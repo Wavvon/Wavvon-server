@@ -75,6 +75,7 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
         .await
         .unwrap_or_default();
     let nsfw = crate::routes::tags::load_nsfw(&state).await;
+    let spoken_languages = crate::routes::hub::spoken_languages(&state.db).await;
     let badges = crate::routes::badges::load_active_badges(&state).await;
 
     let branding = crate::routes::hub::read_branding(&state).await;
@@ -152,6 +153,7 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
         challenge_mode,
         farm_url: state.farm_url.clone(),
         self_tags,
+        spoken_languages,
         nsfw,
         badges,
         cert_requirement,
@@ -201,6 +203,9 @@ pub struct InfoResponse {
     /// Hub-authoritative self-tags (free-form search keywords, not trust marks).
     #[serde(default)]
     pub self_tags: Vec<String>,
+    /// Languages spoken on the hub, as language codes, for the hub card.
+    #[serde(default)]
+    pub spoken_languages: Vec<String>,
     /// Whether this hub is marked NSFW by its operator.
     #[serde(default)]
     pub nsfw: bool,

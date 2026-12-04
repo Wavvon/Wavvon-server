@@ -109,6 +109,11 @@ pub const CAPABILITIES: &[&str] = &[
     // an older hub `member.joined` still means a voice join, so an app must
     // not treat it as a greeting trigger without this string.
     "events.member.joined",
+    // The hub crest (hub-crest.md): `GET /crest`, `GET /crest/{pubkey}`,
+    // `PUT /admin/crest`, `/admin/crest/policy`, `PATCH /me` takes
+    // `crest_hub_url`, members carry `crest` in `/users` and profiles, and
+    // `PATCH /hub` and `/info` carry `spoken_languages`.
+    "hub.crest",
     // `PATCH /hub` takes `landing_image` and `landing_colors`, and the
     // invite preview carries them with `description` and `online_count`.
     // An admin page must not offer fields an older hub would silently drop.

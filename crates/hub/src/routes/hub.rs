@@ -123,6 +123,20 @@ pub async fn update_hub(
             upsert_setting(&state.db, "default_invite_role_id", role_id).await?;
         }
     }
+    if let Some(langs) = req.spoken_languages.as_ref() {
+        let valid = langs.len() <= SPOKEN_LANGUAGES_MAX
+            && langs.iter().all(|l| {
+                (2..=8).contains(&l.len())
+                    && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            });
+        if !valid {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "spoken_languages holds up to 5 language codes".to_string(),
+            ));
+        }
+        upsert_setting(&state.db, "spoken_languages", &langs.join(",")).await?;
+    }
     if let Some(tz) = req.timezone.as_deref() {
         validate_timezone(tz)?;
         upsert_setting(&state.db, "hub_timezone", tz).await?;
@@ -829,6 +843,9 @@ pub struct UpdateHubRequest {
     /// text, max 280 chars. Empty string clears the setting.
     #[serde(default)]
     pub farewell_label: Option<String>,
+    /// Languages spoken on the hub, at most 5 codes such as "it" or "pt-BR".
+    #[serde(default)]
+    pub spoken_languages: Option<Vec<String>>,
     /// Hub-level invite role policy default (invite role policies). Role to
     /// grant a new user who joins via an invite that doesn't itself carry an
     /// explicit `grant_role_id`. Must reference an existing role that does
@@ -1010,6 +1027,21 @@ pub(crate) async fn read_setting(db: &sqlx::PgPool, key: &str) -> Option<String>
         .await
         .ok()
         .flatten()
+}
+
+const SPOKEN_LANGUAGES_MAX: usize = 5;
+
+/// The languages spoken on the hub, as codes; empty when unset.
+pub async fn spoken_languages(db: &sqlx::PgPool) -> Vec<String> {
+    read_setting(db, "spoken_languages")
+        .await
+        .map(|v| {
+            v.split(',')
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// This hub's own public URL as the operator configured it; empty when unset.

@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 25;
+pub const SCHEMA_VERSION: i32 = 26;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -540,6 +540,39 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             )
             .execute(conn)
             .await?;
+        }
+        // The hub crest (hub-crest.md): this hub's own, and the ones its
+        // members wear from other hubs.
+        26 => {
+            for sql in [
+                "CREATE TABLE IF NOT EXISTS crest_levels (
+                    level      INT PRIMARY KEY,
+                    kind       TEXT NOT NULL,
+                    icon       TEXT,
+                    text       TEXT,
+                    colors     TEXT,
+                    image      BYTEA,
+                    image_mime TEXT,
+                    image_hash TEXT,
+                    alt        TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS crest_remote (
+                    hub_url    TEXT PRIMARY KEY,
+                    def        JSONB NOT NULL,
+                    fetched_at BIGINT NOT NULL
+                )",
+                "CREATE TABLE IF NOT EXISTS crest_remote_images (
+                    hash TEXT PRIMARY KEY,
+                    mime TEXT NOT NULL,
+                    data BYTEA NOT NULL
+                )",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS crest_hub_url TEXT,
+                                  ADD COLUMN IF NOT EXISTS crest_level INT,
+                                  ADD COLUMN IF NOT EXISTS crest_checked_at BIGINT,
+                                  ADD COLUMN IF NOT EXISTS crest_verified BOOLEAN NOT NULL DEFAULT FALSE",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
         }
         _ => unreachable!("no schema step {version}"),
     }

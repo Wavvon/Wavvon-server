@@ -51,6 +51,8 @@ pub async fn end_membership_records(
             cover = NULL, favorite_hubs = NULL, show_hubs = NULL,
             findable_by_allies = FALSE, widget_hidden = FALSE, birthday = NULL,
             name_color = NULL, presence_status = NULL, presence_custom = NULL,
+            crest_hub_url = NULL, crest_level = NULL, crest_checked_at = NULL,
+            crest_verified = FALSE,
             approval_status = 'left', is_member = FALSE,
             exit_kind = $2, exit_at = $3, exit_by = $4
          WHERE public_key = $1",
