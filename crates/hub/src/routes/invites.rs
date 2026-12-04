@@ -608,10 +608,7 @@ async fn get_join_info(
 
     // Note: grant_role_id is intentionally never surfaced here — a public
     // preview must not leak that an invite grants an elevated role.
-    let member_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let (member_count, online_count) = public_counts(&state).await?;
 
     let hub_name =
         sqlx::query_scalar::<_, String>("SELECT value FROM hub_settings WHERE key = 'hub_name'")
@@ -621,16 +618,6 @@ async fn get_join_info(
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| state.hub_name.clone());
 
-    // Connected members, minus the invisible ones, as the roster reports them.
-    let connected: Vec<String> = state.online_users.read().await.keys().cloned().collect();
-    let online_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM users WHERE public_key = ANY($1)
-         AND presence_status IS DISTINCT FROM 'invisible'",
-    )
-    .bind(&connected)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     let description = crate::routes::hub::read_setting(&state.db, "hub_description")
         .await
         .filter(|d| !d.is_empty());
@@ -827,4 +814,24 @@ pub async fn get_join_page_or_info(
         Ok(json) => json.into_response(),
         Err((status, message)) => (status, message).into_response(),
     }
+}
+
+/// Members, and connected members minus the invisible ones as the roster
+/// reports them: what a public face of the hub (invite preview, hub card) shows.
+pub async fn public_counts(state: &AppState) -> Result<(i64, i64), (StatusCode, String)> {
+    let db_err = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
+    let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&state.db)
+        .await
+        .map_err(db_err)?;
+    let connected: Vec<String> = state.online_users.read().await.keys().cloned().collect();
+    let online: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM users WHERE public_key = ANY($1)
+         AND presence_status IS DISTINCT FROM 'invisible'",
+    )
+    .bind(&connected)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err)?;
+    Ok((members, online))
 }
