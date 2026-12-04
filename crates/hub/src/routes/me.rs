@@ -258,6 +258,9 @@ pub async fn update_me(
     if let Some(ref avatar) = req.avatar {
         update_text_field(&state.db, pk, "avatar", avatar, usize::MAX, "avatar").await?;
     }
+    if let Some(ref url) = req.crest_hub_url {
+        crate::routes::crest::set_worn(&state, pk, url).await?;
+    }
     if let Some(ref bio) = req.bio {
         update_text_field(&state.db, pk, "bio", bio, BIO_MAX, "bio").await?;
     }
@@ -570,6 +573,10 @@ fn default_approval_status() -> String {
 pub struct UpdateMeRequest {
     #[serde(default)]
     pub display_name: Option<String>,
+    /// The hub whose crest this member wears here (hub-crest.md); empty
+    /// to wear none.
+    #[serde(default)]
+    pub crest_hub_url: Option<String>,
     #[serde(default)]
     pub avatar: Option<String>,
     #[serde(default)]

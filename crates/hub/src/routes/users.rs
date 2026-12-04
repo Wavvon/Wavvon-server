@@ -178,6 +178,9 @@ pub struct UserInfo {
     /// `resolve_name_color`.
     #[serde(default)]
     pub name_color: Option<String>,
+    /// The crest worn here, from another hub (hub-crest.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crest: Option<crate::routes::crest::WornCrest>,
 }
 
 pub async fn list_users(
@@ -247,6 +250,8 @@ pub async fn list_users(
     // Checked once per request, not per row.
     let show_birthdays = crate::routes::hub::birthdays_enabled(&state.db).await;
     let color_mode = name_color_mode(&state.db).await;
+    let keys: Vec<String> = rows.iter().map(|r| r.public_key.clone()).collect();
+    let mut crests = crate::routes::crest::worn_crests(&state, &keys).await;
 
     let result: Vec<UserInfo> = rows
         .into_iter()
@@ -259,6 +264,7 @@ pub async fn list_users(
                 r.name_color.as_deref(),
             );
             UserInfo {
+                crest: crests.remove(&r.public_key),
                 online: is_online,
                 status: r.presence_status.filter(|_| is_online),
                 status_custom: r.presence_custom.filter(|_| is_online),
@@ -349,6 +355,9 @@ pub struct UserProfileResponse {
     /// How the membership ended. Only for a caller who may kick or ban.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit: Option<ExitRecord>,
+    /// The crest worn here, from another hub (hub-crest.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crest: Option<crate::routes::crest::WornCrest>,
 }
 
 #[derive(Serialize)]
@@ -428,6 +437,7 @@ async fn former_member_profile(
         birthday: None,
         name_color: None,
         former_member: true,
+        crest: None,
         exit,
     })
 }
@@ -561,6 +571,9 @@ pub async fn get_user_profile(
         })
         .collect();
 
+    let crest = crate::routes::crest::worn_crests(&state, std::slice::from_ref(&pubkey))
+        .await
+        .remove(&pubkey);
     Ok(Json(UserProfileResponse {
         public_key: pubkey,
         display_name,
@@ -579,6 +592,7 @@ pub async fn get_user_profile(
         birthday,
         name_color,
         former_member: false,
+        crest,
         exit: None,
     }))
 }

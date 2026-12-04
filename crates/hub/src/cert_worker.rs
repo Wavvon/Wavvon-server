@@ -33,6 +33,7 @@ pub fn spawn(state: Arc<AppState>) {
 pub async fn tick(state: &AppState) -> anyhow::Result<()> {
     // Rule badges ride the same tick, whatever automatic certificates do.
     crate::routes::badge_defs::evaluate_all(state).await?;
+    crate::routes::crest::refresh_stale(state).await?;
 
     // Check auto-issue setting
     let auto_issue: bool = sqlx::query_scalar::<_, String>(
