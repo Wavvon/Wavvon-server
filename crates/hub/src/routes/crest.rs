@@ -88,6 +88,13 @@ pub struct Crest {
     /// Whether the hub card opened from a crest invites to join.
     pub show_join_button: bool,
     pub levels: Vec<CrestLevel>,
+    /// Members, rounded down to ten like the directory listing. Only on
+    /// `GET /crest` of a hub that gives a crest: the hub card shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_count_approx: Option<i64>,
+    /// Connected members, not counting invisible ones, under the same rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_count: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -156,12 +163,22 @@ pub async fn load_own(state: &AppState) -> ApiResult<Crest> {
         badge_id,
         show_join_button: read_setting(db, "crest_show_join").await.as_deref() != Some("false"),
         levels,
+        member_count_approx: None,
+        online_count: None,
     })
 }
 
 /// GET /crest. Public: another hub reads it to draw this hub's crest.
 pub async fn get_crest(State(state): State<Arc<AppState>>) -> ApiResult<Json<Crest>> {
-    Ok(Json(load_own(&state).await?))
+    let mut crest = load_own(&state).await?;
+    // The counts are the hub card's, so only a hub that gives a crest, and
+    // so has a card, publishes them.
+    if crest.enabled {
+        let (members, online) = crate::routes::invites::public_counts(&state).await?;
+        crest.member_count_approx = Some(members / 10 * 10);
+        crest.online_count = Some(online);
+    }
+    Ok(Json(crest))
 }
 
 /// GET /crest/image/{level}. Public.

@@ -58,6 +58,11 @@ async fn a_crest_follows_the_badge_level_and_only_members_hold_one() {
     // A hub that never renamed itself still has a name: the one /info shows.
     assert!(!crest["hub_name"].as_str().unwrap().is_empty());
 
+    // The hub card's counts ride on the public read, members rounded to ten.
+    let public: serde_json::Value = server.get("/crest").await.json();
+    assert_eq!(public["member_count_approx"].as_i64().unwrap() % 10, 0);
+    assert!(public["online_count"].is_i64());
+
     let pk = member.public_key_hex();
     let held: serde_json::Value = server.get(&format!("/crest/{pk}")).await.json();
     assert_eq!(held["level"], 0);
@@ -87,6 +92,9 @@ async fn a_crest_follows_the_badge_level_and_only_members_hold_one() {
         .get(&format!("/crest/{pk}"))
         .await
         .assert_status(StatusCode::NOT_FOUND);
+    // A hub that gives no crest has no card, and publishes no counts.
+    let public: serde_json::Value = server.get("/crest").await.json();
+    assert!(public.get("online_count").is_none());
 }
 
 #[tokio::test]
