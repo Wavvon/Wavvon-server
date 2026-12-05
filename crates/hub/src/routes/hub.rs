@@ -409,6 +409,16 @@ pub async fn get_hub_settings(
 
     let name_color_mode = crate::routes::users::name_color_mode(&state.db).await;
 
+    // Same parsing and defaults as the readers that enforce them
+    // (auth::handlers for the lobby, routes::challenge for the difficulty).
+    let lobby_enabled: bool = read_setting(&state.db, "lobby_enabled")
+        .await
+        .map(|v| v == "1")
+        .unwrap_or(true);
+    let challenge_difficulty: String = read_setting(&state.db, "challenge_difficulty")
+        .await
+        .unwrap_or_else(|| "easy".to_string());
+
     Ok(Json(HubSettings {
         require_approval,
         invite_only,
@@ -420,6 +430,8 @@ pub async fn get_hub_settings(
         afk_channel_id,
         afk_timeout_secs,
         name_color_mode,
+        lobby_enabled,
+        challenge_difficulty,
         max_attachment_bytes,
         max_upload_bytes,
         max_preview_image_bytes,
@@ -688,6 +700,13 @@ pub struct HubSettings {
     /// "user_only", "none". Defaults to "role_over_user" when unset.
     #[serde(default = "default_name_color_mode")]
     pub name_color_mode: String,
+    /// Waiting-room switch (`PATCH /admin/settings/lobby`). Defaults to true.
+    #[serde(default = "default_true")]
+    pub lobby_enabled: bool,
+    /// Anti-spam challenge difficulty, "easy" or "medium"
+    /// (`PATCH /admin/settings/challenge`). Defaults to "easy".
+    #[serde(default = "default_challenge_difficulty")]
+    pub challenge_difficulty: String,
     /// Largest total attachment payload a single message may carry, in bytes.
     /// Was a compile-time constant, so an operator had no way to change it.
     #[serde(default = "default_attachment_cap")]
@@ -732,6 +751,10 @@ fn default_afk_timeout() -> u32 {
 
 fn default_name_color_mode() -> String {
     "role_over_user".to_string()
+}
+
+fn default_challenge_difficulty() -> String {
+    "easy".to_string()
 }
 
 fn default_true() -> bool {

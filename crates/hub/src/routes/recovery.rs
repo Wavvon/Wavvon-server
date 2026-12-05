@@ -101,6 +101,9 @@ pub struct PendingRequestAdmin {
     pub status: String,
     pub created_at: i64,
     pub attestation_count: i64,
+    /// The old key's current threshold, what `attestation_count` is measured
+    /// against; 0 when it has no recovery settings.
+    pub threshold: i64,
 }
 
 // ---------------------------------------------------------------------------
@@ -488,7 +491,7 @@ pub async fn get_my_requests(
     user: AuthUser,
 ) -> Result<Json<Vec<MyRotationRequest>>, (StatusCode, String)> {
     let rows = sqlx::query_as::<_, RotationRow>(
-        "SELECT r.id, r.old_pubkey, r.new_pubkey, r.reason, r.status, r.created_at, r.nonce,
+        "SELECT r.id, r.old_pubkey, r.new_pubkey, r.status, r.created_at, r.nonce,
                 COUNT(a.id) AS attestation_count
          FROM key_rotation_requests r
          LEFT JOIN rotation_attestations a ON a.request_id = r.id
@@ -627,13 +630,24 @@ pub async fn admin_list_pending(
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require_owner("review identity recovery requests")?;
 
-    let rows = sqlx::query_as::<_, RotationRow>(
-        "SELECT r.id, r.old_pubkey, r.new_pubkey, r.reason, r.status, r.created_at, r.nonce,
-                COUNT(a.id) AS attestation_count
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: String,
+        old_pubkey: String,
+        new_pubkey: String,
+        reason: Option<String>,
+        status: String,
+        created_at: i64,
+        attestation_count: i64,
+        threshold: Option<i64>,
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT r.id, r.old_pubkey, r.new_pubkey, r.reason, r.status, r.created_at,
+                (SELECT COUNT(*) FROM rotation_attestations a WHERE a.request_id = r.id) AS attestation_count,
+                s.threshold
          FROM key_rotation_requests r
-         LEFT JOIN rotation_attestations a ON a.request_id = r.id
+         LEFT JOIN recovery_settings s ON s.owner_pubkey = r.old_pubkey
          WHERE r.status = 'ready_for_review'
-         GROUP BY r.id
          ORDER BY r.created_at DESC",
     )
     .fetch_all(&state.db)
@@ -650,6 +664,7 @@ pub async fn admin_list_pending(
             status: r.status,
             created_at: r.created_at,
             attestation_count: r.attestation_count,
+            threshold: r.threshold.unwrap_or(0),
         })
         .collect();
 
@@ -818,7 +833,7 @@ async fn fetch_rotation_request(
     id: &str,
 ) -> Result<RotationRow, (StatusCode, String)> {
     sqlx::query_as::<_, RotationRow>(
-        "SELECT r.id, r.old_pubkey, r.new_pubkey, r.reason, r.status, r.created_at, r.nonce,
+        "SELECT r.id, r.old_pubkey, r.new_pubkey, r.status, r.created_at, r.nonce,
                 COUNT(a.id) AS attestation_count
          FROM key_rotation_requests r
          LEFT JOIN rotation_attestations a ON a.request_id = r.id
@@ -842,7 +857,6 @@ struct RotationRow {
     id: String,
     old_pubkey: String,
     new_pubkey: String,
-    reason: Option<String>,
     nonce: Option<String>,
     status: String,
     created_at: i64,
