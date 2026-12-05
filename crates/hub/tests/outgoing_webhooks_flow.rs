@@ -776,3 +776,48 @@ async fn info_omits_webhooks_without_message_content_and_disabled_ones() {
     let info: serde_json::Value = server.get("/info").await.json();
     assert!(info.get("message_disclosures").is_none());
 }
+
+#[tokio::test]
+async fn info_counts_channels_everyone_cannot_view_without_naming_them() {
+    let server = common::setup().await;
+    let owner_token = common::authenticate(&server, &Identity::generate()).await;
+
+    let mut ids = Vec::new();
+    for name in ["meteo", "board-secret"] {
+        let chan: serde_json::Value = server
+            .post("/channels")
+            .authorization_bearer(&owner_token)
+            .json(&json!({ "name": name }))
+            .await
+            .json();
+        ids.push(chan["id"].as_str().unwrap().to_string());
+    }
+    server
+        .put(&format!(
+            "/channels/{}/permissions/builtin-everyone",
+            ids[1]
+        ))
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "allow": [], "deny": ["messages.read", "voice.join"] }))
+        .await
+        .assert_status_ok();
+
+    let id = make_webhook(&server, &owner_token, "https://example.com/hook").await;
+    server
+        .put(&format!("/admin/outgoing-webhooks/{id}/subscriptions"))
+        .authorization_bearer(&owner_token)
+        .json(&json!({
+            "subscriptions": [{ "event": "message.created", "channels": ids }]
+        }))
+        .await
+        .assert_status_ok();
+
+    let info: serde_json::Value = server.get("/info").await.json();
+    let list = info["message_disclosures"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["channels"].as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["channels"][0]["name"], "meteo");
+    assert_eq!(list[0]["private_channels"], 1);
+    let raw = info.to_string();
+    assert!(!raw.contains("board-secret") && !raw.contains(&ids[1]));
+}

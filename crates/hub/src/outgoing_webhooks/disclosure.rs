@@ -4,10 +4,12 @@
 //! setting: an admin cannot hide a webhook by forgetting to flip a switch.
 //! See decisions.md, "No message leaves a hub unannounced".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+
+use crate::permissions::{everyone_channel_permissions, MESSAGES_READ, VOICE_JOIN};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DisclosedChannel {
@@ -20,10 +22,18 @@ pub struct MessageDisclosure {
     /// Host of the webhook URL only: the path and query may carry a token.
     pub host: String,
     pub channels: Vec<DisclosedChannel>,
+    /// Covered channels `@everyone` cannot view: counted, never named, because
+    /// `GET /info` is unauthenticated.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub private_channels: u32,
     /// A hub-scope subscription to a message event, which no channel list
     /// narrows.
     #[serde(default)]
     pub all_channels: bool,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 pub fn host_of(raw: &str) -> Option<String> {
@@ -55,23 +65,32 @@ pub async fn message_disclosures(db: &PgPool) -> Vec<MessageDisclosure> {
 
     let mut by_webhook: BTreeMap<String, MessageDisclosure> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
     for row in rows {
         let entry = by_webhook.entry(row.webhook_id.clone()).or_insert_with(|| {
             order.push(row.webhook_id.clone());
             MessageDisclosure {
                 host: host_of(&row.url).unwrap_or_default(),
                 channels: Vec::new(),
+                private_channels: 0,
                 all_channels: false,
             }
         });
         if row.channel_id.is_empty() {
             entry.all_channels = true;
         } else if let Some(name) = row.channel_name {
-            if !entry.channels.iter().any(|c| c.id == row.channel_id) {
-                entry.channels.push(DisclosedChannel {
-                    id: row.channel_id,
-                    name,
-                });
+            if seen.insert((row.webhook_id.clone(), row.channel_id.clone())) {
+                let open = everyone_channel_permissions(db, &row.channel_id)
+                    .await
+                    .is_ok_and(|p| p.has(VOICE_JOIN) || p.has(MESSAGES_READ));
+                if open {
+                    entry.channels.push(DisclosedChannel {
+                        id: row.channel_id,
+                        name,
+                    });
+                } else {
+                    entry.private_channels += 1;
+                }
             }
         }
     }
