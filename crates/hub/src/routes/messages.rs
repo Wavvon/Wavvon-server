@@ -138,8 +138,8 @@ async fn enforce_slowmode(
 
 /// `send_message` with the caller's effective permissions on the channel
 /// already resolved. A federating peer is not a member, so its permissions come
-/// from the alliance share (`permissions::everyone_channel_permissions`), not
-/// from roles.
+/// from what the channel grants the alliance roles
+/// (`permissions::visitor_channel_permissions`), not from roles.
 pub async fn send_message_with(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
@@ -534,6 +534,31 @@ pub async fn delete_message(
     user: AuthUser,
     Path((channel_id, message_id)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    let may_manage = permissions::user_permissions(&state.db, &user.public_key)
+        .await?
+        .has(permissions::MESSAGES_MANAGE);
+    delete_message_as(
+        &state,
+        &user.public_key,
+        &channel_id,
+        &message_id,
+        may_manage,
+    )
+    .await
+}
+
+/// Deletes `message_id` on behalf of `actor`: their own message always,
+/// anyone's when `may_manage`. The caller decides what `may_manage` rests on:
+/// a member's hub-wide permission, or what a channel grants a visitor's roles.
+pub(crate) async fn delete_message_as(
+    state: &Arc<AppState>,
+    actor: &str,
+    channel_id: &str,
+    message_id: &str,
+    may_manage: bool,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let channel_id = channel_id.to_string();
+    let message_id = message_id.to_string();
     let row: Option<(String, String, Option<String>)> =
         sqlx::query_as("SELECT sender, channel_id, reply_to FROM messages WHERE id = $1")
             .bind(&message_id)
@@ -551,9 +576,11 @@ pub async fn delete_message(
     }
 
     // Author can always delete their own. Others need manage_messages.
-    if sender != user.public_key {
-        let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-        perms.require(permissions::MESSAGES_MANAGE)?;
+    if sender != actor && !may_manage {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Missing permission: {}", permissions::MESSAGES_MANAGE),
+        ));
     }
 
     sqlx::query("DELETE FROM messages WHERE id = $1")

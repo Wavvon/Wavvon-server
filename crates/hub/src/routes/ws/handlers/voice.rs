@@ -102,7 +102,21 @@ pub(in crate::routes::ws) async fn handle_voice_join(
     // somebody with the authority to move people put this one here, and that
     // move is the authorization. Still the single enforcement point that
     // bypasses the gate; the grant is never consulted anywhere else.
-    match crate::permissions::channel_permissions(&state.db, &cs.public_key, &channel_id).await {
+    //
+    // A visitor holds no role here: what the channel grants the alliance's
+    // roles, from the visit's own record, is the whole answer.
+    let gate = if cs.alliance_voice_channel.is_some() {
+        match crate::routes::alliances::visitor_context(&state.db, &cs.public_key).await {
+            Some(ctx) => ctx.permissions(&state.db).await,
+            None => Err((
+                axum::http::StatusCode::FORBIDDEN,
+                "no live visit".to_string(),
+            )),
+        }
+    } else {
+        crate::permissions::channel_permissions(&state.db, &cs.public_key, &channel_id).await
+    };
+    match gate {
         Ok(perms) if !perms.has(crate::permissions::VOICE_JOIN) => {
             let has_grant = state
                 .staging_voice_grants
@@ -111,11 +125,7 @@ pub(in crate::routes::ws) async fn handle_voice_join(
                 .get(&cs.public_key)
                 .map(|grants| grants.contains(&channel_id))
                 .unwrap_or(false);
-            // An alliance visitor holds no roles here, by design, so the gate
-            // could only ever refuse them. The grant they were admitted on is
-            // their authorization, and it was matched to this channel above.
-            let visiting = cs.alliance_voice_channel.as_deref() == Some(channel_id.as_str());
-            if !has_grant && !visiting {
+            if !has_grant {
                 return send_error(
                     ws_tx,
                     "voice_join",

@@ -176,7 +176,7 @@ async fn an_allied_peer_reaches_only_what_the_alliance_shares() {
 }
 
 #[tokio::test]
-async fn a_shared_channel_locked_for_everyone_stops_reading_through_the_alliance() {
+async fn a_shared_channel_locked_for_the_alliance_base_role_stops_reading_through_it() {
     let (h, owner) = closed_hub().await;
     let text = make_channel(&h, &owner, "text").await;
     let forum: serde_json::Value = h
@@ -227,6 +227,20 @@ async fn a_shared_channel_locked_for_everyone_stops_reading_through_the_alliance
 
     for ch in [&text, &forum] {
         h.put(&format!("/channels/{ch}/permissions/builtin-everyone"))
+            .authorization_bearer(&owner)
+            .json(&json!({ "allow": [], "deny": ["messages.read"] }))
+            .await
+            .assert_status_success();
+    }
+    for path in &reads {
+        h.get(path)
+            .authorization_bearer(&token)
+            .await
+            .assert_status_ok();
+    }
+
+    for ch in [&text, &forum] {
+        h.put(&format!("/channels/{ch}/permissions/alleati-{aid}"))
             .authorization_bearer(&owner)
             .json(&json!({ "allow": [], "deny": ["messages.read"] }))
             .await

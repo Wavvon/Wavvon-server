@@ -202,6 +202,47 @@ permission_catalogue! {
 pub const BUILTIN_OWNER_ROLE_ID: &str = "builtin-owner";
 pub const BUILTIN_EVERYONE_ROLE_ID: &str = "builtin-everyone";
 
+/// The base alliance role every visitor from an allied hub holds ("Alleati").
+/// Derived from the alliance id rather than stored: it exists in every
+/// alliance, cannot be renamed or removed, and has no row to get out of step.
+pub fn alliance_base_role_id(alliance_id: &str) -> String {
+    format!("alleati-{alliance_id}")
+}
+
+pub fn is_alliance_base_role_id(role_id: &str) -> bool {
+    role_id.starts_with("alleati-")
+}
+
+/// Whether an alliance role may be granted `permission` in a channel: the
+/// catalogue's channel-scoped entries, minus bans. A ban is a decision about a
+/// person's membership of this hub, which an ally's visitor never has.
+pub fn alliance_grantable(permission: &str) -> bool {
+    scope_of(permission).is_some_and(Scope::allows_channel)
+        && !matches!(
+            permission,
+            MODERATION_BAN_TEMPORARY | MODERATION_BAN_PERMANENT
+        )
+}
+
+/// As [`validate_channel_overwrite`], for an overwrite naming an alliance role:
+/// hub-scoped permissions and bans are refused with 400.
+pub fn validate_alliance_overwrite<'a>(
+    permissions: impl IntoIterator<Item = &'a str>,
+) -> Result<(), (StatusCode, String)> {
+    for p in permissions {
+        if scope_of(p).is_none() {
+            return Err((StatusCode::BAD_REQUEST, format!("unknown permission: {p}")));
+        }
+        if !alliance_grantable(p) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("{p} cannot be granted to an alliance role"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The scope of `id`, or `None` if the server does not know it.
 pub fn scope_of(id: &str) -> Option<Scope> {
     CATALOGUE.iter().find(|p| p.id == id).map(|p| p.scope)
@@ -602,9 +643,8 @@ pub async fn channel_permissions(
 /// `builtin-everyone` floor, adjusted by that role's overwrites on the channel
 /// and its ancestors, and nothing else. A federating peer holds no role of its
 /// own, so this is the ceiling for an act done on the strength of an alliance
-/// share (a message posted into a channel the alliance shares) — it can never
-/// exceed what an ordinary member could do there, and a channel locked for
-/// `everyone` stays locked.
+/// share. Only the public widget asks it now: a visitor from an allied hub is
+/// judged by [`visitor_channel_permissions`], and `everyone` plays no part.
 pub async fn everyone_channel_permissions(
     db: &PgPool,
     channel_id: &str,
@@ -616,6 +656,55 @@ pub async fn everyone_channel_permissions(
     Ok(UserPermissions {
         roles: Vec::new(),
         effective: fold_overwrites(&baseline, &chain, &rows),
+        max_priority: 0,
+        is_owner: false,
+    })
+}
+
+/// What a visitor from an allied hub may do in `channel_id`: the base role
+/// "Alleati" plus the alliance roles its home hub vouched for, folded from this
+/// channel's overwrites for those roles and nothing else. There is no hub-wide
+/// baseline: a visitor holds no role here, so what the owning hub grants the
+/// alliance in the channel is the whole answer, and `@everyone` never enters.
+///
+/// A vouched id this hub's copy of the role list does not know (or has
+/// removed) is ignored, so a hub cannot name a role into existence.
+pub async fn visitor_channel_permissions(
+    db: &PgPool,
+    alliance_id: &str,
+    vouched_role_ids: &[String],
+    channel_id: &str,
+) -> Result<UserPermissions, (StatusCode, String)> {
+    let mut role_ids = vec![alliance_base_role_id(alliance_id)];
+    if !vouched_role_ids.is_empty() {
+        let live: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM alliance_roles
+             WHERE alliance_id = $1 AND id = ANY($2) AND NOT deleted",
+        )
+        .bind(alliance_id)
+        .bind(vouched_role_ids)
+        .fetch_all(db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        role_ids.extend(live);
+    }
+    let chain = ancestor_chain(db, channel_id).await?;
+    let rows = sqlx::query_as::<_, OverwriteRow>(
+        "SELECT channel_id, role_id, permission, allow
+         FROM channel_alliance_overwrites
+         WHERE alliance_id = $1 AND channel_id = ANY($2) AND role_id = ANY($3)",
+    )
+    .bind(alliance_id)
+    .bind(&chain)
+    .bind(&role_ids)
+    .fetch_all(db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let mut effective = fold_overwrites(&HashSet::new(), &chain, &rows);
+    effective.retain(|p| alliance_grantable(p));
+    Ok(UserPermissions {
+        roles: Vec::new(),
+        effective,
         max_priority: 0,
         is_owner: false,
     })

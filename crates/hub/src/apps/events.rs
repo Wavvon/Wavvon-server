@@ -39,6 +39,30 @@ pub async fn publish_hub_event(
     channel_id: Option<&str>,
     payload: serde_json::Value,
 ) {
+    publish_hub_event_from(
+        state,
+        event_type,
+        actor_pubkey,
+        target_pubkey,
+        channel_id,
+        None,
+        payload,
+    )
+    .await;
+}
+
+/// As [`publish_hub_event`], for an act by a visitor from an allied hub: the
+/// audit row also records that hub, since the visitor has no account here to
+/// say where they came from.
+pub async fn publish_hub_event_from(
+    state: &Arc<AppState>,
+    event_type: &str,
+    actor_pubkey: Option<&str>,
+    target_pubkey: Option<&str>,
+    channel_id: Option<&str>,
+    origin_hub_pubkey: Option<&str>,
+    payload: serde_json::Value,
+) {
     let seq = match next_seq(state).await {
         Ok(s) => s,
         Err(e) => {
@@ -52,8 +76,8 @@ pub async fn publish_hub_event(
     let payload_json = payload.to_string();
 
     if let Err(e) = sqlx::query(
-        "INSERT INTO hub_audit_log(id, seq, event_type, at, actor_pubkey, target_pubkey, channel_id, payload_json)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+        "INSERT INTO hub_audit_log(id, seq, event_type, at, actor_pubkey, target_pubkey, channel_id, payload_json, origin_hub_pubkey)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
     )
     .bind(&id)
     .bind(seq)
@@ -63,6 +87,7 @@ pub async fn publish_hub_event(
     .bind(target_pubkey)
     .bind(channel_id)
     .bind(&payload_json)
+    .bind(origin_hub_pubkey)
     .execute(&state.db)
     .await
     {

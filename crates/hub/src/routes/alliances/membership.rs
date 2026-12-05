@@ -286,6 +286,8 @@ pub(super) async fn do_join_alliance(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     }
 
+    super::roles::pull_roles(state, inviter_url, &token, &detail.id).await;
+
     // Cache the inviter's session token for future federation calls.
     let inviter_pubkey: Option<String> = sqlx::query_scalar(
         "SELECT hub_public_key FROM alliance_members WHERE alliance_id = $1 AND hub_url = $2",
@@ -1016,6 +1018,7 @@ pub(super) async fn reconcile_members(state: &Arc<AppState>, alliance_id: &str) 
             );
         }
     }
+    super::roles::pull_all_roles(state, alliance_id).await;
 }
 
 /// A member address is a base URL the hub appends paths to. A path is fine

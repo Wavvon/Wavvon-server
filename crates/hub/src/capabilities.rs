@@ -57,6 +57,13 @@ pub const CAPABILITIES: &[&str] = &[
     // client does not offer a delegation an older hub, where all ten endpoints
     // want the hub-wide permission, would answer 403 to.
     "alliance.permissions",
+    // Alliance roles: `GET/POST /alliances/{id}/roles` is one shared list, a
+    // visitor's powers on a shared channel come from the base role "Alleati"
+    // plus the roles its home hub vouches for, and a channel's permissions
+    // accept those roles next to the hub's own. Replaces the per-share
+    // `forum_remote_write` and `voice_remote_join` policies, which a client
+    // must not offer here.
+    "alliance.roles",
     // A program lists the permissions it needs in `PUT /me/app/profile`
     // (`needs`), `GET /admin/apps` shows each with whether it already holds
     // it, and `POST /admin/apps/{pubkey}/needs/grant` (or `/grant-all`) grants
