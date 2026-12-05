@@ -198,6 +198,53 @@ async fn a_ban_from_the_report_queue_is_an_ordinary_ban() {
 }
 
 #[tokio::test]
+async fn lifting_a_ban_is_recorded_once_and_counts_as_staff() {
+    let hub = hub().await;
+    let target = Identity::generate();
+    common::authenticate(&hub.server, &target).await;
+    let target_key = target.public_key_hex();
+    hub.server
+        .post("/moderation/bans")
+        .authorization_bearer(&hub.owner_token)
+        .json(&json!({ "target_public_key": target_key, "reason": "spam" }))
+        .await
+        .assert_status(StatusCode::CREATED);
+
+    // Someone who may not unban changes nothing and records nothing.
+    let bystander = common::authenticate(&hub.server, &Identity::generate()).await;
+    hub.server
+        .delete(&format!("/moderation/bans/{target_key}"))
+        .authorization_bearer(&bystander)
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    assert!(events_of(&hub, "member.unbanned").await.is_empty());
+
+    hub.server
+        .delete(&format!("/moderation/bans/{target_key}"))
+        .authorization_bearer(&hub.owner_token)
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    // A second unban finds no ban to lift.
+    hub.server
+        .delete(&format!("/moderation/bans/{target_key}"))
+        .authorization_bearer(&hub.owner_token)
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+
+    let lifted = events_of(&hub, "member.unbanned").await;
+    assert_eq!(lifted.len(), 1, "{lifted:?}");
+    assert_eq!(lifted[0]["actor_pubkey"], hub.owner.public_key_hex());
+    assert_eq!(lifted[0]["target_pubkey"], target_key);
+
+    let staff: Vec<String> = audit(&hub, "staff_only=true")
+        .await
+        .iter()
+        .map(|e| e["event_type"].as_str().unwrap().to_string())
+        .collect();
+    assert!(staff.contains(&"member.unbanned".to_string()), "{staff:?}");
+}
+
+#[tokio::test]
 async fn a_moderator_deleting_a_message_is_recorded_and_an_author_is_not() {
     let hub = hub().await;
     let ch = channel(&hub).await;
