@@ -104,6 +104,9 @@ pub const CAPABILITIES: &[&str] = &[
     // message_id and created_at (sent alongside) and the member set. A client
     // seeing this signs v2; a hub without it still takes v1.
     "dms.plaintext.v2",
+    // Adding and deleting custom emoji takes `emojis.manage`, no longer
+    // `hub.appearance`; a role editor offers the permission only with this.
+    "emojis.manage",
     // Hub events `member.joined` / `member.left` mean joining and leaving the
     // hub itself; the voice-channel pair is `voice.joined` / `voice.left`. On
     // an older hub `member.joined` still means a voice join, so an app must

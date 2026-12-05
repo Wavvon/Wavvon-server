@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 28;
+pub const SCHEMA_VERSION: i32 = 29;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -588,6 +588,18 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             sqlx::query(
                 "DELETE FROM hub_settings
                  WHERE key IN ('moderation_webhook_url', 'moderation_webhook_secret')",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        // Custom emoji got their own permission; whoever could manage the hub's
+        // look keeps the ability to manage emoji.
+        29 => {
+            sqlx::query(
+                "INSERT INTO role_permissions (role_id, permission)
+                 SELECT role_id, 'emojis.manage' FROM role_permissions
+                 WHERE permission = 'hub.appearance'
+                 ON CONFLICT DO NOTHING",
             )
             .execute(&mut *conn)
             .await?;

@@ -516,3 +516,27 @@ async fn step_28_removes_the_moderation_webhook_settings() {
     .unwrap();
     assert_eq!(left, 0);
 }
+
+#[tokio::test]
+async fn step_29_grants_emoji_to_every_role_holding_hub_appearance() {
+    let (pool, _guard) = common::create_test_db().await;
+
+    for sql in [
+        "INSERT INTO roles (id, name, priority, created_at) VALUES ('r-look', 'Look', 1, 1)",
+        "INSERT INTO roles (id, name, priority, created_at) VALUES ('r-other', 'Other', 1, 1)",
+        "INSERT INTO role_permissions (role_id, permission) VALUES ('r-look', 'hub.appearance')",
+        "INSERT INTO role_permissions (role_id, permission) VALUES ('r-other', 'hub.settings')",
+        "UPDATE schema_version SET version = 28",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+
+    let holders: Vec<String> = sqlx::query_scalar(
+        "SELECT role_id FROM role_permissions WHERE permission = 'emojis.manage' AND role_id LIKE 'r-%'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(holders, vec!["r-look".to_string()]);
+}

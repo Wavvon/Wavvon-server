@@ -47,6 +47,7 @@ pub fn category(id: &str) -> &'static str {
         | "badges.programs" | "hub.admission" => "members",
         "hub.settings"
         | "hub.appearance"
+        | "emojis.manage"
         | "stickers.packs.manage"
         | "stickers.moderate"
         | "directory.publish" => "hub",
