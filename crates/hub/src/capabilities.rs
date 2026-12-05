@@ -289,6 +289,11 @@ pub const CAPABILITIES: &[&str] = &[
     // `voice_joined`, `voice_rtc_offer` with the token is answered by
     // `voice_rtc_answer`. A client picks this transport only here.
     "voice.webrtc",
+    // `GET /info` carries `message_disclosures`: each active outgoing webhook
+    // subscribed to a message event, with the channels it covers and the host
+    // of its URL. Derived, not a setting. A client shows the card line only
+    // here: on an older hub an absent list means nothing.
+    "webhooks.disclosure",
     // Webhook deliveries (app dispatch, outgoing webhooks) carry
     // `X-Wavvon-Signature-V1` over the timestamp and the body. Advertised so a
     // program can tell a hub that never sends it from a replayed request

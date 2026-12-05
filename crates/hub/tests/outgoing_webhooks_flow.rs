@@ -670,3 +670,109 @@ where
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Disclosure on GET /info
+// ---------------------------------------------------------------------------
+
+async fn make_webhook(server: &TestServer, token: &str, url: &str) -> String {
+    let created: serde_json::Value = server
+        .post("/admin/outgoing-webhooks")
+        .authorization_bearer(token)
+        .json(&json!({ "url": url }))
+        .await
+        .json();
+    created["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn info_discloses_message_webhook_with_host_only() {
+    let server = common::setup().await;
+    let owner_token = common::authenticate(&server, &Identity::generate()).await;
+
+    let chan: serde_json::Value = server
+        .post("/channels")
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "name": "meteo" }))
+        .await
+        .json();
+    let channel_id = chan["id"].as_str().unwrap().to_string();
+
+    let id = make_webhook(
+        &server,
+        &owner_token,
+        "https://example.com/hook/s3cret?t=abc",
+    )
+    .await;
+    server
+        .put(&format!("/admin/outgoing-webhooks/{id}/subscriptions"))
+        .authorization_bearer(&owner_token)
+        .json(&json!({
+            "subscriptions": [{ "event": "message.created", "channels": [channel_id] }]
+        }))
+        .await
+        .assert_status_ok();
+
+    let resp = server.get("/info").await;
+    resp.assert_status_ok();
+    let info: serde_json::Value = resp.json();
+    assert!(info["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c == "webhooks.disclosure"));
+    let list = info["message_disclosures"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["host"], "example.com");
+    assert_eq!(list[0]["channels"][0]["id"], channel_id);
+    assert_eq!(list[0]["channels"][0]["name"], "meteo");
+    let raw = info.to_string();
+    assert!(!raw.contains("s3cret") && !raw.contains("t=abc"));
+}
+
+#[tokio::test]
+async fn info_omits_webhooks_without_message_content_and_disabled_ones() {
+    let server = common::setup().await;
+    let owner_token = common::authenticate(&server, &Identity::generate()).await;
+
+    let chan: serde_json::Value = server
+        .post("/channels")
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "name": "meteo" }))
+        .await
+        .json();
+    let channel_id = chan["id"].as_str().unwrap().to_string();
+
+    let members_only = make_webhook(&server, &owner_token, "https://example.org/hook").await;
+    server
+        .put(&format!(
+            "/admin/outgoing-webhooks/{members_only}/subscriptions"
+        ))
+        .authorization_bearer(&owner_token)
+        .json(&json!({
+            "subscriptions": [{ "event": "member.joined" }, { "event": "member.banned" }]
+        }))
+        .await
+        .assert_status_ok();
+
+    let disabled = make_webhook(&server, &owner_token, "https://example.net/hook").await;
+    server
+        .put(&format!(
+            "/admin/outgoing-webhooks/{disabled}/subscriptions"
+        ))
+        .authorization_bearer(&owner_token)
+        .json(&json!({
+            "subscriptions": [{ "event": "message.created", "channels": [channel_id] }]
+        }))
+        .await
+        .assert_status_ok();
+    server
+        .patch(&format!("/admin/outgoing-webhooks/{disabled}"))
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "active": false }))
+        .await
+        .assert_status_ok();
+
+    let info: serde_json::Value = server.get("/info").await.json();
+    assert!(info.get("message_disclosures").is_none());
+}
