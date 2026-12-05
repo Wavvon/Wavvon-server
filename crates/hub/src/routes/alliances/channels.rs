@@ -73,6 +73,60 @@ async fn owning_member(
     Ok(None)
 }
 
+/// How many channels the members of `alliance_id` share into it: this hub's
+/// own effective set plus each other member's, asked over federation. A
+/// category is a container rather than a channel, so it is not counted; a
+/// member that cannot be reached is left out of the sum.
+pub(super) async fn shared_channel_count(
+    state: &AppState,
+    alliance_id: &str,
+) -> Result<i64, (StatusCode, String)> {
+    let channels = |rows: &[SharedChannelResponse]| rows.iter().filter(|c| !c.is_category).count();
+
+    let local = effective_shared_channels(&state.db, alliance_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let mut count = local.iter().filter(|c| !c.is_category).count();
+
+    let members = sqlx::query_as::<_, MemberRow>(
+        "SELECT hub_public_key, hub_name, hub_url, joined_at FROM alliance_members WHERE alliance_id = $1 AND hub_public_key != $2",
+    )
+    .bind(alliance_id)
+    .bind(state.hub_identity.public_key_hex())
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+    for member in members {
+        for retry in [false, true] {
+            let Some(token) = crate::federation::peer_token(state, &member.hub_url).await else {
+                break;
+            };
+            match state
+                .federation_client
+                .get_alliance_shared_channels(&member.hub_url, &token, alliance_id)
+                .await
+            {
+                Ok(shared) => {
+                    count += channels(&shared);
+                    break;
+                }
+                Err(_) if !retry => {
+                    crate::federation::forget_peer_token(state, &member.hub_url).await
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Shared-channel count for alliance {alliance_id}: {} unreachable: {e}",
+                        member.hub_url
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    Ok(count as i64)
+}
+
 pub(super) async fn effective_shared_channels(
     db: &sqlx::PgPool,
     alliance_id: &str,

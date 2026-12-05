@@ -636,6 +636,7 @@ impl FederationClient {
         base_url: &str,
         from_hub_pubkey: &str,
         from_hub_url: &str,
+        from_hub_name: &str,
         label: &str,
         note: Option<&str>,
         payload: &str,
@@ -647,6 +648,7 @@ impl FederationClient {
             .json(&serde_json::json!({
                 "from_hub_pubkey": from_hub_pubkey,
                 "from_hub_url": from_hub_url,
+                "from_hub_name": from_hub_name,
                 "label": label,
                 "note": note,
                 "payload": payload,

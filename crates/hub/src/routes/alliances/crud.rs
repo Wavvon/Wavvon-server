@@ -56,6 +56,7 @@ pub async fn create_alliance(
             name: req.name,
             created_by: user.public_key,
             created_at: now,
+            member_hub_names: Vec::new(),
         }),
     ))
 }
@@ -88,9 +89,28 @@ pub async fn list_alliances(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
+    // The other members of every alliance listed, in one query.
+    let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let partners: Vec<(String, String)> = sqlx::query_as(
+        "SELECT alliance_id, hub_name FROM alliance_members
+         WHERE alliance_id = ANY($1) AND hub_public_key != $2
+         ORDER BY joined_at, hub_public_key",
+    )
+    .bind(&ids)
+    .bind(state.hub_identity.public_key_hex())
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let mut names: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for (alliance_id, hub_name) in partners {
+        names.entry(alliance_id).or_default().push(hub_name);
+    }
+
     Ok(Json(
         rows.into_iter()
             .map(|r| AllianceResponse {
+                member_hub_names: names.remove(&r.id).unwrap_or_default(),
                 id: r.id,
                 name: r.name,
                 created_by: r.created_by,

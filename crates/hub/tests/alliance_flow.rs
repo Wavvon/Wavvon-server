@@ -2939,3 +2939,223 @@ async fn an_invite_to_an_alliance_already_joined_is_refused() {
         .unwrap();
     assert_eq!(resp.status(), 409);
 }
+
+/// #536: the invited hub is not a member and cannot ask the alliance, so the
+/// inviter states its members and how many channels they share. The count
+/// spans members (hub B's channel is asked over federation) and leaves
+/// categories out.
+#[tokio::test]
+async fn a_pushed_invite_names_the_members_and_counts_shared_channels() {
+    let (hub_a_url, _a, _ga) = start_hub("hub-a").await;
+    let (hub_b_url, _b, _gb) = start_hub("hub-b").await;
+    let (hub_c_url, _c, _gc) = start_hub("hub-c").await;
+    let client = reqwest::Client::new();
+    let token_a = authenticate_user(&hub_a_url, &Identity::generate()).await;
+    let token_b = authenticate_user(&hub_b_url, &Identity::generate()).await;
+    let token_c = authenticate_user(&hub_c_url, &Identity::generate()).await;
+
+    let alliance: AllianceResponse = client
+        .post(format!("{hub_a_url}/alliances"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "name": "Cieli del Nord" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(alliance.member_hub_names.is_empty());
+
+    let share = |hub: String, token: String, body: serde_json::Value| {
+        let client = client.clone();
+        let id = alliance.id.clone();
+        async move {
+            let resp = client
+                .post(format!("{hub}/alliances/{id}/channels"))
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+        }
+    };
+
+    // Hub A: a category shared with its one channel, and a lone channel.
+    let category = create_channel(
+        &client,
+        &hub_a_url,
+        &token_a,
+        json!({ "name": "raids", "is_category": true }),
+    )
+    .await;
+    create_channel(
+        &client,
+        &hub_a_url,
+        &token_a,
+        json!({ "name": "strat", "parent_id": category.id }),
+    )
+    .await;
+    let general = create_channel(&client, &hub_a_url, &token_a, json!({ "name": "general" })).await;
+    share(
+        hub_a_url.clone(),
+        token_a.clone(),
+        json!({ "channel_id": category.id, "include_descendants": true }),
+    )
+    .await;
+    share(
+        hub_a_url.clone(),
+        token_a.clone(),
+        json!({ "channel_id": general.id }),
+    )
+    .await;
+
+    // Hub B joins and shares one channel of its own.
+    let invite: AllianceInviteResponse = client
+        .post(format!("{hub_a_url}/alliances/{}/invite", alliance.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{hub_b_url}/alliances/join"))
+        .bearer_auth(&token_b)
+        .json(&json!({
+            "inviter_hub_url": hub_a_url,
+            "alliance_id": alliance.id,
+            "invite_token": invite.token,
+            "own_hub_url": hub_b_url,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let b_chat = create_channel(&client, &hub_b_url, &token_b, json!({ "name": "b-chat" })).await;
+    share(
+        hub_b_url.clone(),
+        token_b.clone(),
+        json!({ "channel_id": b_chat.id }),
+    )
+    .await;
+
+    // Hub A pushes an invite to hub C.
+    let resp = client
+        .post(format!("{hub_a_url}/alliances/{}/push-invite", alliance.id))
+        .bearer_auth(&token_a)
+        .json(&json!({ "target_hub_url": hub_c_url, "own_hub_url": hub_a_url }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "push-invite: {}",
+        resp.text().await.unwrap_or_default()
+    );
+
+    let pending: Vec<PendingAllianceInviteRow> = client
+        .get(format!("{hub_c_url}/alliances/pending-invites"))
+        .bearer_auth(&token_c)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].from_hub_name, "hub-a");
+    // Oldest first, but both joined within the same second here.
+    let mut members = pending[0].member_hub_names.clone().unwrap_or_default();
+    members.sort();
+    assert_eq!(members, vec!["hub-a".to_string(), "hub-b".to_string()]);
+    assert_eq!(pending[0].shared_channel_count, Some(3));
+
+    // The members themselves list each other by name.
+    for (hub, token, partner) in [
+        (&hub_a_url, &token_a, "hub-b"),
+        (&hub_b_url, &token_b, "hub-a"),
+    ] {
+        let listed: Vec<AllianceResponse> = client
+            .get(format!("{hub}/alliances"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].member_hub_names, vec![partner.to_string()]);
+    }
+}
+
+/// #536: an invite from a hub that predates the names lists them as null, and
+/// a sender cannot park an unbounded list here.
+#[tokio::test]
+async fn pushed_invite_names_are_optional_and_bounded() {
+    let (hub_url, _state, _guard) = start_hub("hub-b").await;
+    let client = reqwest::Client::new();
+    let admin = authenticate_user(&hub_url, &Identity::generate()).await;
+    let sender = Identity::generate();
+    let token = wavvon_hub::federation::client::FederationClient::new()
+        .authenticate(&hub_url, &sender)
+        .await
+        .unwrap();
+    let invite = |extra: serde_json::Value| {
+        let mut body = json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "alliance_id": "a1",
+            "alliance_name": "Old Pact",
+            "from_hub_url": "https://old.example",
+            "from_hub_name": "Old Hub",
+            "from_hub_public_key": sender.public_key_hex(),
+            "invite_token": "t",
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    };
+
+    let too_many: Vec<String> = (0..257).map(|i| format!("hub {i}")).collect();
+    for extra in [
+        json!({ "member_hub_names": too_many }),
+        json!({ "member_hub_names": ["x".repeat(201)] }),
+        json!({ "shared_channel_count": -1 }),
+    ] {
+        let resp = client
+            .post(format!("{hub_url}/federation/alliance-invite"))
+            .bearer_auth(&token)
+            .json(&invite(extra))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+    }
+
+    let resp = client
+        .post(format!("{hub_url}/federation/alliance-invite"))
+        .bearer_auth(&token)
+        .json(&invite(json!({})))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let pending: serde_json::Value = client
+        .get(format!("{hub_url}/alliances/pending-invites"))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = pending.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["member_hub_names"].is_null());
+    assert!(rows[0]["shared_channel_count"].is_null());
+}

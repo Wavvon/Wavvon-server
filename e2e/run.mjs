@@ -15,7 +15,7 @@
 //
 // Usage:  node e2e/run.mjs [stage...]
 //         stages: hubs alliance voice certs permissions pgupgrade challenge alliancesplit
-//                 allianceroles alliancedelegate alliancepeople alliancestress alliancechurn alliancedrift stickers attachments farm crossfarm
+//                 allianceroles alliancedelegate alliancepeople alliancestress alliancechurn alliancedrift linknames stickers attachments farm crossfarm
 //                 (default: all)
 //         E2E_VERBOSE=1 to stream every process's output.
 
@@ -29,7 +29,7 @@ import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 
 const want = new Set(process.argv.slice(2).length ? process.argv.slice(2)
-  : ["hubs","alliance","voice","certs","permissions","pgupgrade","challenge","alliancesplit","allianceroles","alliancepeople","alliancestress","alliancechurn","alliancedrift","stickers","attachments","farm","crossfarm"]);
+  : ["hubs","alliance","voice","certs","permissions","pgupgrade","challenge","alliancesplit","allianceroles","alliancepeople","alliancestress","alliancechurn","alliancedrift","linknames","stickers","attachments","farm","crossfarm"]);
 
 if (!existsSync(hubBinary())) {
   console.error(`No hub binary at ${hubBinary()}\n  cargo build -p wavvon-hub`);
@@ -2457,6 +2457,131 @@ try {
       const info = await json(`${row.hub_url}/info`);
       checkEq(info.status, 200, "and that address must answer");
       checkEq(info.body.public_key, row.hub_public_key, "with the key the row names");
+    });
+  }
+
+  // ── linknames ───────────────────────────────────────────────────────────
+  //
+  // The names the Collegamenti pages show. An invited hub is not a member
+  // yet and every alliance route refuses a peer outside the alliance, so the
+  // members and the shared-channel count have to arrive with the invite —
+  // and the count has to span members, which only real hubs talking over
+  // federation can show. The issuer of a badge is named the same way.
+  if (want.has("linknames")) {
+    const owners = [identity(), identity(), identity()];
+    const names = ["Tavola Rotonda", "Vento Freddo", "Orbita 9"];
+    const hubs = [];
+    for (const [i, owner] of owners.entries()) hubs.push(await hub(`hub-names-${i + 1}`, owner));
+    const tokens = [];
+    for (const [i, owner] of owners.entries()) {
+      tokens.push((await authenticate(hubs[i].url, owner)).body.token);
+    }
+    const as = (i) => ({ Authorization: `Bearer ${tokens[i]}` });
+    const ln = {};
+
+    await scenario("three named hubs; two form an alliance and each shares a channel", async () => {
+      for (const [i, name] of names.entries()) {
+        const r = await json(`${hubs[i].url}/hub`, {
+          method: "PATCH", headers: as(i), body: JSON.stringify({ name }),
+        });
+        checkEq(r.status, 200, `name hub ${i + 1}: ${JSON.stringify(r.body)}`);
+      }
+      const al = await json(`${hubs[0].url}/alliances`, {
+        method: "POST", headers: as(0), body: JSON.stringify({ name: "Cieli del Nord" }),
+      });
+      checkEq(al.status, 201, `create alliance: ${JSON.stringify(al.body)}`);
+      ln.alliance = al.body.id;
+
+      for (const i of [0, 1]) {
+        if (i === 1) {
+          const inv = await json(`${hubs[0].url}/alliances/${ln.alliance}/invite`, {
+            method: "POST", headers: as(0),
+          });
+          checkEq(inv.status, 200, `mint invite: ${JSON.stringify(inv.body)}`);
+          const joined = await json(`${hubs[1].url}/alliances/join`, {
+            method: "POST", headers: as(1),
+            body: JSON.stringify({
+              inviter_hub_url: hubs[0].url, alliance_id: ln.alliance,
+              invite_token: inv.body.token, own_hub_url: hubs[1].url,
+            }),
+          });
+          checkEq(joined.status, 200, `hub 2 joins: ${JSON.stringify(joined.body)}`);
+        }
+        const ch = await json(`${hubs[i].url}/channels`, {
+          method: "POST", headers: as(i), body: JSON.stringify({ name: `shared-${i + 1}` }),
+        });
+        checkEq(ch.status, 201, `create channel on hub ${i + 1}: ${JSON.stringify(ch.body)}`);
+        const share = await json(`${hubs[i].url}/alliances/${ln.alliance}/channels`, {
+          method: "POST", headers: as(i), body: JSON.stringify({ channel_id: ch.body.id }),
+        });
+        checkEq(share.status, 200, `hub ${i + 1} shares: ${JSON.stringify(share.body)}`);
+      }
+    });
+
+    await scenario("the hubs advertise links.names", async () => {
+      const info = await json(`${hubs[2].url}/info`);
+      check(info.body.capabilities.includes("links.names"),
+        `the invited hub must advertise links.names, got ${info.body.capabilities}`);
+    });
+
+    await scenario("a pushed invite names the alliance's members and counts their channels", async () => {
+      const push = await json(`${hubs[0].url}/alliances/${ln.alliance}/push-invite`, {
+        method: "POST", headers: as(0),
+        body: JSON.stringify({ target_hub_url: hubs[2].url, own_hub_url: hubs[0].url }),
+      });
+      checkEq(push.status, 200, `push invite: ${JSON.stringify(push.body)}`);
+
+      const pending = await json(`${hubs[2].url}/alliances/pending-invites`, { headers: as(2) });
+      checkEq(pending.status, 200, `pending invites: ${JSON.stringify(pending.body)}`);
+      checkEq(pending.body.length, 1, `one invite waits: ${JSON.stringify(pending.body)}`);
+      const card = pending.body[0];
+      ln.invite = card.id;
+      checkEq(card.from_hub_name, "Tavola Rotonda", "the card names who invites");
+      checkEq(JSON.stringify([...(card.member_hub_names ?? [])].sort()), JSON.stringify(["Tavola Rotonda", "Vento Freddo"]),
+        "the card names every member, the one that joined later included");
+      checkEq(card.shared_channel_count, 2,
+        "the count spans members: hub 2's channel is only known to hub 1 over federation");
+    });
+
+    await scenario("accepting it lists the alliance with its members by name", async () => {
+      const acc = await json(`${hubs[2].url}/alliances/pending-invites/${ln.invite}/accept`, {
+        method: "POST", headers: as(2), body: JSON.stringify({ own_hub_url: hubs[2].url }),
+      });
+      checkEq(acc.status, 200, `accept: ${JSON.stringify(acc.body)}`);
+      for (const [i, partners] of [
+        [2, ["Tavola Rotonda", "Vento Freddo"]],
+        [1, ["Tavola Rotonda", "Orbita 9"]],
+      ]) {
+        const listed = await json(`${hubs[i].url}/alliances`, { headers: as(i) });
+        checkEq(listed.status, 200, `list on hub ${i + 1}`);
+        const row = listed.body.find((a) => a.id === ln.alliance);
+        check(row, `hub ${i + 1} lists the alliance: ${JSON.stringify(listed.body)}`);
+        checkEq(JSON.stringify([...row.member_hub_names].sort()), JSON.stringify([...partners].sort()),
+          `hub ${i + 1} names its partners`);
+      }
+    });
+
+    await scenario("a badge from another hub carries the issuer's name, offered and kept", async () => {
+      const issued = await json(`${hubs[0].url}/admin/badges/issued`, {
+        method: "POST", headers: as(0),
+        body: JSON.stringify({ recipient_hub_url: hubs[2].url, label: "Hub partner" }),
+      });
+      checkEq(issued.status, 201, `issue badge: ${JSON.stringify(issued.body)}`);
+
+      const pending = await json(`${hubs[2].url}/badges/pending`, { headers: as(2) });
+      checkEq(pending.status, 200, `pending badges: ${JSON.stringify(pending.body)}`);
+      const offer = pending.body.find((b) => b.label === "Hub partner");
+      check(offer, `the offer arrives: ${JSON.stringify(pending.body)}`);
+      checkEq(offer.from_hub_name, "Tavola Rotonda", "the offer names its issuer");
+
+      const acc = await json(`${hubs[2].url}/badges/pending/${offer.id}/accept`, {
+        method: "POST", headers: as(2),
+      });
+      checkEq(acc.status, 204, `accept badge: ${JSON.stringify(acc.body)}`);
+      const held = await json(`${hubs[2].url}/badges`, { headers: as(2) });
+      const badge = held.body.find((b) => b.label === "Hub partner");
+      check(badge, `the badge is held: ${JSON.stringify(held.body)}`);
+      checkEq(badge.issuer_name, "Tavola Rotonda", "the held badge keeps its issuer's name");
     });
   }
 
