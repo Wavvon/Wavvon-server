@@ -419,12 +419,9 @@ pub async fn push_invite_handler(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
     .ok_or((StatusCode::NOT_FOUND, "Alliance not found".to_string()))?;
 
-    // Hub name from settings
-    let hub_name: String = sqlx::query_scalar("SELECT value FROM hub_settings WHERE key = 'name'")
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
-        .unwrap_or_else(|| "Unknown".to_string());
+    let hub_name = crate::routes::hub::current_hub_name(&state).await;
+    let member_hub_names = member_hub_names(&state, &alliance_id, &hub_name).await?;
+    let shared_channel_count = super::channels::shared_channel_count(&state, &alliance_id).await?;
 
     let invite_token = mint_invite(&state, &alliance_id).await?;
 
@@ -437,6 +434,8 @@ pub async fn push_invite_handler(
         from_hub_public_key: state.hub_identity.public_key_hex(),
         invite_token,
         message: req.message.clone(),
+        member_hub_names: Some(member_hub_names),
+        shared_channel_count: Some(shared_channel_count),
     };
 
     let target_url = req.target_hub_url.trim_end_matches('/').to_string();
@@ -478,7 +477,38 @@ pub async fn push_invite_handler(
     Ok(StatusCode::OK)
 }
 
+/// Every member of `alliance_id`, oldest first, this hub under `own_name`:
+/// its own row keeps the name it had when the alliance was made.
+async fn member_hub_names(
+    state: &AppState,
+    alliance_id: &str,
+    own_name: &str,
+) -> Result<Vec<String>, (StatusCode, String)> {
+    let own_key = state.hub_identity.public_key_hex();
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT hub_public_key, hub_name FROM alliance_members
+         WHERE alliance_id = $1 ORDER BY joined_at, hub_public_key",
+    )
+    .bind(alliance_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    Ok(rows
+        .into_iter()
+        .map(|(key, name)| {
+            if key == own_key {
+                own_name.to_string()
+            } else {
+                name
+            }
+        })
+        .collect())
+}
+
 const MAX_PENDING_INVITES_PER_SENDER: i64 = 5;
+/// Bounds on what an inviter may have stored here about its alliance.
+const MAX_INVITE_MEMBER_NAMES: usize = 256;
+const MAX_INVITE_MEMBER_NAME_LEN: usize = 200;
 
 /// `POST /federation/alliance-invite`
 /// Hub B receives a pushed invite from Hub A (no auth required).
@@ -494,6 +524,29 @@ pub async fn receive_federation_alliance_invite(
         ));
     }
     let now = crate::auth::handlers::unix_timestamp();
+
+    if let Some(names) = &payload.member_hub_names {
+        if names.len() > MAX_INVITE_MEMBER_NAMES
+            || names
+                .iter()
+                .any(|n| n.chars().count() > MAX_INVITE_MEMBER_NAME_LEN)
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "member_hub_names is too long".to_string(),
+            ));
+        }
+    }
+    if payload.shared_channel_count.is_some_and(|c| c < 0) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "shared_channel_count cannot be negative".to_string(),
+        ));
+    }
+    let member_hub_names = payload
+        .member_hub_names
+        .as_ref()
+        .map(|n| serde_json::to_string(n).unwrap_or_else(|_| "[]".to_string()));
 
     // Each invite waits in front of an admin; a sender gets a few at a time.
     let pending: i64 = sqlx::query_scalar(
@@ -512,8 +565,9 @@ pub async fn receive_federation_alliance_invite(
 
     sqlx::query(
         "INSERT INTO pending_alliance_invites
-         (id, alliance_id, alliance_name, from_hub_url, from_hub_name, from_hub_public_key, invite_token, created_at, message)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING",
+         (id, alliance_id, alliance_name, from_hub_url, from_hub_name, from_hub_public_key, invite_token, created_at, message,
+          member_hub_names, shared_channel_count)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (id) DO NOTHING",
     )
     .bind(&payload.id)
     .bind(&payload.alliance_id)
@@ -524,6 +578,8 @@ pub async fn receive_federation_alliance_invite(
     .bind(&payload.invite_token)
     .bind(now)
     .bind(payload.message.as_deref())
+    .bind(member_hub_names)
+    .bind(payload.shared_channel_count)
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -548,7 +604,7 @@ pub async fn list_pending_invites(
     perms.require(ALLIANCES_MANAGE)?;
 
     let rows = sqlx::query_as::<_, PendingInviteRow>(
-        "SELECT id, alliance_id, alliance_name, from_hub_url, from_hub_name, from_hub_public_key, invite_token, created_at, message
+        "SELECT id, alliance_id, alliance_name, from_hub_url, from_hub_name, from_hub_public_key, invite_token, created_at, message, member_hub_names, shared_channel_count
          FROM pending_alliance_invites
          ORDER BY created_at DESC",
     )
@@ -569,6 +625,10 @@ pub async fn list_pending_invites(
                     invite_token: r.invite_token,
                     created_at: r.created_at,
                     message: r.message,
+                    member_hub_names: r
+                        .member_hub_names
+                        .and_then(|n| serde_json::from_str(&n).ok()),
+                    shared_channel_count: r.shared_channel_count,
                 },
             )
             .collect(),
@@ -589,7 +649,7 @@ pub async fn accept_pending_invite(
     perms.require(ALLIANCES_MANAGE)?;
 
     let invite = sqlx::query_as::<_, PendingInviteRow>(
-        "SELECT id, alliance_id, alliance_name, from_hub_url, from_hub_name, from_hub_public_key, invite_token, created_at, message
+        "SELECT id, alliance_id, alliance_name, from_hub_url, from_hub_name, from_hub_public_key, invite_token, created_at, message, member_hub_names, shared_channel_count
          FROM pending_alliance_invites WHERE id = $1",
     )
     .bind(&invite_id)

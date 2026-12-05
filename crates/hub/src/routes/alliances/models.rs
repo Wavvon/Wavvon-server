@@ -58,6 +58,9 @@ pub(super) struct PendingInviteRow {
     pub invite_token: String,
     pub created_at: i64,
     pub message: Option<String>,
+    /// JSON array of names.
+    pub member_hub_names: Option<String>,
+    pub shared_channel_count: Option<i64>,
 }
 
 /// Refuse a **peer hub** asking about an alliance it is not in.

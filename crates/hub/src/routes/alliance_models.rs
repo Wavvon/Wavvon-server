@@ -11,6 +11,10 @@ pub struct AllianceResponse {
     pub name: String,
     pub created_by: String,
     pub created_at: i64,
+    /// Names of the alliance's member hubs other than this one, oldest member
+    /// first.
+    #[serde(default)]
+    pub member_hub_names: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -120,6 +124,15 @@ pub struct FederationAllianceInvitePayload {
     pub from_hub_public_key: String,
     pub invite_token: String,
     pub message: Option<String>,
+    /// The alliance's member hubs when the invite was sent, oldest first. The
+    /// invited hub is not a member, so it cannot ask the alliance itself.
+    /// Absent from an inviter that predates the field.
+    #[serde(default)]
+    pub member_hub_names: Option<Vec<String>>,
+    /// How many channels the alliance's members share into it, counted across
+    /// every member the inviter could reach when it sent the invite.
+    #[serde(default)]
+    pub shared_channel_count: Option<i64>,
 }
 
 /// Sent by a hub that has just joined an alliance to every other member it
@@ -165,6 +178,11 @@ pub struct PendingAllianceInviteRow {
     pub invite_token: String,
     pub created_at: i64,
     pub message: Option<String>,
+    /// As the inviter stated them in the invite; null when it did not say.
+    #[serde(default)]
+    pub member_hub_names: Option<Vec<String>>,
+    #[serde(default)]
+    pub shared_channel_count: Option<i64>,
 }
 
 /// One person an allied hub lists: what a DM needs and nothing else

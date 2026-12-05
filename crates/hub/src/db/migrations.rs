@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 33;
+pub const SCHEMA_VERSION: i32 = 34;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -753,6 +753,19 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             sqlx::query("ALTER TABLE federated_ban_sources ADD COLUMN IF NOT EXISTS name TEXT")
                 .execute(&mut *conn)
                 .await?;
+        }
+        // Names the Collegamenti pages show: an invited alliance's members and
+        // shared-channel count as the inviter stated them, and the name of the
+        // hub a badge comes from.
+        34 => {
+            for sql in [
+                "ALTER TABLE pending_alliance_invites ADD COLUMN IF NOT EXISTS member_hub_names TEXT",
+                "ALTER TABLE pending_alliance_invites ADD COLUMN IF NOT EXISTS shared_channel_count BIGINT",
+                "ALTER TABLE badge_offers ADD COLUMN IF NOT EXISTS from_hub_name TEXT",
+                "ALTER TABLE hub_badges ADD COLUMN IF NOT EXISTS issuer_name TEXT",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
         }
         _ => unreachable!("no schema step {version}"),
     }

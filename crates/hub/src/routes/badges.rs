@@ -44,6 +44,9 @@ pub struct PendingBadgeResponse {
     pub id: String,
     pub from_hub_pubkey: String,
     pub from_hub_url: String,
+    /// The issuer's name as it sent it with the offer; null from an issuer
+    /// that did not.
+    pub from_hub_name: Option<String>,
     pub label: String,
     pub note: Option<String>,
     pub payload: BadgePayload,
@@ -59,7 +62,7 @@ pub async fn list_pending(
     perms.require(BADGES_MANAGE)?;
 
     let rows = sqlx::query_as::<_, BadgeOfferRow>(
-        "SELECT id, from_hub_pubkey, from_hub_url, label, note, payload, signature, created_at
+        "SELECT id, from_hub_pubkey, from_hub_url, from_hub_name, label, note, payload, signature, created_at
          FROM badge_offers ORDER BY created_at",
     )
     .fetch_all(&state.db)
@@ -79,6 +82,7 @@ pub async fn list_pending(
                 id: r.id,
                 from_hub_pubkey: r.from_hub_pubkey,
                 from_hub_url: r.from_hub_url,
+                from_hub_name: r.from_hub_name,
                 label: r.label,
                 note: r.note,
                 payload,
@@ -101,7 +105,7 @@ pub async fn accept_pending(
     perms.require(BADGES_MANAGE)?;
 
     let row = sqlx::query_as::<_, BadgeOfferRow>(
-        "SELECT id, from_hub_pubkey, from_hub_url, label, note, payload, signature, created_at
+        "SELECT id, from_hub_pubkey, from_hub_url, from_hub_name, label, note, payload, signature, created_at
          FROM badge_offers WHERE id = $1",
     )
     .bind(&id)
@@ -149,8 +153,8 @@ pub async fn accept_pending(
 
     let badge_id = Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO hub_badges (id, issuer_pubkey, issuer_url, label, payload, signature, accepted_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO hub_badges (id, issuer_pubkey, issuer_url, label, payload, signature, accepted_at, issuer_name)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(&badge_id)
     .bind(&row.from_hub_pubkey)
@@ -159,6 +163,7 @@ pub async fn accept_pending(
     .bind(&row.payload)
     .bind(&row.signature)
     .bind(accepted_at)
+    .bind(&row.from_hub_name)
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -207,6 +212,9 @@ pub struct HeldBadgeResponse {
     pub id: String,
     pub issuer_pubkey: String,
     pub issuer_url: String,
+    /// The issuer's name as it sent it with the offer; null from an issuer
+    /// that did not.
+    pub issuer_name: Option<String>,
     pub label: String,
     pub payload: BadgePayload,
     pub accepted_at: i64,
@@ -221,7 +229,7 @@ pub async fn list_badges(
     perms.require(BADGES_MANAGE)?;
 
     let rows = sqlx::query_as::<_, HubBadgeRow>(
-        "SELECT id, issuer_pubkey, issuer_url, label, payload, signature, accepted_at
+        "SELECT id, issuer_pubkey, issuer_url, issuer_name, label, payload, signature, accepted_at
          FROM hub_badges ORDER BY accepted_at",
     )
     .fetch_all(&state.db)
@@ -241,6 +249,7 @@ pub async fn list_badges(
                 id: r.id,
                 issuer_pubkey: r.issuer_pubkey,
                 issuer_url: r.issuer_url,
+                issuer_name: r.issuer_name,
                 label: r.label,
                 payload,
                 accepted_at: r.accepted_at,
@@ -326,6 +335,7 @@ pub async fn issue_badge(
 
     let our_pubkey = state.hub_identity.public_key_hex();
     let our_url = load_hub_url(&state).await;
+    let our_name = crate::routes::hub::current_hub_name(&state).await;
     let issued_secs = unix_timestamp();
     let expires_secs: Option<i64> = req
         .expires_days
@@ -357,6 +367,7 @@ pub async fn issue_badge(
             &recipient_url,
             &our_pubkey,
             &our_url,
+            &our_name,
             &req.label,
             req.note.as_deref(),
             &payload_json,
@@ -459,7 +470,7 @@ pub async fn list_issued(
 /// in the payload; NULL expires_at = never expires).
 pub async fn load_active_badges(state: &AppState) -> Vec<BadgeEnvelope> {
     let rows = sqlx::query_as::<_, HubBadgeRow>(
-        "SELECT id, issuer_pubkey, issuer_url, label, payload, signature, accepted_at
+        "SELECT id, issuer_pubkey, issuer_url, issuer_name, label, payload, signature, accepted_at
          FROM hub_badges ORDER BY accepted_at",
     )
     .fetch_all(&state.db)
@@ -498,6 +509,7 @@ pub(crate) struct BadgeOfferRow {
     pub id: String,
     pub from_hub_pubkey: String,
     pub from_hub_url: String,
+    pub from_hub_name: Option<String>,
     pub label: String,
     pub note: Option<String>,
     pub payload: String,
@@ -510,6 +522,7 @@ struct HubBadgeRow {
     pub id: String,
     pub issuer_pubkey: String,
     pub issuer_url: String,
+    pub issuer_name: Option<String>,
     pub label: String,
     pub payload: String,
     pub signature: String,

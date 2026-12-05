@@ -182,6 +182,12 @@ pub const CAPABILITIES: &[&str] = &[
     // `POST /invites` takes an optional `code` the creator chooses (3–32 of
     // a-z, 0-9, - and _, case-insensitive; 409 when taken).
     "invites.customcode",
+    // Names on the hub-to-hub links: `GET /alliances/pending-invites` carries
+    // `member_hub_names` and `shared_channel_count` (null from an inviter
+    // that did not send them), `GET /alliances` carries `member_hub_names`,
+    // and `GET /badges` / `GET /badges/pending` carry the issuing hub's
+    // `issuer_name` / `from_hub_name`. On an older hub the fields are absent.
+    "links.names",
     // `GET /users`, `GET /conversations/{id}/messages` and `GET
     // /admin/reports` honour `limit` + a keyset `cursor`. Without this the
     // hub ignores both and returns one truncated page — a client that pages
