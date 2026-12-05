@@ -49,7 +49,7 @@ crate.
   lobby, bot challenge, approval queue, onboarding questionnaire,
   reputation certifications that carry across hubs.
 - **Moderation** — custom roles and permissions, ban / mute / timeout /
-  kick, channel bans, content reporting queue, auto-mod webhook.
+  kick, channel bans, content reporting queue.
 - **Bots** — invite by public key, slash commands, webhook delivery.
 - **Operable** — `GET /health`, opt-in Prometheus `GET /metrics`, structured
   JSON logs, optional OTLP traces, backup/restore CLI, hub key

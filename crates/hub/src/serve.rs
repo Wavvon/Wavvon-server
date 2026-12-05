@@ -501,9 +501,6 @@ pub async fn run(
         accept_unbound_auth: false,
         metrics_enabled: settings.metrics,
         http_video_stream_budget: settings.http_video_stream_budget as usize,
-        webhook_circuit: Arc::new(tokio::sync::Mutex::new(
-            wavvon_hub::state::WebhookCircuit::default(),
-        )),
         lan_mode: settings.lan_mode,
         lan_tls_mode: lan_tls_tier.clone(),
         lan_fingerprint: lan_fingerprint.clone(),

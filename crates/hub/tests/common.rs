@@ -462,9 +462,6 @@ pub fn base_state(db: PgPool) -> AppState {
         accept_unbound_auth: true,
         metrics_enabled: false,
         http_video_stream_budget: 2,
-        webhook_circuit: std::sync::Arc::new(tokio::sync::Mutex::new(
-            wavvon_hub::state::WebhookCircuit::default(),
-        )),
         lan_mode: false,
         lan_tls_mode: None,
         lan_fingerprint: None,
