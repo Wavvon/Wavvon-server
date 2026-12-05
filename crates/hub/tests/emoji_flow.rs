@@ -78,3 +78,61 @@ async fn every_response_carries_nosniff() {
     let resp = server.get("/info").await;
     assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
 }
+
+async fn member_with(
+    server: &common::TestHarness,
+    owner_token: &str,
+    permissions: &[&str],
+) -> String {
+    let member = wavvon_identity::Identity::generate();
+    let token = common::authenticate(server, &member).await;
+    let role: serde_json::Value = server
+        .post("/roles")
+        .authorization_bearer(owner_token)
+        .json(&json!({ "name": permissions[0], "permissions": permissions, "priority": 1 }))
+        .await
+        .json();
+    server
+        .put(&format!(
+            "/users/{}/roles/{}",
+            member.public_key_hex(),
+            role["id"].as_str().unwrap()
+        ))
+        .authorization_bearer(owner_token)
+        .await
+        .assert_status_success();
+    token
+}
+
+#[tokio::test]
+async fn emojis_manage_adds_and_deletes_but_hub_appearance_does_not() {
+    let (server, owner) = common::setup_with_owner().await;
+    let look = member_with(&server, &owner, &["hub.appearance"]).await;
+    server
+        .post("/admin/emojis")
+        .authorization_bearer(&look)
+        .json(&body("nope", "image/png", PNG))
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+
+    let manager = member_with(&server, &owner, &["emojis.manage"]).await;
+    server
+        .post("/admin/emojis")
+        .authorization_bearer(&manager)
+        .json(&body("yes", "image/png", PNG))
+        .await
+        .assert_status(StatusCode::CREATED);
+    let list: serde_json::Value = server.get("/emojis").await.json();
+    let id = list[0]["id"].as_str().unwrap().to_string();
+
+    server
+        .delete(&format!("/admin/emojis/{id}"))
+        .authorization_bearer(&look)
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    server
+        .delete(&format!("/admin/emojis/{id}"))
+        .authorization_bearer(&manager)
+        .await
+        .assert_status_success();
+}

@@ -144,6 +144,9 @@ permission_catalogue! {
     // ── Hub ─────────────────────────────────────────────────────────────
     HUB_SETTINGS => "hub.settings", Hub,
     HUB_APPEARANCE => "hub.appearance", Hub,
+    /// Custom emoji: add and delete. Split from `hub.appearance` so a hub can
+    /// hand emoji to one person and the soundboard to another.
+    EMOJIS_MANAGE => "emojis.manage", Hub,
     HUB_ADMISSION => "hub.admission", Hub,
     /// Nothing about an invite is a channel; it used to ask for `channels.manage`
     /// only by accident (permissions.md §3, Hub).
