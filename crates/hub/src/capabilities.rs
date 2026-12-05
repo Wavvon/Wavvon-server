@@ -256,6 +256,11 @@ pub const CAPABILITIES: &[&str] = &[
     // asks for it only to a hub that will honour it; an older hub pushes every
     // stream of the channel to everyone in it.
     "screenshare.onrequest",
+    // `GET /hub/settings` carries `lobby_enabled` and `challenge_difficulty`,
+    // and each `GET /admin/recovery/pending` entry its `threshold`. Gated so a
+    // settings page shows the stored value only where the hub serves it; on an
+    // older hub an absent field would read as the default, not as unknown.
+    "settings.readback",
     // `GET /soundboard/settings` serves the hub's maximum clip duration and
     // byte cap, `PATCH /soundboard/settings` sets the duration (1-60 s,
     // `voice.soundboard.manage`), and an upload is held to it. Gated so the

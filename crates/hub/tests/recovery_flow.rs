@@ -554,6 +554,15 @@ async fn admin_list_pending_recovery_requests() {
         .await
         .assert_status_ok();
     assert_eq!(listed(owner_token.clone()).await, 1);
+
+    // Each entry carries the threshold its count is measured against.
+    let pending = server
+        .get("/admin/recovery/pending")
+        .authorization_bearer(&owner_token)
+        .await
+        .json::<serde_json::Value>();
+    assert_eq!(pending[0]["attestation_count"], 1);
+    assert_eq!(pending[0]["threshold"], 1);
 }
 
 #[tokio::test]
@@ -735,4 +744,19 @@ async fn contact_lists_requests_to_attest_until_attested() {
         .assert_status_ok();
 
     assert!(list(contact_token).await.is_empty());
+}
+
+#[tokio::test]
+async fn non_owner_cannot_list_pending_recovery_requests() {
+    let server = common::setup().await;
+    let owner = Identity::generate();
+    let _owner_token = common::authenticate(&server, &owner).await;
+    let member = Identity::generate();
+    let member_token = common::authenticate(&server, &member).await;
+
+    server
+        .get("/admin/recovery/pending")
+        .authorization_bearer(&member_token)
+        .await
+        .assert_status(axum::http::StatusCode::FORBIDDEN);
 }
