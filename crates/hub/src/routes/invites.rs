@@ -331,6 +331,9 @@ pub struct InviteRedemption {
     pub created_by: String,
     /// The role (if any) to assign alongside `builtin-everyone` (task #34).
     pub grant_role_id: Option<String>,
+    /// Bound to the redeeming key: the admin named this identity, which seats
+    /// it approved and lets it declare an app profile (apps.md §1).
+    pub bound: bool,
 }
 
 /// Called during auth to validate and consume an invite code, for the
@@ -401,6 +404,7 @@ pub async fn validate_and_use_invite(
     Ok(InviteRedemption {
         created_by: invite.created_by,
         grant_role_id: invite.grant_role_id,
+        bound: invite.bound_pubkey.is_some(),
     })
 }
 
@@ -715,13 +719,18 @@ pub async fn join_with_invite(
     // Auto-approve: an invite vouches for its holder, except where the hub
     // also asks for an application, which a moderator still reads
     // (join-forms.md: invite and application can both be required), or where
-    // the ban-evasion flag holds them for review.
+    // the ban-evasion flag holds them for review. An invite bound to this key
+    // passes the application too: the admin who named the key has decided.
+    let bound = invite.bound_pubkey.is_some();
     sqlx::query(
-        "UPDATE users SET approval_status = 'approved' WHERE public_key = $1
+        "UPDATE users SET approval_status = 'approved',
+            bound_invite_seat = bound_invite_seat OR $2
+         WHERE public_key = $1
          AND NOT EXISTS (SELECT 1 FROM admission_flags WHERE public_key = $1)
-         AND NOT EXISTS (SELECT 1 FROM surveys WHERE purpose = 'application' AND enabled = TRUE)",
+         AND ($2 OR NOT EXISTS (SELECT 1 FROM surveys WHERE purpose = 'application' AND enabled = TRUE))",
     )
     .bind(&user.public_key)
+    .bind(bound)
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;

@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 34;
+pub const SCHEMA_VERSION: i32 = 35;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -766,6 +766,16 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             ] {
                 sqlx::query(sql).execute(&mut *conn).await?;
             }
+        }
+        // Whether the current membership began with an invite bound to this
+        // key: such a member may declare an app profile without
+        // `apps.register` (apps.md §2). Cleared when the membership ends.
+        35 => {
+            sqlx::query(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS bound_invite_seat BOOLEAN NOT NULL DEFAULT FALSE",
+            )
+            .execute(&mut *conn)
+            .await?;
         }
         _ => unreachable!("no schema step {version}"),
     }

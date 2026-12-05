@@ -53,7 +53,7 @@ pub async fn end_membership_records(
             name_color = NULL, presence_status = NULL, presence_custom = NULL,
             crest_hub_url = NULL, crest_level = NULL, crest_checked_at = NULL,
             crest_verified = FALSE,
-            approval_status = 'left', is_member = FALSE,
+            approval_status = 'left', is_member = FALSE, bound_invite_seat = FALSE,
             exit_kind = $2, exit_at = $3, exit_by = $4
          WHERE public_key = $1",
     )
