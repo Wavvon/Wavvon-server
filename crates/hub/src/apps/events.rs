@@ -21,6 +21,70 @@ const REPLAY_WINDOW_SECS: i64 = 72 * 3600;
 /// otherwise, and it starves everything else on this thread.
 const REPLAY_BATCH_SIZE: usize = 100;
 
+/// Event types that record what administrators and moderators did, as opposed
+/// to what members do (`message.created`, `voice.joined`, `member.joined`).
+/// `GET /admin/audit-log?staff_only=true` returns only these. An event a new
+/// staff action publishes belongs here, or that page never shows it.
+pub const STAFF_EVENT_TYPES: &[&str] = &[
+    "channel.created",
+    "channel.deleted",
+    "channel.permission_overwrite.cleared",
+    "channel.permission_overwrite.set",
+    "forum.post_deleted_by_visitor",
+    "forum.reply_deleted_by_visitor",
+    "hub.lockdown",
+    "hub.updated",
+    "invite.created",
+    "member.banned",
+    "member.kicked",
+    "message.deleted_by_moderator",
+    "message.deleted_by_visitor",
+    "role.appearance_updated",
+    "role.assigned",
+    "role.unassigned",
+    "role_category.created",
+    "role_category.deleted",
+    "role_category.updated",
+    "voice.kicked",
+];
+
+/// The hub-wide permission a subscriber needs to be handed `event_type`, for
+/// events whose payload is itself something only that permission may read.
+/// An invite code admits whoever holds it, so it goes to programs and webhooks
+/// only on the terms `GET /invites` serves it.
+fn required_permission(event_type: &str) -> Option<&'static str> {
+    match event_type {
+        "invite.created" => Some(crate::permissions::INVITES_MANAGE),
+        _ => None,
+    }
+}
+
+/// Whether `subscriber` (an app, or the person who made a webhook) may be
+/// handed this event: read access to the channel it happened in, and the
+/// permission its payload needs. The one gate for live push, replay and
+/// outgoing webhooks.
+pub async fn may_receive(
+    db: &sqlx::PgPool,
+    subscriber: &str,
+    event_type: &str,
+    channel_id: Option<&str>,
+) -> bool {
+    if let Some(ch_id) = channel_id {
+        let allowed = crate::permissions::channel_permissions(db, subscriber, ch_id)
+            .await
+            .is_ok_and(|perms| perms.has(crate::permissions::MESSAGES_READ));
+        if !allowed {
+            return false;
+        }
+    }
+    match required_permission(event_type) {
+        Some(perm) => crate::permissions::user_permissions(db, subscriber)
+            .await
+            .is_ok_and(|perms| perms.has(perm)),
+        None => true,
+    }
+}
+
 /// Publish a hub event.
 ///
 /// - Writes a row to `hub_audit_log`.
@@ -147,16 +211,8 @@ pub async fn publish_hub_event_from(
         // list, and a capability that delivered message events with the
         // content stripped) were both the permission model rewritten by
         // hand for one kind of caller.
-        if let Some(ch_id) = channel_id {
-            let allowed =
-                crate::permissions::channel_permissions(&state.db, &sub.app_pubkey, ch_id)
-                    .await
-                    .map(|perms| perms.has(crate::permissions::MESSAGES_READ))
-                    .unwrap_or(false);
-
-            if !allowed {
-                continue;
-            }
+        if !may_receive(&state.db, &sub.app_pubkey, event_type, channel_id).await {
+            continue;
         }
 
         let json = serde_json::to_string(&envelope).unwrap_or_default();
@@ -297,15 +353,15 @@ pub async fn events_for_app(
 
         // Same read check as the live path: a replay must not hand back
         // what the live stream would have withheld.
-        if let Some(ref ch_id) = row.channel_id {
-            let allowed = crate::permissions::channel_permissions(&state.db, app_pubkey, ch_id)
-                .await
-                .map(|perms| perms.has(crate::permissions::MESSAGES_READ))
-                .unwrap_or(false);
-
-            if !allowed {
-                continue;
-            }
+        if !may_receive(
+            &state.db,
+            app_pubkey,
+            &row.event_type,
+            row.channel_id.as_deref(),
+        )
+        .await
+        {
+            continue;
         }
 
         let envelope_payload: serde_json::Value =

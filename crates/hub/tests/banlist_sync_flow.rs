@@ -141,3 +141,89 @@ async fn admitting_a_listed_person_raises_an_item() {
     assert_eq!(flags.as_array().unwrap().len(), 1, "{flags:?}");
     assert_eq!(flags[0]["subject_pubkey"], newcomer.public_key_hex());
 }
+
+// The Ban and Reports pages name a followed list by its hub's name, not a
+// public key, and count its entries (#533).
+
+async fn serve_named(body: serde_json::Value, name: &str) -> String {
+    let info = json!({ "name": name, "version": "0" });
+    let app = axum::Router::new()
+        .route(
+            "/federation/banlist",
+            axum::routing::get(move || {
+                let b = body.clone();
+                async move { axum::Json(b) }
+            }),
+        )
+        .route(
+            "/info",
+            axum::routing::get(move || {
+                let i = info.clone();
+                async move { axum::Json(i) }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    url
+}
+
+#[tokio::test]
+async fn a_followed_list_is_served_with_its_hub_name_and_entry_count() {
+    let server = common::setup().await;
+    let owner_token = common::authenticate(&server, &Identity::generate()).await;
+    let member = Identity::generate();
+    common::authenticate(&server, &member).await;
+    let source = Identity::generate();
+    let url = serve_named(
+        list(&source, &source, &member.public_key_hex()),
+        "Tavola Rotonda",
+    )
+    .await;
+    subscribe_soft_flag(server.state(), &url).await;
+
+    let sources: serde_json::Value = server
+        .get("/admin/banlist/sources")
+        .authorization_bearer(&owner_token)
+        .await
+        .json();
+    assert!(sources[0]["name"].is_null(), "no name before a sync");
+    assert_eq!(sources[0]["entry_count"], 0);
+
+    wavvon_hub::banlist_worker::sync_one_source(server.state(), &url).await;
+    let sources: serde_json::Value = server
+        .get("/admin/banlist/sources")
+        .authorization_bearer(&owner_token)
+        .await
+        .json();
+    assert_eq!(sources[0]["name"], "Tavola Rotonda");
+    assert_eq!(sources[0]["entry_count"], 1);
+
+    let flags = pending_flags(&server, &owner_token).await;
+    assert_eq!(flags[0]["source_name"], "Tavola Rotonda", "{flags}");
+}
+
+#[tokio::test]
+async fn a_source_that_cannot_say_its_name_keeps_the_one_it_had() {
+    let server = common::setup().await;
+    let owner_token = common::authenticate(&server, &Identity::generate()).await;
+    let source = Identity::generate();
+    let url = serve(list(&source, &source, &"c".repeat(64))).await;
+    subscribe_soft_flag(server.state(), &url).await;
+    sqlx::query("UPDATE federated_ban_sources SET name = 'Tavola Rotonda' WHERE url = $1")
+        .bind(&url)
+        .execute(&server.state().db)
+        .await
+        .unwrap();
+
+    wavvon_hub::banlist_worker::sync_one_source(server.state(), &url).await;
+    let sources: serde_json::Value = server
+        .get("/admin/banlist/sources")
+        .authorization_bearer(&owner_token)
+        .await
+        .json();
+    assert_eq!(sources[0]["name"], "Tavola Rotonda");
+    assert_eq!(sources[0]["entry_count"], 1);
+}

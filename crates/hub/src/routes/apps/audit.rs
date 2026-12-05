@@ -45,6 +45,7 @@ pub async fn admin_audit_log(
            AND at >= $2 AND at <= $3
            AND ($4::text IS NULL OR event_type = $4)
            AND ($5::text IS NULL OR actor_pubkey = $5)
+           AND (NOT $7 OR event_type = ANY($8))
          ORDER BY seq DESC
          LIMIT $6",
     )
@@ -54,6 +55,8 @@ pub async fn admin_audit_log(
     .bind(params.event_type.as_deref().filter(|s| !s.is_empty()))
     .bind(params.actor.as_deref().filter(|s| !s.is_empty()))
     .bind(params.limit.unwrap_or(50).clamp(1, 200))
+    .bind(params.staff_only)
+    .bind(crate::apps::events::STAFF_EVENT_TYPES)
     .fetch_all(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;

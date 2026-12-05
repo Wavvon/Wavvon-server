@@ -76,56 +76,16 @@ pub async fn ban_user(
         None => None,
     };
 
-    sqlx::query(
-        "INSERT INTO bans (target_public_key, banned_by, reason, expires_at, created_at) VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (target_public_key) DO UPDATE SET banned_by = excluded.banned_by, reason = excluded.reason, expires_at = excluded.expires_at, created_at = excluded.created_at",
-    )
-    .bind(&req.target_public_key)
-    .bind(&user.public_key)
-    .bind(&req.reason)
-    .bind(expires_at)
-    .bind(now)
-    .execute(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-    crate::ban_evasion::flag_banned(&state.db, &req.target_public_key, expires_at, now)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-    end_membership(
+    ban_member(
         &state,
+        &user.public_key,
         &req.target_public_key,
-        Exit::Banned,
-        Some(&user.public_key),
+        req.reason.as_deref(),
+        expires_at,
+        now,
+        serde_json::json!({}),
     )
     .await?;
-
-    tracing::info!(
-        "Banned user: {}",
-        req.target_public_key
-            .get(..16)
-            .unwrap_or(&req.target_public_key)
-    );
-
-    // Publish member.banned audit event.
-    {
-        let state_c = state.clone();
-        let actor = user.public_key.clone();
-        let target = req.target_public_key.clone();
-        let reason = req.reason.clone();
-        tokio::spawn(async move {
-            crate::apps::events::publish_hub_event(
-                &state_c,
-                "member.banned",
-                Some(&actor),
-                Some(&target),
-                None,
-                serde_json::json!({ "reason": reason, "expires_at": expires_at }),
-            )
-            .await;
-        });
-    }
 
     Ok((
         StatusCode::CREATED,
@@ -137,6 +97,80 @@ pub async fn ban_user(
             created_at: now,
         }),
     ))
+}
+
+/// Bans `target` once the caller has checked `actor` may: the ban row, the
+/// ban-evasion flag, the end of the membership and the `member.banned`
+/// event. Every way of banning someone comes through here, so a ban reads the
+/// same in the audit log whichever page it was given from. `extra` is merged
+/// into the event payload.
+pub(crate) async fn ban_member(
+    state: &Arc<AppState>,
+    actor: &str,
+    target: &str,
+    reason: Option<&str>,
+    expires_at: Option<i64>,
+    now: i64,
+    extra: serde_json::Value,
+) -> Result<(), (StatusCode, String)> {
+    sqlx::query(
+        "INSERT INTO bans (target_public_key, banned_by, reason, expires_at, created_at) VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (target_public_key) DO UPDATE SET banned_by = excluded.banned_by, reason = excluded.reason, expires_at = excluded.expires_at, created_at = excluded.created_at",
+    )
+    .bind(target)
+    .bind(actor)
+    .bind(reason)
+    .bind(expires_at)
+    .bind(now)
+    .execute(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+    crate::ban_evasion::flag_banned(&state.db, target, expires_at, now)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+    end_membership(state, target, Exit::Banned, Some(actor)).await?;
+
+    tracing::info!("Banned user: {}", target.get(..16).unwrap_or(target));
+
+    let mut payload = serde_json::json!({ "reason": reason, "expires_at": expires_at });
+    if let (Some(into), serde_json::Value::Object(more)) = (payload.as_object_mut(), extra) {
+        into.extend(more);
+    }
+    crate::apps::events::publish_hub_event(
+        state,
+        "member.banned",
+        Some(actor),
+        Some(target),
+        None,
+        payload,
+    )
+    .await;
+    Ok(())
+}
+
+/// The `ban_user` action of a report review: a permanent ban of the reported
+/// message's author, on the same terms as `POST /moderation/bans`. Reviewing
+/// reports is not by itself the right to end someone's membership for good,
+/// nor to do it to someone who outranks you.
+pub(crate) async fn ban_from_report(
+    state: &Arc<AppState>,
+    actor: &str,
+    target: &str,
+    report_id: &str,
+) -> Result<(), (StatusCode, String)> {
+    require_can_moderate(state, actor, target, MODERATION_BAN_PERMANENT).await?;
+    ban_member(
+        state,
+        actor,
+        target,
+        Some("Report action"),
+        None,
+        crate::auth::handlers::unix_timestamp(),
+        serde_json::json!({ "report_id": report_id }),
+    )
+    .await
 }
 
 pub async fn unban_user(

@@ -208,6 +208,16 @@ pub const CAPABILITIES: &[&str] = &[
     // item when a `soft-flag` ban-list source lists someone it admits, or a
     // member a sync newly finds listed. A client shows the list only here.
     "moderation.banlistflags",
+    // What the Moderation settings pages show: reports carry
+    // `message_author_pubkey`, banlist flags `source_name`, ban-list sources
+    // `name` and `entry_count`, the lockdown settings `last_lockdown`, and
+    // `GET /admin/audit-log` takes `staff_only`. Role assignments, hub
+    // settings changes, invites and moderator message deletions are events
+    // (`role.assigned`, `role.unassigned`, `hub.updated`, `invite.created`,
+    // `message.deleted_by_moderator`), and a report's ban is `member.banned`.
+    // Without it a client must not show those columns, or read an empty
+    // staff log as nothing having happened.
+    "moderation.pages",
     // The permission catalogue is served by the hub and no longer copied into
     // each client: GET /permissions lists every id with its scope, and
     // GET /users/{pubkey}/permissions/why explains one answer. A client that

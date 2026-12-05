@@ -501,7 +501,7 @@ pub async fn delete_alliance_message(
             &channel_id,
         )
         .await?;
-        let status = crate::routes::messages::delete_message_as(
+        crate::routes::messages::delete_message_as(
             &state,
             "",
             &channel_id,
@@ -519,7 +519,7 @@ pub async fn delete_alliance_message(
             serde_json::json!({ "message_id": message_id, "alliance_id": alliance_id }),
         )
         .await;
-        return Ok(status);
+        return Ok(StatusCode::NO_CONTENT);
     }
     if peer {
         return Err((

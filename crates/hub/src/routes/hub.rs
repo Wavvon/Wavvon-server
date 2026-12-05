@@ -17,10 +17,14 @@ use crate::state::AppState;
 pub async fn update_hub(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
-    Json(req): Json<UpdateHubRequest>,
+    Json(body): Json<serde_json::Value>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(HUB_SETTINGS)?;
+
+    let req: UpdateHubRequest = serde_json::from_value(body.clone())
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+    let before = settings_digest(&state.db).await?;
 
     if let Some(name) = req.name.as_deref() {
         let trimmed = name.trim();
@@ -241,6 +245,19 @@ pub async fn update_hub(
     req.stickers.apply(&state.db).await?;
     req.attachments.apply(&state.db).await?;
 
+    let fields = changed_fields(&body, &before, &settings_digest(&state.db).await?);
+    if !fields.is_empty() {
+        crate::apps::events::publish_hub_event(
+            &state,
+            "hub.updated",
+            Some(&user.public_key),
+            None,
+            None,
+            serde_json::json!({ "fields": fields }),
+        )
+        .await;
+    }
+
     let json: std::sync::Arc<str> = std::sync::Arc::from(
         serde_json::to_string(&crate::routes::chat_models::WsServerMessage::HubUpdated)
             .unwrap()
@@ -251,6 +268,52 @@ pub async fn update_hub(
         .send((crate::routes::chat_models::ChatEvent::HubUpdated, json));
 
     Ok(StatusCode::OK)
+}
+
+/// A hash of every stored setting, to tell afterwards which ones a request
+/// actually changed: a settings page saves its whole form, and recording every
+/// field it sent would say "changed eleven things" about one.
+async fn settings_digest(
+    db: &sqlx::PgPool,
+) -> Result<HashMap<String, Option<String>>, (StatusCode, String)> {
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT key, md5(value) FROM hub_settings")
+            .fetch_all(db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    Ok(rows.into_iter().collect())
+}
+
+/// The `PATCH /hub` fields whose stored value differs between the two
+/// digests, sorted. Limited to the fields `body` named, so a setting another
+/// route wrote meanwhile is not put down to this request.
+fn changed_fields(
+    body: &serde_json::Value,
+    before: &HashMap<String, Option<String>>,
+    after: &HashMap<String, Option<String>>,
+) -> Vec<String> {
+    let Some(sent) = body.as_object() else {
+        return Vec::new();
+    };
+    let field_of = |key: &str| -> String {
+        match key {
+            "hub_name" => "name",
+            "hub_description" => "description",
+            "hub_icon" => "icon",
+            "hub_timezone" => "timezone",
+            "landing_image_mime" => "landing_image",
+            k if k.starts_with("stream_max_") => "stream_limits",
+            k => k,
+        }
+        .to_string()
+    };
+    let changed: std::collections::BTreeSet<String> = after
+        .iter()
+        .filter(|(key, value)| before.get(*key) != Some(*value))
+        .map(|(key, _)| field_of(key))
+        .filter(|field| sent.contains_key(field))
+        .collect();
+    changed.into_iter().collect()
 }
 
 /// Validates the operator-supplied hub timezone (an IANA timezone name, e.g.

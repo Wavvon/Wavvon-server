@@ -182,6 +182,21 @@ pub async fn create_invite(
         ));
     }
 
+    crate::apps::events::publish_hub_event(
+        &state,
+        "invite.created",
+        Some(&user.public_key),
+        req.bound_pubkey.as_deref(),
+        None,
+        serde_json::json!({
+            "code": code,
+            "max_uses": max_uses,
+            "expires_at": expires_at,
+            "grant_role_id": req.grant_role_id,
+        }),
+    )
+    .await;
+
     Ok((
         StatusCode::CREATED,
         Json(InviteResponse {

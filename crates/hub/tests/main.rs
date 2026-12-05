@@ -77,6 +77,7 @@ mod migrations;
 mod mini_app_scope_flow;
 mod moderation_admin_flow;
 mod moderation_flow;
+mod moderation_pages_flow;
 mod multi_device_auth;
 mod name_colors_flow;
 mod needs_flow;

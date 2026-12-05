@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 32;
+pub const SCHEMA_VERSION: i32 = 33;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -745,6 +745,12 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
         // ids on the member's card on this hub.
         32 => {
             sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS hidden_badges TEXT")
+                .execute(&mut *conn)
+                .await?;
+        }
+        // The name a followed ban list's hub goes by, refreshed on each sync.
+        33 => {
+            sqlx::query("ALTER TABLE federated_ban_sources ADD COLUMN IF NOT EXISTS name TEXT")
                 .execute(&mut *conn)
                 .await?;
         }
