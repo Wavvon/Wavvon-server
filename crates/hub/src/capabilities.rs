@@ -159,6 +159,9 @@ pub const CAPABILITIES: &[&str] = &[
     // carries `theme { sha256, has_preview }` while one is set. Gated so a
     // client offers the upload, and fetches a theme, only where both exist.
     "hub.theme",
+    // `/info`'s `theme` (and `PUT /hub/theme`'s answer) carries `uploaded_at`,
+    // RFC 3339. Gated so a client shows the upload date only where it exists.
+    "hub.theme.uploadedat",
     // `GET /public/widget.json`, `GET /widget`, `/admin/settings/widget`
     // and `widget_hidden` on `/me`: an admin page offers the widget, and a
     // member the opt-out, only where the hub honours them.
