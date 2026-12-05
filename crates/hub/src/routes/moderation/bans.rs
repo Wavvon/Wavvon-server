@@ -181,14 +181,29 @@ pub async fn unban_user(
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(MODERATION_BAN_PERMANENT)?;
 
-    sqlx::query("DELETE FROM bans WHERE target_public_key = $1")
+    let lifted = sqlx::query("DELETE FROM bans WHERE target_public_key = $1")
         .bind(&target_key)
         .execute(&state.db)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
+        .rows_affected()
+        > 0;
     crate::ban_evasion::unflag(&state.db, &target_key)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+    // Unbanning someone who was not banned changed nothing, so it records nothing.
+    if lifted {
+        crate::apps::events::publish_hub_event(
+            &state,
+            "member.unbanned",
+            Some(&user.public_key),
+            Some(&target_key),
+            None,
+            serde_json::json!({}),
+        )
+        .await;
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }

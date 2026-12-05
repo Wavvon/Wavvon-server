@@ -37,6 +37,7 @@ pub const STAFF_EVENT_TYPES: &[&str] = &[
     "invite.created",
     "member.banned",
     "member.kicked",
+    "member.unbanned",
     "message.deleted_by_moderator",
     "message.deleted_by_visitor",
     "role.appearance_updated",
