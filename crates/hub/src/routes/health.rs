@@ -153,6 +153,8 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
         landing: Some(crate::routes::hub::read_landing(&state.db).await),
         theme: crate::routes::hub_theme::read_theme_info(&state.db).await,
         languages: crate::routes::hub_languages::info_languages(&state.db).await,
+        message_disclosures: crate::outgoing_webhooks::disclosure::message_disclosures(&state.db)
+            .await,
     })
 }
 
@@ -270,6 +272,11 @@ pub struct InfoResponse {
     /// (`hub.languages`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub languages: Option<crate::routes::hub_languages::HubLanguages>,
+    /// Every active outgoing webhook subscribed to a message event: the
+    /// channels it covers and the host it sends to (`webhooks.disclosure`).
+    /// Derived from the subscriptions, so it cannot be switched off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub message_disclosures: Vec<crate::outgoing_webhooks::disclosure::MessageDisclosure>,
 }
 
 fn default_true() -> bool {
