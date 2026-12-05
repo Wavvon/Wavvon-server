@@ -332,6 +332,24 @@ pub async fn update_role(
     }))
 }
 
+/// Every reference to a role first, then the role. Shared with the exit
+/// cleanup, which removes the role made for a program that leaves.
+pub(crate) async fn delete_role_rows(
+    conn: &mut sqlx::PgConnection,
+    role_id: &str,
+) -> Result<(), sqlx::Error> {
+    for sql in [
+        "UPDATE invites SET grant_role_id = NULL WHERE grant_role_id = $1",
+        "UPDATE hub_settings SET value = '' WHERE key = 'default_invite_role_id' AND value = $1",
+        "DELETE FROM user_roles WHERE role_id = $1",
+        "DELETE FROM role_permissions WHERE role_id = $1",
+        "DELETE FROM roles WHERE id = $1",
+    ] {
+        sqlx::query(sql).bind(role_id).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
 pub async fn delete_role(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
@@ -359,19 +377,7 @@ pub async fn delete_role(
     let db_err = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
     let holders = state.role_holders(&role_id).await;
     let mut tx = state.db.begin().await.map_err(db_err)?;
-    for sql in [
-        "UPDATE invites SET grant_role_id = NULL WHERE grant_role_id = $1",
-        "UPDATE hub_settings SET value = '' WHERE key = 'default_invite_role_id' AND value = $1",
-        "DELETE FROM user_roles WHERE role_id = $1",
-        "DELETE FROM role_permissions WHERE role_id = $1",
-        "DELETE FROM roles WHERE id = $1",
-    ] {
-        sqlx::query(sql)
-            .bind(&role_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-    }
+    delete_role_rows(&mut tx, &role_id).await.map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
     state.recheck_access_of(holders).await;
 

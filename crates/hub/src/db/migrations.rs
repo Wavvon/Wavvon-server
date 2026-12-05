@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 29;
+pub const SCHEMA_VERSION: i32 = 30;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -603,6 +603,25 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             )
             .execute(&mut *conn)
             .await?;
+        }
+        // What a program says it needs, and the role created for it when an
+        // admin grants. Declaration only: nothing here grants by itself.
+        30 => {
+            for sql in [
+                "CREATE TABLE IF NOT EXISTS app_needs (
+                    app_pubkey TEXT NOT NULL REFERENCES app_profiles(pubkey) ON DELETE CASCADE,
+                    permission TEXT NOT NULL,
+                    channel_id TEXT NOT NULL DEFAULT '',
+                    position   INT NOT NULL,
+                    PRIMARY KEY (app_pubkey, permission, channel_id)
+                )",
+                "CREATE TABLE IF NOT EXISTS app_roles (
+                    app_pubkey TEXT PRIMARY KEY REFERENCES app_profiles(pubkey) ON DELETE CASCADE,
+                    role_id    TEXT NOT NULL REFERENCES roles(id) ON DELETE CASCADE
+                )",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
         }
         _ => unreachable!("no schema step {version}"),
     }

@@ -64,6 +64,14 @@ pub async fn end_membership_records(
     .execute(&mut *tx)
     .await?;
 
+    // The role made for a program goes with it, unless someone else was given
+    // it since: then it stays, an ordinary role nobody's program owns.
+    let program_role: Option<String> =
+        sqlx::query_scalar("SELECT role_id FROM app_roles WHERE app_pubkey = $1")
+            .bind(target)
+            .fetch_optional(&mut *tx)
+            .await?;
+
     for sql in [
         "DELETE FROM user_roles WHERE user_public_key = $1",
         "DELETE FROM sessions WHERE public_key = $1",
@@ -74,6 +82,8 @@ pub async fn end_membership_records(
         "DELETE FROM raise_hand_requests WHERE pubkey = $1",
         "DELETE FROM app_commands WHERE pubkey = $1",
         "DELETE FROM app_subscriptions WHERE app_pubkey = $1",
+        "DELETE FROM app_needs WHERE app_pubkey = $1",
+        "DELETE FROM app_roles WHERE app_pubkey = $1",
         "DELETE FROM app_profiles WHERE pubkey = $1",
         "DELETE FROM webhooks WHERE created_by_pubkey = $1",
         "DELETE FROM outgoing_webhooks WHERE created_by_pubkey = $1",
@@ -81,6 +91,17 @@ pub async fn end_membership_records(
         "DELETE FROM recovery_settings WHERE owner_pubkey = $1",
     ] {
         sqlx::query(sql).bind(target).execute(&mut *tx).await?;
+    }
+
+    if let Some(role_id) = program_role {
+        let others: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM user_roles WHERE role_id = $1)")
+                .bind(&role_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !others {
+            crate::routes::roles::delete_role_rows(&mut tx, &role_id).await?;
+        }
     }
 
     // Home-hub services: a hub that ended the membership is no home.

@@ -134,6 +134,7 @@ pub async fn get_my_app(
         description: profile.description,
         webhook_url: profile.webhook_url,
         homepage_url: profile.homepage_url,
+        needs: super::needs::need_statuses(&state.db, &user.public_key).await?,
         commands: cmds
             .into_iter()
             .map(|c| AppCommandDef {
@@ -160,11 +161,18 @@ pub async fn put_my_app_profile(
         crate::webhook_url::validate_webhook_url(url, state.allow_private_webhooks).await?;
     }
 
+    let needs = match meta.needs.as_deref() {
+        Some(list) => Some(super::needs::validate_needs(&state.db, list).await?),
+        None => None,
+    };
+
     let now = crate::auth::handlers::unix_timestamp();
     let game_json = meta
         .game
         .as_ref()
         .map(|g| serde_json::to_string(g).unwrap_or_default());
+    let db_err = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
+    let mut tx = state.db.begin().await.map_err(db_err)?;
     sqlx::query(
         "INSERT INTO app_profiles(pubkey, name, avatar_url, description, webhook_url, homepage_url, mini_app_url, requires_camera, game, updated_at)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
@@ -186,9 +194,13 @@ pub async fn put_my_app_profile(
     .bind(meta.requires_camera.unwrap_or(false))
     .bind(&game_json)
     .bind(now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    .map_err(db_err)?;
+    if let Some(list) = &needs {
+        super::needs::replace_needs(&mut tx, &user.public_key, list).await?;
+    }
+    tx.commit().await.map_err(db_err)?;
 
     get_my_app(State(state), user).await
 }

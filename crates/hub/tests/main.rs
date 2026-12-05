@@ -78,6 +78,7 @@ mod moderation_admin_flow;
 mod moderation_flow;
 mod multi_device_auth;
 mod name_colors_flow;
+mod needs_flow;
 mod outgoing_webhooks_flow;
 mod pairing_flow;
 mod peer_session_flow;
