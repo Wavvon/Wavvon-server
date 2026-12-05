@@ -1098,7 +1098,13 @@ pub fn create_router_full(
         // ---- Soundboard (soundboard.md §1) ----
         .route(
             "/soundboard",
-            get(routes::soundboard::list_clips).post(routes::soundboard::upload_clip),
+            get(routes::soundboard::list_clips)
+                .post(routes::soundboard::upload_clip)
+                .layer(DefaultBodyLimit::max(routes::soundboard::BODY_LIMIT)),
+        )
+        .route(
+            "/soundboard/settings",
+            get(routes::soundboard::get_settings).patch(routes::soundboard::update_settings),
         )
         .route(
             "/soundboard/{id}",
