@@ -1079,3 +1079,118 @@ async fn capability_permissions_and_the_one_time_grant() {
     .unwrap();
     assert_eq!(granted, 0);
 }
+
+#[tokio::test]
+async fn a_pack_sticker_is_renamed_in_place() {
+    let h = start_hub("a").await;
+    let pack = h.pack("p").await;
+    let other = h.pack("q").await;
+    let s = upload_ok(&h, &pack, 5001).await;
+    let id = s["id"].as_str().unwrap();
+    let path = format!("/stickers/packs/{pack}/stickers/{id}");
+
+    let r = h
+        .patch(&path, &h.owner, json!({ "name": "  decollo  " }))
+        .await;
+    assert_eq!(r.status(), 200, "{:?}", r.text().await);
+    let renamed: Value = r.json().await.unwrap();
+    assert_eq!(renamed["id"], s["id"]);
+    assert_eq!(renamed["sha256"], s["sha256"]);
+    assert_eq!(renamed["name"], "decollo");
+    let packs: Value = h
+        .get("/stickers/packs", &h.owner)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let listed = packs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == pack.as_str())
+        .unwrap();
+    assert_eq!(listed["stickers"][0]["name"], "decollo");
+
+    // Cleaned as on upload: capped at 32 characters.
+    let long = "x".repeat(40);
+    let r = h.patch(&path, &h.owner, json!({ "name": long })).await;
+    assert_eq!(r.json::<Value>().await.unwrap()["name"], "x".repeat(32));
+
+    assert_eq!(
+        h.patch(&path, &h.owner, json!({ "name": "  " }))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(
+        h.patch(
+            &format!("/stickers/packs/{other}/stickers/{id}"),
+            &h.owner,
+            json!({ "name": "y" })
+        )
+        .await
+        .status(),
+        404
+    );
+    let member = h.member().await;
+    assert_eq!(
+        h.patch(&path, &member, json!({ "name": "theirs" }))
+            .await
+            .status(),
+        403
+    );
+}
+
+#[tokio::test]
+async fn pack_managers_read_the_per_sticker_limit() {
+    let h = start_hub("a").await;
+    let r = h.get("/stickers/limits", &h.owner).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<Value>().await.unwrap(),
+        json!({ "stickers_max_file_bytes": 512 * 1024 })
+    );
+    h.setting(json!({ "stickers_max_file_bytes": 128 * 1024 }))
+        .await;
+    let v: Value = h
+        .get("/stickers/limits", &h.owner)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["stickers_max_file_bytes"], 128 * 1024);
+
+    // A pack manager who is not a settings manager reads it too.
+    let manager_id = Identity::generate();
+    let manager = login(&h.url, &manager_id).await;
+    let role: Value = h
+        .post(
+            "/roles",
+            &h.owner,
+            json!({ "name": "packs", "permissions": ["stickers.packs.manage"], "priority": 1 }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let r = h
+        .req(
+            reqwest::Method::PUT,
+            &format!(
+                "/users/{}/roles/{}",
+                manager_id.public_key_hex(),
+                role["id"].as_str().unwrap()
+            ),
+            &h.owner,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{:?}", r.text().await);
+    assert_eq!(h.get("/hub/settings", &manager).await.status(), 403);
+    assert_eq!(h.get("/stickers/limits", &manager).await.status(), 200);
+
+    let member = h.member().await;
+    assert_eq!(h.get("/stickers/limits", &member).await.status(), 403);
+    assert_eq!(h.get("/stickers/limits", "").await.status(), 401);
+}
