@@ -327,6 +327,7 @@ try {
       const issued = await json(`${state.hubB.url}/admin/certs/${newcomer.pubkey}`, {
         method: "POST",
         headers: { Authorization: `Bearer ${state.tokenB}` },
+        body: JSON.stringify({}),
       });
       checkEq(issued.status, 201, `hub B certifies its member: ${JSON.stringify(issued.body)}`);
 
@@ -339,7 +340,7 @@ try {
         method: "PATCH",
         headers: { Authorization: `Bearer ${state.tokenA}` },
         body: JSON.stringify({
-          cert_mode: "trusted",
+          cert_others: "refuse",
           cert_trusted_issuers: [issuerPubkey],
           cert_issuer_urls: { [issuerPubkey]: state.hubB.url },
         }),
@@ -377,7 +378,7 @@ try {
         method: "PATCH",
         headers: { Authorization: `Bearer ${state.tokenA}` },
         body: JSON.stringify({
-          cert_mode: "trusted",
+          cert_others: "refuse",
           cert_trusted_issuers: [state.certIssuerPubkey],
           cert_issuer_urls: {},
         }),
@@ -410,7 +411,7 @@ try {
       await json(`${state.hubA.url}/admin/settings/certs`, {
         method: "PATCH",
         headers: { Authorization: `Bearer ${state.tokenA}` },
-        body: JSON.stringify({ cert_mode: "none" }),
+        body: JSON.stringify({ cert_others: "lobby" }),
       });
     });
   }
@@ -1740,9 +1741,13 @@ try {
     const ownerX = identity();
     const ownerY = identity();
     const ownerZ = identity();
+    // Every hub authenticates to its partners from 127.0.0.1 on each
+    // alliance call, which spends the per-IP auth budget in seconds.
+    process.env.WAVVON_AUTH_RATE_BURST = "200";
     const hubX = await hub("hub-stress-x", ownerX);
     const hubY = await hub("hub-stress-y", ownerY);
     const hubZ = await hub("hub-stress-z", ownerZ);
+    delete process.env.WAVVON_AUTH_RATE_BURST;
 
     const tokenX = (await authenticate(hubX.url, ownerX)).body.token;
     const tokenY = (await authenticate(hubY.url, ownerY)).body.token;
@@ -2018,7 +2023,9 @@ try {
       // fix has the same hole one level down — a hub that misses one join is
       // blind to that member for good.
       const ownerW = identity();
+      process.env.WAVVON_AUTH_RATE_BURST = "200";
       const hubW = await hub("hub-stress-w", ownerW);
+      delete process.env.WAVVON_AUTH_RATE_BURST;
       const tokenW = (await authenticate(hubW.url, ownerW)).body.token;
       const chW = await makeChannel(hubW.url, tokenW, "w-room");
 
@@ -2263,9 +2270,13 @@ try {
   if (want.has("alliancedrift")) {
     const owners = [identity(), identity(), identity(), identity(), identity()];
     const hubs = [];
+    // Five hubs authenticating to one another from 127.0.0.1 spend the
+    // per-IP auth budget in seconds.
+    process.env.WAVVON_AUTH_RATE_BURST = "200";
     for (let i = 0; i < owners.length; i++) {
       hubs.push(await hub(`hub-drift-${i}`, owners[i]));
     }
+    delete process.env.WAVVON_AUTH_RATE_BURST;
     const tokens = [];
     for (let i = 0; i < hubs.length; i++) {
       tokens.push((await authenticate(hubs[i].url, owners[i])).body.token);
