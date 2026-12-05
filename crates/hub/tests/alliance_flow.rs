@@ -1393,55 +1393,88 @@ async fn a_grant_for_an_unshared_channel_is_refused() {
     assert_eq!(visitors, 0, "a refused grant must admit nobody");
 }
 
-/// The per-share policy: an owner can close its rooms to allied members without
-/// unsharing the channel or leaving the alliance.
-#[tokio::test]
-async fn voice_remote_join_none_refuses_the_visit() {
-    let (hub_a_url, hub_a_state, _ga) = start_hub("hub-a").await;
-    let (hub_b_url, _hub_b_state, _gb) = start_hub("hub-b").await;
-    let client = reqwest::Client::new();
+/// Sets what a channel grants one alliance role (or the base role), as the
+/// owning hub's admin would: through the ordinary channel-permissions route.
+async fn set_channel_grant(
+    client: &reqwest::Client,
+    hub_url: &str,
+    token: &str,
+    channel_id: &str,
+    role_id: &str,
+    allow: &[&str],
+    deny: &[&str],
+) -> reqwest::Response {
+    client
+        .put(format!(
+            "{hub_url}/channels/{channel_id}/permissions/{role_id}"
+        ))
+        .bearer_auth(token)
+        .json(&json!({ "allow": allow, "deny": deny }))
+        .send()
+        .await
+        .unwrap()
+}
 
-    let user_a = Identity::generate();
-    let user_b = Identity::generate();
-    let (alliance_id, channel_id, token_b, _pk) =
-        alliance_with_shared_voice_channel(&hub_a_url, &hub_b_url, &user_a, &user_b).await;
-
-    let minted: serde_json::Value = client
-        .post(format!("{hub_b_url}/alliances/{alliance_id}/voice-grant"))
-        .bearer_auth(&token_b)
+async fn mint_grant(
+    client: &reqwest::Client,
+    hub_url: &str,
+    token: &str,
+    alliance_id: &str,
+    channel_id: &str,
+) -> serde_json::Value {
+    client
+        .post(format!("{hub_url}/alliances/{alliance_id}/voice-grant"))
+        .bearer_auth(token)
         .json(&json!({ "channel_id": channel_id }))
         .send()
         .await
         .unwrap()
         .json()
         .await
-        .unwrap();
-
-    sqlx::query(
-        "UPDATE alliance_shared_channels SET voice_remote_join = 'none'
-         WHERE alliance_id = $1 AND channel_id = $2",
-    )
-    .bind(&alliance_id)
-    .bind(&channel_id)
-    .execute(&hub_a_state.db)
-    .await
-    .unwrap();
-
-    let resp = redeem_grant(&hub_a_url, &user_b, &minted["grant"]).await;
-    assert_eq!(resp.status(), 403);
-    assert!(resp
-        .text()
-        .await
         .unwrap()
-        .contains("voice_remote_join_disabled"));
 }
 
-/// The policy is settable over the API, not just in the database: the share
-/// route carries it, the shared-channel list reports it back, and flipping it
-/// decides whether a grant can be redeemed at all. Without the route half, the
-/// admin UI has no way to close a room short of unsharing it.
+async fn create_alliance_role(
+    client: &reqwest::Client,
+    hub_url: &str,
+    token: &str,
+    alliance_id: &str,
+    name: &str,
+) -> serde_json::Value {
+    let resp = client
+        .post(format!("{hub_url}/alliances/{alliance_id}/roles"))
+        .bearer_auth(token)
+        .json(&json!({ "name": name, "colour": "#3355ff" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "create alliance role");
+    resp.json().await.unwrap()
+}
+
+async fn list_alliance_roles(
+    client: &reqwest::Client,
+    hub_url: &str,
+    token: &str,
+    alliance_id: &str,
+) -> Vec<serde_json::Value> {
+    client
+        .get(format!("{hub_url}/alliances/{alliance_id}/roles"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+/// Whether visitors may join a room is a permission of the alliance's base role
+/// on that channel, set the way any other is.
 #[tokio::test]
-async fn the_share_route_sets_and_reports_the_voice_policy() {
+async fn a_visitor_is_admitted_only_if_the_channel_grants_voice_to_the_alliance() {
+    // One test, many sign-ins from one address: raise the per-IP auth budget.
+    std::env::set_var(wavvon_hub_env::AUTH_RATE_BURST, "200");
     let (hub_a_url, _hub_a_state, _ga) = start_hub("hub-a").await;
     let (hub_b_url, _hub_b_state, _gb) = start_hub("hub-b").await;
     let client = reqwest::Client::new();
@@ -1451,109 +1484,600 @@ async fn the_share_route_sets_and_reports_the_voice_policy() {
     let (alliance_id, channel_id, token_b, _pk) =
         alliance_with_shared_voice_channel(&hub_a_url, &hub_b_url, &user_a, &user_b).await;
     let token_a = authenticate_user(&hub_a_url, &user_a).await;
+    let base = format!("alleati-{alliance_id}");
 
-    // Default, from the migration: shared means joinable.
-    let shared: serde_json::Value = client
-        .get(format!(
-            "{hub_a_url}/alliances/{alliance_id}/channels?local_only=true"
-        ))
-        .bearer_auth(&token_a)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let entry = shared
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["channel_id"] == channel_id.as_str())
-        .expect("the shared channel is listed");
-    assert_eq!(entry["voice_remote_join"], "allowed");
-
-    let resp = client
-        .post(format!("{hub_a_url}/alliances/{alliance_id}/channels"))
-        .bearer_auth(&token_a)
-        .json(&json!({ "channel_id": channel_id, "voice_remote_join": "none" }))
-        .send()
-        .await
-        .unwrap();
+    // Sharing gave the base role what the old defaults allowed.
+    let minted = mint_grant(&client, &hub_b_url, &token_b, &alliance_id, &channel_id).await;
     assert_eq!(
-        resp.status(),
+        redeem_grant(&hub_a_url, &user_b, &minted["grant"])
+            .await
+            .status(),
         200,
-        "re-sharing with a policy should succeed"
+        "a fresh share lets allies join its room"
     );
 
-    let shared: serde_json::Value = client
-        .get(format!(
-            "{hub_a_url}/alliances/{alliance_id}/channels?local_only=true"
-        ))
-        .bearer_auth(&token_a)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let entry = shared
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["channel_id"] == channel_id.as_str())
-        .unwrap();
-    assert_eq!(entry["voice_remote_join"], "none");
-
-    let minted: serde_json::Value = client
-        .post(format!("{hub_b_url}/alliances/{alliance_id}/voice-grant"))
-        .bearer_auth(&token_b)
-        .json(&json!({ "channel_id": channel_id }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let resp = set_channel_grant(
+        &client,
+        &hub_a_url,
+        &token_a,
+        &channel_id,
+        &base,
+        &[],
+        &["voice.join"],
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let minted = mint_grant(&client, &hub_b_url, &token_b, &alliance_id, &channel_id).await;
     let resp = redeem_grant(&hub_a_url, &user_b, &minted["grant"]).await;
+    assert_eq!(resp.status(), 403);
+    assert!(resp
+        .text()
+        .await
+        .unwrap()
+        .contains("voice_join_not_granted"));
+
+    let resp = set_channel_grant(
+        &client,
+        &hub_a_url,
+        &token_a,
+        &channel_id,
+        &base,
+        &["voice.join"],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let minted = mint_grant(&client, &hub_b_url, &token_b, &alliance_id, &channel_id).await;
     assert_eq!(
-        resp.status(),
-        403,
-        "a policy set over the API must bind the same as one set in SQL"
+        redeem_grant(&hub_a_url, &user_b, &minted["grant"])
+            .await
+            .status(),
+        200,
+        "granting it again must admit the visitor again"
+    );
+}
+
+/// The three owners of the feature in one walk: a role made on hub B is a role
+/// on hub A, hub B says who holds it, and hub A alone decides what it may do.
+/// And `@everyone` on hub A no longer reaches a visitor at all.
+#[tokio::test]
+async fn a_visitor_gets_what_the_channel_grants_its_vouched_role_and_not_everyone() {
+    // One test, many sign-ins from one address: raise the per-IP auth budget.
+    std::env::set_var(wavvon_hub_env::AUTH_RATE_BURST, "200");
+    let (hub_a_url, hub_a_state, _ga) = start_hub("hub-a").await;
+    let (hub_b_url, _hub_b_state, _gb) = start_hub("hub-b").await;
+    let client = reqwest::Client::new();
+
+    let user_a = Identity::generate();
+    let user_b = Identity::generate();
+    let (alliance_id, channel_id, token_b, visitor_pk) =
+        alliance_with_shared_voice_channel(&hub_a_url, &hub_b_url, &user_a, &user_b).await;
+    let token_a = authenticate_user(&hub_a_url, &user_a).await;
+    let base = format!("alleati-{alliance_id}");
+
+    // A role created on B is visible on A.
+    let role = create_alliance_role(&client, &hub_b_url, &token_b, &alliance_id, "Pilota").await;
+    let role_id = role["id"].as_str().unwrap().to_string();
+    let on_a = list_alliance_roles(&client, &hub_a_url, &token_a, &alliance_id).await;
+    assert_eq!(on_a[0]["name"], "Alleati");
+    assert_eq!(on_a[0]["builtin"], true);
+    let pilota = on_a
+        .iter()
+        .find(|r| r["id"] == role_id.as_str())
+        .expect("a role created on hub B is listed on hub A");
+    assert_eq!(pilota["name"], "Pilota");
+    assert_eq!(pilota["colour"], "#3355ff");
+
+    // Hub A closes the room to the base role and opens it to Pilota only.
+    assert_eq!(
+        set_channel_grant(
+            &client,
+            &hub_a_url,
+            &token_a,
+            &channel_id,
+            &base,
+            &[],
+            &["voice.join"]
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        set_channel_grant(
+            &client,
+            &hub_a_url,
+            &token_a,
+            &channel_id,
+            &role_id,
+            &["voice.join"],
+            &[]
+        )
+        .await
+        .status(),
+        200
     );
 
-    // And back: the room reopens without re-sharing anything.
+    // Hub B's member holds nothing yet: refused, even though @everyone on A
+    // could join (it is untouched), because @everyone does not reach visitors.
+    let minted = mint_grant(&client, &hub_b_url, &token_b, &alliance_id, &channel_id).await;
+    assert!(minted["grant"]["payload"]
+        .get("alliance_role_ids")
+        .is_none());
+    assert_eq!(
+        redeem_grant(&hub_a_url, &user_b, &minted["grant"])
+            .await
+            .status(),
+        403
+    );
+
+    // Hub B vouches for the role.
     let resp = client
-        .post(format!("{hub_a_url}/alliances/{alliance_id}/channels"))
-        .bearer_auth(&token_a)
-        .json(&json!({ "channel_id": channel_id, "voice_remote_join": "allowed" }))
+        .put(format!(
+            "{hub_b_url}/alliances/{alliance_id}/roles/{role_id}/holders/{visitor_pk}"
+        ))
+        .bearer_auth(&token_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    let minted = mint_grant(&client, &hub_b_url, &token_b, &alliance_id, &channel_id).await;
+    assert_eq!(
+        minted["grant"]["payload"]["alliance_role_ids"],
+        json!([role_id])
+    );
+    let resp = redeem_grant(&hub_a_url, &user_b, &minted["grant"]).await;
+    assert_eq!(resp.status(), 200, "the vouched role grants voice.join");
+
+    // An id nobody on A knows, stated by a hub, grants nothing.
+    let forged = {
+        let mut g = minted["grant"].clone();
+        g["payload"]["alliance_role_ids"] = json!(["ar-not-a-role"]);
+        g
+    };
+    assert_eq!(
+        redeem_grant(&hub_a_url, &user_b, &forged).await.status(),
+        403
+    );
+
+    // The visit records the roles it was admitted on.
+    let stored: String = sqlx::query_scalar(
+        "SELECT alliance_role_ids FROM alliance_voice_visitors WHERE subject_pubkey = $1",
+    )
+    .bind(&visitor_pk)
+    .fetch_one(&hub_a_state.db)
+    .await
+    .unwrap();
+    assert_eq!(stored, role_id);
+
+    // Denying @everyone on A changes nothing for the visitor.
+    assert_eq!(
+        set_channel_grant(
+            &client,
+            &hub_a_url,
+            &token_a,
+            &channel_id,
+            "builtin-everyone",
+            &[],
+            &["voice.join"]
+        )
+        .await
+        .status(),
+        200
+    );
+    let minted = mint_grant(&client, &hub_b_url, &token_b, &alliance_id, &channel_id).await;
+    assert_eq!(
+        redeem_grant(&hub_a_url, &user_b, &minted["grant"])
+            .await
+            .status(),
+        200
+    );
+}
+
+/// One list for the alliance, edited from any member hub, with a removal that
+/// reaches everyone and takes its holders and grants with it.
+#[tokio::test]
+async fn the_role_list_is_shared_and_removal_takes_holders_and_grants_with_it() {
+    let (hub_a_url, hub_a_state, _ga) = start_hub("hub-a").await;
+    let (hub_b_url, hub_b_state, _gb) = start_hub("hub-b").await;
+    let client = reqwest::Client::new();
+
+    let user_a = Identity::generate();
+    let user_b = Identity::generate();
+    let (alliance_id, channel_id, token_b, visitor_pk) =
+        alliance_with_shared_voice_channel(&hub_a_url, &hub_b_url, &user_a, &user_b).await;
+    let token_a = authenticate_user(&hub_a_url, &user_a).await;
+
+    let role =
+        create_alliance_role(&client, &hub_a_url, &token_a, &alliance_id, "Istruttore").await;
+    let role_id = role["id"].as_str().unwrap().to_string();
+
+    // Renamed from the other hub.
+    let resp = client
+        .put(format!(
+            "{hub_b_url}/alliances/{alliance_id}/roles/{role_id}"
+        ))
+        .bearer_auth(&token_b)
+        .json(&json!({ "name": "Istruttrice" }))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+    let on_a = list_alliance_roles(&client, &hub_a_url, &token_a, &alliance_id).await;
+    assert!(on_a.iter().any(|r| r["name"] == "Istruttrice"));
+    assert!(!on_a.iter().any(|r| r["name"] == "Istruttore"));
 
-    let minted: serde_json::Value = client
-        .post(format!("{hub_b_url}/alliances/{alliance_id}/voice-grant"))
+    // Names are unique, and "Alleati" is taken.
+    for name in ["istruttrice", "Alleati"] {
+        let resp = client
+            .post(format!("{hub_a_url}/alliances/{alliance_id}/roles"))
+            .bearer_auth(&token_a)
+            .json(&json!({ "name": name }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 409, "{name}");
+    }
+
+    // The base role cannot be changed, removed or assigned.
+    let base = format!("alleati-{alliance_id}");
+    let resp = client
+        .put(format!("{hub_a_url}/alliances/{alliance_id}/roles/{base}"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "name": "Amici" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let resp = client
+        .delete(format!("{hub_a_url}/alliances/{alliance_id}/roles/{base}"))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let resp = client
+        .put(format!(
+            "{hub_b_url}/alliances/{alliance_id}/roles/{base}/holders/{visitor_pk}"
+        ))
         .bearer_auth(&token_b)
-        .json(&json!({ "channel_id": channel_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+
+    // Holders are counted across the alliance but only listed at home.
+    assert_eq!(
+        client
+            .put(format!(
+                "{hub_b_url}/alliances/{alliance_id}/roles/{role_id}/holders/{visitor_pk}"
+            ))
+            .bearer_auth(&token_b)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let counted = list_alliance_roles(&client, &hub_a_url, &token_a, &alliance_id).await;
+    let entry = counted
+        .iter()
+        .find(|r| r["id"] == role_id.as_str())
+        .unwrap();
+    assert_eq!(entry["holders_here"], 0);
+    assert_eq!(entry["holders_total"], 1);
+    let holders: serde_json::Value = client
+        .get(format!(
+            "{hub_b_url}/alliances/{alliance_id}/roles/{role_id}/holders"
+        ))
+        .bearer_auth(&token_b)
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    let resp = redeem_grant(&hub_a_url, &user_b, &minted["grant"]).await;
-    assert_eq!(resp.status(), 200, "reopening must admit the visitor again");
+    assert_eq!(holders[0]["public_key"], visitor_pk.as_str());
 
-    // An unknown value is refused rather than stored: the column is read back
-    // as a policy, and a typo would read as "not 'none'", i.e. wide open.
+    // A grant that names the role, on hub A.
+    assert_eq!(
+        set_channel_grant(
+            &client,
+            &hub_a_url,
+            &token_a,
+            &channel_id,
+            &role_id,
+            &["messages.read"],
+            &[]
+        )
+        .await
+        .status(),
+        200
+    );
+
+    // Removing it on A removes it on B, with the holder row and the grant.
     let resp = client
-        .post(format!("{hub_a_url}/alliances/{alliance_id}/channels"))
+        .delete(format!(
+            "{hub_a_url}/alliances/{alliance_id}/roles/{role_id}"
+        ))
         .bearer_auth(&token_a)
-        .json(&json!({ "channel_id": channel_id, "voice_remote_join": "sometimes" }))
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 400);
+    assert_eq!(resp.status(), 204);
+    let on_b = list_alliance_roles(&client, &hub_b_url, &token_b, &alliance_id).await;
+    assert!(!on_b.iter().any(|r| r["id"] == role_id.as_str()));
+    let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alliance_role_holders")
+        .fetch_one(&hub_b_state.db)
+        .await
+        .unwrap();
+    assert_eq!(held, 0);
+    let granted: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM channel_alliance_overwrites WHERE role_id = $1")
+            .bind(&role_id)
+            .fetch_one(&hub_a_state.db)
+            .await
+            .unwrap();
+    assert_eq!(granted, 0);
+
+    // A hub that missed the removal cannot revive the role by pushing its old
+    // copy: the tombstone is newer.
+    let stale = json!({
+        "alliance_id": alliance_id,
+        "roles": [{ "id": role_id, "name": "Istruttrice", "colour": null, "updated_at": 1, "deleted": false }]
+    });
+    let peer_token = hub_a_state
+        .federation_client
+        .authenticate(&hub_a_url, &hub_b_state.hub_identity)
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{hub_a_url}/federation/alliance-roles"))
+        .bearer_auth(&peer_token)
+        .json(&stale)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let on_a = list_alliance_roles(&client, &hub_a_url, &token_a, &alliance_id).await;
+    assert!(!on_a.iter().any(|r| r["id"] == role_id.as_str()));
+}
+
+/// Only channel-scoped permissions may be granted to an alliance role, and
+/// never a ban; the base role is addressed like any other.
+#[tokio::test]
+async fn hub_scoped_permissions_cannot_be_granted_to_an_alliance_role() {
+    let (hub_a_url, _hub_a_state, _ga) = start_hub("hub-a").await;
+    let (hub_b_url, _hub_b_state, _gb) = start_hub("hub-b").await;
+    let client = reqwest::Client::new();
+
+    let user_a = Identity::generate();
+    let user_b = Identity::generate();
+    let (alliance_id, channel_id, _token_b, _pk) =
+        alliance_with_shared_voice_channel(&hub_a_url, &hub_b_url, &user_a, &user_b).await;
+    let token_a = authenticate_user(&hub_a_url, &user_a).await;
+    let base = format!("alleati-{alliance_id}");
+
+    for refused in [
+        "moderation.kick",
+        "roles.manage",
+        "invites.manage",
+        "hub.settings",
+        "moderation.ban.permanent",
+        "moderation.ban.temporary",
+    ] {
+        let resp = set_channel_grant(
+            &client,
+            &hub_a_url,
+            &token_a,
+            &channel_id,
+            &base,
+            &[refused],
+            &[],
+        )
+        .await;
+        assert_eq!(resp.status(), 400, "{refused}");
+    }
+    for allowed in [
+        "voice.kick",
+        "moderation.mute",
+        "messages.manage",
+        "forum.posts.manage",
+    ] {
+        let resp = set_channel_grant(
+            &client,
+            &hub_a_url,
+            &token_a,
+            &channel_id,
+            &base,
+            &[allowed],
+            &[],
+        )
+        .await;
+        assert_eq!(resp.status(), 200, "{allowed}");
+    }
+
+    let listed: serde_json::Value = client
+        .get(format!("{hub_a_url}/channels/{channel_id}/permissions"))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alliance_roles = listed["alliance_roles"].as_array().unwrap();
+    assert_eq!(alliance_roles[0]["role_id"], base.as_str());
+    assert_eq!(alliance_roles[0]["builtin"], true);
+    assert!(alliance_roles[0]["overwrites"]["allow"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p == "forum.posts.manage"));
+}
+
+/// Managing the names is the alliance manager's, not any member's.
+#[tokio::test]
+async fn editing_the_alliance_roles_needs_the_alliance_grant() {
+    let (hub_a_url, _hub_a_state, _ga) = start_hub("hub-a").await;
+    let (hub_b_url, _hub_b_state, _gb) = start_hub("hub-b").await;
+    let client = reqwest::Client::new();
+
+    let user_a = Identity::generate();
+    let user_b = Identity::generate();
+    let (alliance_id, _channel_id, _token_b, _pk) =
+        alliance_with_shared_voice_channel(&hub_a_url, &hub_b_url, &user_a, &user_b).await;
+
+    // A second person on hub A, holding no roles.
+    let plain = Identity::generate();
+    let plain_token = authenticate_user(&hub_a_url, &plain).await;
+    let resp = client
+        .post(format!("{hub_a_url}/alliances/{alliance_id}/roles"))
+        .bearer_auth(&plain_token)
+        .json(&json!({ "name": "Intruso" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+}
+
+/// What a visitor can do through the relay is what the channel grants: write
+/// where the base role may, moderate only where a vouched role may.
+#[tokio::test]
+async fn a_relayed_message_and_its_deletion_follow_the_alliance_grants() {
+    let (hub_a_url, _hub_a_state, _ga) = start_hub("hub-a").await;
+    let (hub_b_url, _hub_b_state, _gb) = start_hub("hub-b").await;
+    let client = reqwest::Client::new();
+
+    let user_a = Identity::generate();
+    let user_b = Identity::generate();
+    let (alliance_id, _voice, token_b, visitor_pk) =
+        alliance_with_shared_voice_channel(&hub_a_url, &hub_b_url, &user_a, &user_b).await;
+    let token_a = authenticate_user(&hub_a_url, &user_a).await;
+    let base = format!("alleati-{alliance_id}");
+
+    let text = create_channel(&client, &hub_a_url, &token_a, json!({ "name": "piste" })).await;
+    assert_eq!(
+        client
+            .post(format!("{hub_a_url}/alliances/{alliance_id}/channels"))
+            .bearer_auth(&token_a)
+            .json(&json!({ "channel_id": text.id }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let send = |content: &str| {
+        let client = client.clone();
+        let url = format!(
+            "{hub_b_url}/alliances/{alliance_id}/channels/{}/messages",
+            text.id
+        );
+        let token = token_b.clone();
+        let body = json!({ "content": content });
+        async move {
+            client
+                .post(url)
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // A fresh share is writable by the base role.
+    let resp = send("ciao").await;
+    assert_eq!(resp.status(), 201);
+    let first: MessageResponse = resp.json().await.unwrap();
+
+    // Revoking messages.send from the base role closes it.
+    assert_eq!(
+        set_channel_grant(
+            &client,
+            &hub_a_url,
+            &token_a,
+            &text.id,
+            &base,
+            &["messages.read"],
+            &["messages.send"]
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(send("no").await.status(), 403);
+
+    // A role holder gets it back, because hub B vouches for the role.
+    let role = create_alliance_role(&client, &hub_b_url, &token_b, &alliance_id, "Pilota").await;
+    let role_id = role["id"].as_str().unwrap().to_string();
+    client
+        .put(format!(
+            "{hub_b_url}/alliances/{alliance_id}/roles/{role_id}/holders/{visitor_pk}"
+        ))
+        .bearer_auth(&token_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        set_channel_grant(
+            &client,
+            &hub_a_url,
+            &token_a,
+            &text.id,
+            &role_id,
+            &["messages.send"],
+            &[]
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(send("sono pilota").await.status(), 201);
+
+    // Deleting someone else's message needs messages.manage for the role.
+    let own = client
+        .post(format!("{hub_a_url}/channels/{}/messages", text.id))
+        .bearer_auth(&token_a)
+        .json(&json!({ "content": "del proprietario" }))
+        .send()
+        .await
+        .unwrap()
+        .json::<MessageResponse>()
+        .await
+        .unwrap();
+    let delete = |id: &str| {
+        let client = client.clone();
+        let url = format!(
+            "{hub_b_url}/alliances/{alliance_id}/channels/{}/messages/{id}",
+            text.id
+        );
+        let token = token_b.clone();
+        async move { client.delete(url).bearer_auth(token).send().await.unwrap() }
+    };
+    assert_eq!(
+        delete(&own.id).await.status(),
+        403,
+        "refused by the owning hub"
+    );
+    assert_eq!(
+        set_channel_grant(
+            &client,
+            &hub_a_url,
+            &token_a,
+            &text.id,
+            &role_id,
+            &["messages.send", "messages.manage"],
+            &[]
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(delete(&own.id).await.status(), 204);
+    let _ = first;
 }
 
 /// A visitor has no `users` row here by design, so the plain roster lookup

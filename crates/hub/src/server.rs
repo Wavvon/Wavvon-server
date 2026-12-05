@@ -719,6 +719,30 @@ pub fn create_router_full(
             post(routes::alliances::mint_voice_grant),
         )
         .route(
+            "/alliances/{alliance_id}/roles",
+            get(routes::alliances::list_alliance_roles)
+                .post(routes::alliances::create_alliance_role),
+        )
+        .route(
+            "/alliances/{alliance_id}/roles/{role_id}",
+            axum::routing::put(routes::alliances::update_alliance_role)
+                .delete(routes::alliances::delete_alliance_role),
+        )
+        .route(
+            "/alliances/{alliance_id}/roles/{role_id}/holders",
+            get(routes::alliances::list_role_holders),
+        )
+        .route(
+            "/alliances/{alliance_id}/roles/{role_id}/holders/{pubkey}",
+            axum::routing::put(routes::alliances::add_role_holder)
+                .delete(routes::alliances::remove_role_holder),
+        )
+        .route(
+            "/federation/alliance-roles",
+            get(routes::alliances::serve_alliance_roles)
+                .post(routes::alliances::receive_alliance_roles),
+        )
+        .route(
             "/alliances/{alliance_id}/channels/{channel_id}",
             axum::routing::delete(routes::alliances::unshare_channel),
         )
@@ -726,6 +750,10 @@ pub fn create_router_full(
             "/alliances/{alliance_id}/channels/{channel_id}/messages",
             get(routes::alliances::get_alliance_channel_messages)
                 .post(routes::alliances::post_alliance_channel_message),
+        )
+        .route(
+            "/alliances/{alliance_id}/channels/{channel_id}/messages/{message_id}",
+            axum::routing::delete(routes::alliances::delete_alliance_message),
         )
         .route(
             "/alliances/{alliance_id}/channels/{channel_id}/posts",

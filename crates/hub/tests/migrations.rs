@@ -540,3 +540,87 @@ async fn step_29_grants_emoji_to_every_role_holding_hub_appearance() {
     .unwrap();
     assert_eq!(holders, vec!["r-look".to_string()]);
 }
+
+#[tokio::test]
+async fn step_31_folds_the_share_policies_into_overwrites_on_the_base_role() {
+    let (pool, _guard) = common::create_test_db().await;
+
+    for sql in [
+        "ALTER TABLE alliance_shared_channels
+           ADD COLUMN forum_remote_write TEXT NOT NULL DEFAULT 'replies_only',
+           ADD COLUMN voice_remote_join TEXT NOT NULL DEFAULT 'allowed'",
+        "INSERT INTO users (public_key, first_seen_at, last_seen_at) VALUES ('u', 1, 1)",
+        "INSERT INTO alliances (id, name, created_by, created_at) VALUES ('al', 'Al', 'u', 1)",
+        "INSERT INTO channels (id, name, created_by, created_at, channel_type) VALUES
+           ('c-voice-open', 'v1', 'u', 1, 'voice'),
+           ('c-voice-shut', 'v2', 'u', 1, 'voice'),
+           ('c-forum-none', 'f1', 'u', 1, 'forum'),
+           ('c-forum-posts', 'f2', 'u', 1, 'forum'),
+           ('c-locked', 'locked', 'u', 1, 'text')",
+        "INSERT INTO alliance_shared_channels
+           (alliance_id, channel_id, shared_at, forum_remote_write, voice_remote_join) VALUES
+           ('al', 'c-voice-open', 1, 'replies_only', 'allowed'),
+           ('al', 'c-voice-shut', 1, 'replies_only', 'none'),
+           ('al', 'c-forum-none', 1, 'none', 'allowed'),
+           ('al', 'c-forum-posts', 1, 'posts_and_replies', 'allowed'),
+           ('al', 'c-locked', 1, 'replies_only', 'allowed')",
+        "INSERT INTO channel_permission_overwrites (channel_id, role_id, permission, allow, created_at)
+           VALUES ('c-locked', 'builtin-everyone', 'messages.read', FALSE, 1)",
+        "UPDATE schema_version SET version = 30",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+
+    async fn grant(pool: &sqlx::PgPool, channel: &str, permission: &str) -> Option<bool> {
+        sqlx::query_scalar(
+            "SELECT allow FROM channel_alliance_overwrites
+             WHERE channel_id = $1 AND role_id = 'alleati-al' AND permission = $2",
+        )
+        .bind(channel)
+        .bind(permission)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+    }
+
+    assert_eq!(grant(&pool, "c-voice-open", "voice.join").await, Some(true));
+    assert_eq!(
+        grant(&pool, "c-voice-open", "messages.read").await,
+        Some(true)
+    );
+    assert_eq!(
+        grant(&pool, "c-voice-shut", "voice.join").await,
+        Some(false)
+    );
+    assert_eq!(
+        grant(&pool, "c-forum-none", "messages.send").await,
+        Some(false)
+    );
+    assert_eq!(
+        grant(&pool, "c-forum-none", "forum.posts.create").await,
+        Some(false)
+    );
+    assert_eq!(
+        grant(&pool, "c-forum-posts", "forum.posts.create").await,
+        Some(true)
+    );
+    assert_eq!(
+        grant(&pool, "c-voice-open", "forum.posts.create").await,
+        None
+    );
+    // A channel @everyone could not read stays closed to the alliance.
+    assert_eq!(grant(&pool, "c-locked", "messages.read").await, None);
+
+    let columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns
+         WHERE table_name = 'alliance_shared_channels'
+           AND column_name IN ('forum_remote_write', 'voice_remote_join')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(columns, 0, "the policy columns are dropped");
+
+    db::migrations::run(&pool).await.unwrap();
+}

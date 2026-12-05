@@ -56,6 +56,11 @@ pub struct AllianceVoiceGrantPayload {
     /// Roster display only, and hub-vouched rather than proven. Must never
     /// feed anything that assumes a verified name.
     pub display_name: Option<String>,
+    /// The alliance roles the subject holds on the origin hub, which vouches
+    /// for them. Left out of the signed JSON when empty, so a grant that
+    /// states none is byte-for-byte what a hub minted before roles existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alliance_role_ids: Vec<String>,
     pub issued_at: i64,
     pub expires_at: i64,
 }
@@ -215,6 +220,8 @@ pub async fn mint_voice_grant(
             origin_hub_pubkey: our_pubkey.clone(),
             origin_hub_url: our_url,
             display_name,
+            alliance_role_ids: super::vouch_roles(&state.db, &alliance_id, &user.public_key)
+                .await?,
             issued_at: now,
             expires_at: now + GRANT_TTL_SECS,
         };
@@ -256,6 +263,8 @@ pub async fn mint_voice_grant(
 
 /// What the owning hub concluded about a presented grant.
 pub struct AdmittedVisitor {
+    pub alliance_id: String,
+    pub alliance_role_ids: Vec<String>,
     pub origin_hub_pubkey: String,
     pub origin_hub_url: String,
     pub display_name: Option<String>,
@@ -339,19 +348,17 @@ pub async fn verify_grant(
         return Err(forbid("not_a_voice_space"));
     }
 
-    // Per-share policy. Read from the *direct* share row, so a descendant
-    // inherits the default exactly the way `forum_remote_write` does.
-    let policy: Option<String> = sqlx::query_scalar(
-        "SELECT voice_remote_join FROM alliance_shared_channels
-         WHERE alliance_id = $1 AND channel_id = $2",
+    // What this channel grants the alliance's roles, computed here from the
+    // roles the origin vouched for and from nothing else it said.
+    let perms = crate::permissions::visitor_channel_permissions(
+        &state.db,
+        &p.alliance_id,
+        &p.alliance_role_ids,
+        &p.channel_id,
     )
-    .bind(&p.alliance_id)
-    .bind(&p.channel_id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB: {e}")))?;
-    if policy.as_deref() == Some("none") {
-        return Err(forbid("voice_remote_join_disabled"));
+    .await?;
+    if !perms.has(crate::permissions::VOICE_JOIN) {
+        return Err(forbid("voice_join_not_granted"));
     }
 
     // Locally banned wins over any ally's opinion, and is re-checked on every
@@ -385,6 +392,8 @@ pub async fn verify_grant(
     }
 
     Ok(AdmittedVisitor {
+        alliance_id: p.alliance_id.clone(),
+        alliance_role_ids: p.alliance_role_ids.clone(),
         origin_hub_pubkey: p.origin_hub_pubkey.clone(),
         origin_hub_url: p.origin_hub_url.clone(),
         display_name: p.display_name.clone(),
@@ -408,8 +417,8 @@ pub async fn record_visit(
     sqlx::query(
         "INSERT INTO alliance_voice_visitors
            (subject_pubkey, token, origin_hub_pubkey, origin_hub_url, display_name,
-            channel_id, admitted_at, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            channel_id, admitted_at, expires_at, alliance_id, alliance_role_ids)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT (subject_pubkey) DO UPDATE SET
             token             = EXCLUDED.token,
             origin_hub_pubkey = EXCLUDED.origin_hub_pubkey,
@@ -417,7 +426,9 @@ pub async fn record_visit(
             display_name      = EXCLUDED.display_name,
             channel_id        = EXCLUDED.channel_id,
             admitted_at       = EXCLUDED.admitted_at,
-            expires_at        = EXCLUDED.expires_at",
+            expires_at        = EXCLUDED.expires_at,
+            alliance_id       = EXCLUDED.alliance_id,
+            alliance_role_ids = EXCLUDED.alliance_role_ids",
     )
     .bind(subject_pubkey)
     .bind(&token)
@@ -427,6 +438,8 @@ pub async fn record_visit(
     .bind(&v.channel_id)
     .bind(now)
     .bind(now + VISIT_TTL_SECS)
+    .bind(&v.alliance_id)
+    .bind(v.alliance_role_ids.join(","))
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB: {e}")))?;
@@ -466,4 +479,53 @@ pub async fn admitted_channel(state: &AppState, subject_pubkey: &str) -> Option<
     .await
     .ok()
     .flatten()
+}
+
+/// A live visit: where the visitor came from, the alliance it was admitted
+/// under and the roles its hub vouched for.
+pub struct VisitorContext {
+    pub channel_id: String,
+    pub alliance_id: String,
+    pub alliance_role_ids: Vec<String>,
+    pub origin_hub_pubkey: String,
+}
+
+pub async fn visitor_context(db: &sqlx::PgPool, subject_pubkey: &str) -> Option<VisitorContext> {
+    let (channel_id, alliance_id, roles, origin_hub_pubkey): (String, String, String, String) =
+        sqlx::query_as(
+            "SELECT channel_id, alliance_id, alliance_role_ids, origin_hub_pubkey
+             FROM alliance_voice_visitors WHERE subject_pubkey = $1 AND expires_at > $2",
+        )
+        .bind(subject_pubkey)
+        .bind(crate::auth::handlers::unix_timestamp())
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()?;
+    Some(VisitorContext {
+        channel_id,
+        alliance_id,
+        alliance_role_ids: roles
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        origin_hub_pubkey,
+    })
+}
+
+impl VisitorContext {
+    /// What this visit may do in its own room.
+    pub async fn permissions(
+        &self,
+        db: &sqlx::PgPool,
+    ) -> Result<crate::permissions::UserPermissions, (StatusCode, String)> {
+        crate::permissions::visitor_channel_permissions(
+            db,
+            &self.alliance_id,
+            &self.alliance_role_ids,
+            &self.channel_id,
+        )
+        .await
+    }
 }

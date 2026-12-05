@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use uuid::Uuid;
 
@@ -1586,45 +1586,49 @@ pub async fn delete_tag(
 // here -- the caller authenticates as itself (its hub identity), which
 // doesn't map to a member of this hub, so the only gate that matters is
 // alliance membership (does the channel's alliance share include this peer?)
-// plus the per-channel `forum_remote_write` policy. Content is attributed to
+// plus what the channel grants the alliance roles the peer vouches for. Content is attributed to
 // the asserted `author_pubkey` with `author_hub` set to the caller's own
 // public key -- never a client-supplied value, so a peer cannot claim to be
 // forwarding on behalf of a different hub.
 
-/// Resolve the federated-write policy for `channel_id` as seen from
-/// `origin_hub_pubkey`: is this channel shared into an alliance that hub is
-/// a member of, and if so under what policy? `None` means "not shared with
-/// this caller at all" (reject as not-found, not forbidden, to avoid leaking
-/// which channels exist). When a channel is shared into more than one
-/// alliance the caller belongs to with different policies, the most
-/// permissive one wins.
-///
-/// ponytail: only the *direct* `alliance_shared_channels` row is consulted --
-/// a channel shared solely via an `include_descendants` category share has
-/// no policy of its own yet. Add descendant-policy inheritance if a forum
-/// under a shared category needs federated writes.
-async fn forum_write_policy(
-    db: &sqlx::PgPool,
+/// What a visitor relayed by `peer` may do in `channel_id`: the base role of
+/// the alliance it names (or of every alliance sharing the channel with it, when
+/// it names none) plus the roles it vouches for, from this channel's overwrites.
+/// Not shared with the caller at all is a 403, so an ally cannot tell "you are
+/// not allied here" from "this channel does not exist".
+async fn federated_visitor_permissions(
+    state: &AppState,
+    peer: &PeerHub,
+    headers: &HeaderMap,
     channel_id: &str,
-    origin_hub_pubkey: &str,
-) -> Result<Option<String>, (StatusCode, String)> {
-    sqlx::query_scalar::<_, String>(
-        "SELECT asc_.forum_remote_write
-         FROM alliance_shared_channels asc_
-         JOIN alliance_members am ON am.alliance_id = asc_.alliance_id
-         WHERE asc_.channel_id = $1 AND am.hub_public_key = $2
-         ORDER BY CASE asc_.forum_remote_write
-             WHEN 'posts_and_replies' THEN 3
-             WHEN 'replies_only' THEN 2
-             ELSE 1
-         END DESC
-         LIMIT 1",
-    )
-    .bind(channel_id)
-    .bind(origin_hub_pubkey)
-    .fetch_optional(db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))
+) -> Result<permissions::UserPermissions, (StatusCode, String)> {
+    let mut candidates =
+        crate::routes::alliances::alliances_sharing(&state.db, channel_id, &peer.public_key)
+            .await?;
+    if let Some(named) = crate::routes::alliances::vouched_alliance(headers) {
+        candidates.retain(|c| *c == named);
+    }
+    if candidates.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "channel_not_shared_with_caller".to_string(),
+        ));
+    }
+    let roles = crate::routes::alliances::vouched_roles(headers);
+    let mut effective = std::collections::HashSet::new();
+    for alliance_id in candidates {
+        effective.extend(
+            permissions::visitor_channel_permissions(&state.db, &alliance_id, &roles, channel_id)
+                .await?
+                .effective,
+        );
+    }
+    Ok(permissions::UserPermissions {
+        roles: Vec::new(),
+        effective,
+        max_priority: 0,
+        is_owner: false,
+    })
 }
 
 /// Enforce the per-origin-hub federated forum write limiter. Mirrors the
@@ -1658,36 +1662,6 @@ fn check_forum_federated_rate_limit(
     Ok(())
 }
 
-/// Not-shared-with-this-caller vs. shared-but-policy-forbids: both surface
-/// as 403 so an ally can't distinguish "you're not allied here" from
-/// "you're allied but this forum doesn't take your posts" via status code
-/// alone -- the JSON error body still names the reason.
-fn require_write_policy(
-    policy: Option<String>,
-    allow_posts: bool,
-) -> Result<(), (StatusCode, String)> {
-    match policy.as_deref() {
-        None => Err((
-            StatusCode::FORBIDDEN,
-            "channel_not_shared_with_caller".to_string(),
-        )),
-        Some("none") => Err((
-            StatusCode::FORBIDDEN,
-            "forum_remote_write_disabled".to_string(),
-        )),
-        Some("posts_and_replies") => Ok(()),
-        Some("replies_only") if !allow_posts => Ok(()),
-        Some("replies_only") => Err((
-            StatusCode::FORBIDDEN,
-            "forum_remote_write_posts_disabled".to_string(),
-        )),
-        Some(_) => Err((
-            StatusCode::FORBIDDEN,
-            "forum_remote_write_disabled".to_string(),
-        )),
-    }
-}
-
 // ── POST /federation/forum/channels/:cid/posts ──────────────────────────────
 
 /// A peer speaks for its own members. A post, reply or reaction filed here
@@ -1715,13 +1689,15 @@ async fn refuse_local_author(
 pub async fn federated_create_post(
     State(state): State<Arc<AppState>>,
     peer: PeerHub,
+    headers: HeaderMap,
     Path(channel_id): Path<String>,
     Json(req): Json<FederatedCreatePostRequest>,
 ) -> Result<(StatusCode, Json<PostDetail>), (StatusCode, String)> {
     require_forum_channel(&state.db, &channel_id).await?;
 
-    let policy = forum_write_policy(&state.db, &channel_id, &peer.public_key).await?;
-    require_write_policy(policy, true)?;
+    federated_visitor_permissions(&state, &peer, &headers, &channel_id)
+        .await?
+        .require(permissions::FORUM_POSTS_CREATE)?;
     check_forum_federated_rate_limit(&state, &peer.public_key)?;
 
     let author_pubkey = req.author_pubkey.trim().to_string();
@@ -1792,13 +1768,15 @@ pub async fn federated_create_post(
 pub async fn federated_create_reply(
     State(state): State<Arc<AppState>>,
     peer: PeerHub,
+    headers: HeaderMap,
     Path((channel_id, post_id)): Path<(String, String)>,
     Json(req): Json<FederatedCreateReplyRequest>,
 ) -> Result<(StatusCode, Json<ReplyView>), (StatusCode, String)> {
     require_forum_channel(&state.db, &channel_id).await?;
 
-    let policy = forum_write_policy(&state.db, &channel_id, &peer.public_key).await?;
-    require_write_policy(policy, false)?;
+    federated_visitor_permissions(&state, &peer, &headers, &channel_id)
+        .await?
+        .require(permissions::MESSAGES_SEND)?;
     check_forum_federated_rate_limit(&state, &peer.public_key)?;
 
     let post_row = require_post(&state.db, &channel_id, &post_id).await?;
@@ -1884,13 +1862,15 @@ pub async fn federated_create_reply(
 pub async fn federated_add_post_reaction(
     State(state): State<Arc<AppState>>,
     peer: PeerHub,
+    headers: HeaderMap,
     Path((channel_id, post_id)): Path<(String, String)>,
     Json(req): Json<FederatedReactionRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     require_forum_channel(&state.db, &channel_id).await?;
 
-    let policy = forum_write_policy(&state.db, &channel_id, &peer.public_key).await?;
-    require_write_policy(policy, false)?;
+    federated_visitor_permissions(&state, &peer, &headers, &channel_id)
+        .await?
+        .require(permissions::MESSAGES_SEND)?;
     check_forum_federated_rate_limit(&state, &peer.public_key)?;
 
     let _ = require_post(&state.db, &channel_id, &post_id).await?;
@@ -1941,20 +1921,23 @@ pub async fn federated_add_post_reaction(
 //
 // Hit only by an allied hub over `/federation/forum/...`, gated by `PeerHub`
 // like the phase-2 write endpoints above. Unlike creates, retraction is not
-// gated by `forum_remote_write` -- that policy controls whether NEW content
-// is accepted, not whether a hub may withdraw content it already placed. The
-// authorization that matters here is narrower and stricter: the target
-// row's `author_hub` must be this exact calling hub AND its `author_pubkey`
-// must match the asserted author, so a hub can only retract its own users'
-// content, never anyone else's (locally-authored rows have `author_hub =
-// NULL` and so can never match a federated caller). Owning-hub moderation
-// (pin/lock, moderator-initiated delete) is untouched by this path.
+// gated by the channel's permissions for creating -- those control whether NEW
+// content is accepted, not whether a hub may withdraw content it already
+// placed. The authorization that matters here is narrower and stricter: the
+// target row's `author_hub` must be this exact calling hub AND its
+// `author_pubkey` must match the asserted author, so a hub can only retract its
+// own users' content (locally-authored rows have `author_hub = NULL` and so can
+// never match a federated caller) -- unless the channel grants
+// `forum.posts.manage` to the visitor's alliance roles, which makes it a
+// moderation act and is recorded with the visitor's hub. Pin/lock stay with the
+// owning hub.
 
 // ── DELETE /federation/forum/channels/:cid/posts/:pid ───────────────────────
 
 pub async fn federated_delete_post(
     State(state): State<Arc<AppState>>,
     peer: PeerHub,
+    headers: HeaderMap,
     Path((channel_id, post_id)): Path<(String, String)>,
     Json(req): Json<FederatedRetractRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
@@ -1965,10 +1948,25 @@ pub async fn federated_delete_post(
     if row.deleted_at.is_some() {
         return Ok(StatusCode::NO_CONTENT);
     }
-    if row.author_hub.as_deref() != Some(peer.public_key.as_str())
-        || row.author_pubkey != req.author_pubkey
-    {
-        return Err((StatusCode::FORBIDDEN, "not_your_content".to_string()));
+    let own = row.author_hub.as_deref() == Some(peer.public_key.as_str())
+        && row.author_pubkey == req.author_pubkey;
+    if !own {
+        if !federated_visitor_permissions(&state, &peer, &headers, &channel_id)
+            .await?
+            .has(permissions::FORUM_POSTS_MANAGE)
+        {
+            return Err((StatusCode::FORBIDDEN, "not_your_content".to_string()));
+        }
+        crate::apps::events::publish_hub_event_from(
+            &state,
+            "forum.post_deleted_by_visitor",
+            None,
+            Some(&row.author_pubkey),
+            Some(&channel_id),
+            Some(&peer.public_key),
+            serde_json::json!({ "post_id": post_id, "visitor": req.author_pubkey }),
+        )
+        .await;
     }
 
     let now = unix_timestamp();
@@ -1998,6 +1996,7 @@ pub async fn federated_delete_post(
 pub async fn federated_delete_reply(
     State(state): State<Arc<AppState>>,
     peer: PeerHub,
+    headers: HeaderMap,
     Path((channel_id, post_id, reply_id)): Path<(String, String, String)>,
     Json(req): Json<FederatedRetractRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
@@ -2009,10 +2008,25 @@ pub async fn federated_delete_reply(
     if reply.deleted_at.is_some() {
         return Ok(StatusCode::NO_CONTENT);
     }
-    if reply.author_hub.as_deref() != Some(peer.public_key.as_str())
-        || reply.author_pubkey != req.author_pubkey
-    {
-        return Err((StatusCode::FORBIDDEN, "not_your_content".to_string()));
+    let own = reply.author_hub.as_deref() == Some(peer.public_key.as_str())
+        && reply.author_pubkey == req.author_pubkey;
+    if !own {
+        if !federated_visitor_permissions(&state, &peer, &headers, &channel_id)
+            .await?
+            .has(permissions::FORUM_POSTS_MANAGE)
+        {
+            return Err((StatusCode::FORBIDDEN, "not_your_content".to_string()));
+        }
+        crate::apps::events::publish_hub_event_from(
+            &state,
+            "forum.reply_deleted_by_visitor",
+            None,
+            Some(&reply.author_pubkey),
+            Some(&channel_id),
+            Some(&peer.public_key),
+            serde_json::json!({ "post_id": post_id, "reply_id": reply_id, "visitor": req.author_pubkey }),
+        )
+        .await;
     }
 
     let now = unix_timestamp();

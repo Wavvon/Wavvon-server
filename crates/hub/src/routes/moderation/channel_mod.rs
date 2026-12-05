@@ -11,7 +11,9 @@ use crate::routes::chat_models::WsServerMessage;
 use crate::routes::moderation_models::*;
 use crate::state::AppState;
 
-use super::models::{require_can_moderate, ChannelBanRow, VoiceMuteRow};
+use super::models::{
+    acting_visitor, require_can_moderate, require_visitor_can, ChannelBanRow, VoiceMuteRow,
+};
 
 // --- Voice Mute ---
 
@@ -251,7 +253,13 @@ pub async fn channel_voice_mute(
     Path(channel_id): Path<String>,
     Json(req): Json<ChannelVoiceMuteRequest>,
 ) -> Result<(StatusCode, Json<ChannelVoiceMuteResponse>), (StatusCode, String)> {
-    require_can_moderate(&state, &user.public_key, &req.pubkey, MODERATION_MUTE).await?;
+    let visitor = acting_visitor(&state, &user, &channel_id).await?;
+    match &visitor {
+        Some(ctx) => require_visitor_can(&state, ctx, MODERATION_MUTE, Some(&req.pubkey)).await?,
+        None => {
+            require_can_moderate(&state, &user.public_key, &req.pubkey, MODERATION_MUTE).await?
+        }
+    }
 
     let now = crate::auth::handlers::unix_timestamp();
 
@@ -289,8 +297,13 @@ pub async fn channel_voice_unmute(
     user: AuthUser,
     Path((channel_id, pubkey)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-    perms.require(MODERATION_MUTE)?;
+    match acting_visitor(&state, &user, &channel_id).await? {
+        Some(ctx) => require_visitor_can(&state, &ctx, MODERATION_MUTE, None).await?,
+        None => {
+            let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
+            perms.require(MODERATION_MUTE)?;
+        }
+    }
 
     sqlx::query("DELETE FROM channel_voice_mutes WHERE channel_id = $1 AND pubkey = $2")
         .bind(&channel_id)
@@ -622,14 +635,23 @@ pub async fn voice_kick(
     user: AuthUser,
     Path((channel_id, pubkey)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
-    perms.require(permissions::VOICE_KICK)?;
-    let target = permissions::user_permissions(&state.db, &pubkey).await?;
-    if target.max_priority >= perms.max_priority {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Cannot moderate a user with equal or higher priority".to_string(),
-        ));
+    let visitor = acting_visitor(&state, &user, &channel_id).await?;
+    match &visitor {
+        Some(ctx) => {
+            require_visitor_can(&state, ctx, permissions::VOICE_KICK, Some(&pubkey)).await?
+        }
+        None => {
+            let perms =
+                permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+            perms.require(permissions::VOICE_KICK)?;
+            let target = permissions::user_permissions(&state.db, &pubkey).await?;
+            if target.max_priority >= perms.max_priority {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Cannot moderate a user with equal or higher priority".to_string(),
+                ));
+            }
+        }
     }
 
     let present = {
@@ -653,12 +675,13 @@ pub async fn voice_kick(
         )
         .await;
 
-    crate::apps::events::publish_hub_event(
+    crate::apps::events::publish_hub_event_from(
         &state,
         "voice.kicked",
         Some(&user.public_key),
         Some(&pubkey),
         Some(&channel_id),
+        visitor.as_ref().map(|v| v.origin_hub_pubkey.as_str()),
         serde_json::json!({}),
     )
     .await;

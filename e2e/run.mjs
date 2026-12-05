@@ -15,7 +15,7 @@
 //
 // Usage:  node e2e/run.mjs [stage...]
 //         stages: hubs alliance voice certs permissions pgupgrade challenge alliancesplit
-//                 alliancedelegate alliancepeople alliancestress alliancechurn alliancedrift stickers attachments farm crossfarm
+//                 allianceroles alliancedelegate alliancepeople alliancestress alliancechurn alliancedrift stickers attachments farm crossfarm
 //                 (default: all)
 //         E2E_VERBOSE=1 to stream every process's output.
 
@@ -29,7 +29,7 @@ import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 
 const want = new Set(process.argv.slice(2).length ? process.argv.slice(2)
-  : ["hubs","alliance","voice","certs","permissions","pgupgrade","challenge","alliancesplit","alliancepeople","alliancestress","alliancechurn","alliancedrift","stickers","attachments","farm","crossfarm"]);
+  : ["hubs","alliance","voice","certs","permissions","pgupgrade","challenge","alliancesplit","allianceroles","alliancepeople","alliancestress","alliancechurn","alliancedrift","stickers","attachments","farm","crossfarm"]);
 
 if (!existsSync(hubBinary())) {
   console.error(`No hub binary at ${hubBinary()}\n  cargo build -p wavvon-hub`);
@@ -135,7 +135,7 @@ try {
       const ch = await json(`${state.hubA.url}/channels`, {
         method: "POST",
         headers: { Authorization: `Bearer ${state.tokenA}` },
-        body: JSON.stringify({ name: "war-room" }),
+        body: JSON.stringify({ name: "war-room", channel_type: "voice" }),
       });
       checkEq(ch.status, 201, `owner should create a channel: ${JSON.stringify(ch.body)}`);
       state.channelA = ch.body.id;
@@ -268,7 +268,7 @@ try {
       }
     });
 
-    await scenario("the owner can close its rooms to allied members", async () => {
+    await scenario("the owner closes a room to the alliance with a channel grant", async () => {
       const visitor = identity();
       const vb = await authenticate(state.hubB.url, visitor, { invite_code: state.inviteB });
       checkEq(vb.status, 200, `second visitor auth on hub B: ${JSON.stringify(vb.body)}`);
@@ -282,39 +282,37 @@ try {
       );
       checkEq(minted.status, 200, `mint for the policy check: ${JSON.stringify(minted.body)}`);
 
-      // Through hub A's own admin route: re-sharing the channel with the
-      // policy set is how an owner closes a room, and driving the database
-      // directly (which this used to do, for want of a route) would prove the
-      // column and not the feature.
-      const closed = await json(`${state.hubA.url}/alliances/${state.allianceId}/channels`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${state.tokenA}` },
-        body: JSON.stringify({ channel_id: state.channelA, voice_remote_join: "none" }),
-      });
+      // Through hub A's own channel-permission route: the base role every
+      // visitor holds is denied voice.join on this one room.
+      const base = `alleati-${state.allianceId}`;
+      const closed = await json(
+        `${state.hubA.url}/channels/${state.channelA}/permissions/${base}`,
+        {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${state.tokenA}` },
+          body: JSON.stringify({ allow: [], deny: ["voice.join"] }),
+        },
+      );
       checkEq(closed.status, 200, `hub A closes the room: ${JSON.stringify(closed.body)}`);
-
-      const listed = await json(`${state.hubA.url}/alliances/${state.allianceId}/channels?local_only=true`, {
-        headers: { Authorization: `Bearer ${state.tokenA}` },
-      });
-      checkEq(listed.status, 200, "hub A lists its shared channels");
-      const row = listed.body.find((c) => c.channel_id === state.channelA);
-      checkEq(row?.voice_remote_join, "none", "the policy must be readable back");
 
       const refused = await authenticate(state.hubA.url, visitor, {
         alliance_voice_grant: minted.body.grant,
       });
       checkEq(refused.status, 403, "a closed room must refuse the visit");
       check(
-        String(refused.body).includes("voice_remote_join_disabled"),
-        `expected voice_remote_join_disabled, got ${JSON.stringify(refused.body)}`,
+        String(refused.body).includes("voice_join_not_granted"),
+        `expected voice_join_not_granted, got ${JSON.stringify(refused.body)}`,
       );
 
-      const reopened = await json(`${state.hubA.url}/alliances/${state.allianceId}/channels`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${state.tokenA}` },
-        body: JSON.stringify({ channel_id: state.channelA, voice_remote_join: "allowed" }),
-      });
-      checkEq(reopened.status, 200, "and the room reopens without re-sharing anything");
+      const reopened = await json(
+        `${state.hubA.url}/channels/${state.channelA}/permissions/${base}`,
+        {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${state.tokenA}` },
+          body: JSON.stringify({ allow: ["voice.join"], deny: [] }),
+        },
+      );
+      checkEq(reopened.status, 200, "and the room reopens with the grant put back");
     });
   }
 
@@ -1126,6 +1124,167 @@ try {
         }),
       });
       checkEq(joined.status, 200, `hub B joins: ${JSON.stringify(joined.body)}`);
+    });
+  }
+
+  // ── allianceroles ───────────────────────────────────────────────────────
+  //
+  // Alliance roles across three hubs, with nobody but strangers on the host.
+  // Hub A owns the channel; hub B and hub C only hold members, and the person
+  // who acts is a plain member of B, never an owner. The questions: does a role
+  // made on B show up on A and C, does a B member holding it get exactly what A
+  // granted it on A's channel, and does an @everyone change on A stay out of
+  // the visitor's way.
+  if (want.has("allianceroles")) {
+    const ownerA = identity();
+    const ownerB = identity();
+    const ownerC = identity();
+    process.env.WAVVON_AUTH_RATE_BURST = "200";
+    const hubA = await hub("hub-roles-a", ownerA);
+    const hubB = await hub("hub-roles-b", ownerB);
+    const hubC = await hub("hub-roles-c", ownerC);
+    delete process.env.WAVVON_AUTH_RATE_BURST;
+    const tokA = (await authenticate(hubA.url, ownerA)).body.token;
+    const tokB = (await authenticate(hubB.url, ownerB)).body.token;
+    const tokC = (await authenticate(hubC.url, ownerC)).body.token;
+    const auth = (t) => ({ Authorization: `Bearer ${t}` });
+    const roles = {};
+
+    await scenario("three hubs share one alliance and one channel", async () => {
+      const ch = await json(`${hubA.url}/channels`, {
+        method: "POST", headers: auth(tokA), body: JSON.stringify({ name: "ops" }),
+      });
+      checkEq(ch.status, 201, `create #ops: ${JSON.stringify(ch.body)}`);
+      roles.channel = ch.body.id;
+      const al = await json(`${hubA.url}/alliances`, {
+        method: "POST", headers: auth(tokA), body: JSON.stringify({ name: "Roles Pact" }),
+      });
+      checkEq(al.status, 201, `create alliance: ${JSON.stringify(al.body)}`);
+      roles.alliance = al.body.id;
+      const share = await json(`${hubA.url}/alliances/${roles.alliance}/channels`, {
+        method: "POST", headers: auth(tokA), body: JSON.stringify({ channel_id: roles.channel }),
+      });
+      checkEq(share.status, 200, `share #ops: ${JSON.stringify(share.body)}`);
+      for (const [url, tok] of [[hubB.url, tokB], [hubC.url, tokC]]) {
+        const inv = await json(`${hubA.url}/alliances/${roles.alliance}/invite`, {
+          method: "POST", headers: auth(tokA),
+        });
+        checkEq(inv.status, 200, `alliance invite: ${JSON.stringify(inv.body)}`);
+        const joined = await json(`${url}/alliances/join`, {
+          method: "POST", headers: auth(tok),
+          body: JSON.stringify({
+            inviter_hub_url: hubA.url,
+            alliance_id: roles.alliance,
+            invite_token: inv.body.token,
+            own_hub_url: url,
+          }),
+        });
+        checkEq(joined.status, 200, `join: ${JSON.stringify(joined.body)}`);
+      }
+    });
+
+    await scenario("a role made on hub B is on the one list every hub reads", async () => {
+      const made = await json(`${hubB.url}/alliances/${roles.alliance}/roles`, {
+        method: "POST", headers: auth(tokB),
+        body: JSON.stringify({ name: "Raiders" }),
+      });
+      checkEq(made.status, 201, `create the role on B: ${JSON.stringify(made.body)}`);
+      roles.raiders = made.body.id;
+      for (const [label, url, tok] of [["A", hubA.url, tokA], ["C", hubC.url, tokC]]) {
+        const list = await json(`${url}/alliances/${roles.alliance}/roles`, { headers: auth(tok) });
+        checkEq(list.status, 200, `list on ${label}: ${JSON.stringify(list.body)}`);
+        check(
+          list.body.some((r) => r.id === roles.raiders && r.name === "Raiders"),
+          `hub ${label} must see Raiders, got ${JSON.stringify(list.body)}`,
+        );
+        check(
+          list.body.some((r) => r.id === `alleati-${roles.alliance}`),
+          `hub ${label} must list the base role, got ${JSON.stringify(list.body)}`,
+        );
+      }
+    });
+
+    await scenario("a member of B holding the role does what A granted it, and no more", async () => {
+      const inviteB = await json(`${hubB.url}/invites`, {
+        method: "POST", headers: auth(tokB), body: JSON.stringify({}),
+      });
+      const code = inviteB.body.code;
+      const raider = identity();
+      const plain = identity();
+      const rv = await authenticate(hubB.url, raider, { invite_code: code });
+      checkEq(rv.status, 200, `raider joins B: ${JSON.stringify(rv.body)}`);
+      const pv = await authenticate(hubB.url, plain, { invite_code: code });
+      checkEq(pv.status, 200, `plain member joins B: ${JSON.stringify(pv.body)}`);
+
+      const hold = await json(
+        `${hubB.url}/alliances/${roles.alliance}/roles/${roles.raiders}/holders/${raider.pubkey}`,
+        { method: "PUT", headers: auth(tokB) },
+      );
+      checkEq(hold.status, 204, `B vouches for its member: ${JSON.stringify(hold.body)}`);
+
+      const grant = await json(
+        `${hubA.url}/channels/${roles.channel}/permissions/${roles.raiders}`,
+        {
+          method: "PUT", headers: auth(tokA),
+          body: JSON.stringify({ allow: ["messages.manage"], deny: [] }),
+        },
+      );
+      checkEq(grant.status, 200, `A grants Raiders moderation here: ${JSON.stringify(grant.body)}`);
+
+      const posted = await json(`${hubA.url}/channels/${roles.channel}/messages`, {
+        method: "POST", headers: auth(tokA), body: JSON.stringify({ content: "owner's note" }),
+      });
+      check(posted.status === 200 || posted.status === 201, `A posts: ${JSON.stringify(posted.body)}`);
+      const del = (tok, id) => json(
+        `${hubB.url}/alliances/${roles.alliance}/channels/${roles.channel}/messages/${id}`,
+        { method: "DELETE", headers: auth(tok) },
+      );
+
+      const refused = await del(pv.body.token, posted.body.id);
+      checkEq(refused.status, 403, `a member without the role must be refused: ${JSON.stringify(refused.body)}`);
+      const allowed = await del(rv.body.token, posted.body.id);
+      check(
+        allowed.status === 200 || allowed.status === 204,
+        `the role holder may delete: ${allowed.status} ${JSON.stringify(allowed.body)}`,
+      );
+      roles.plainToken = pv.body.token;
+    });
+
+    await scenario("an @everyone change on A does not reach a visitor", async () => {
+      const deny = await json(
+        `${hubA.url}/channels/${roles.channel}/permissions/builtin-everyone`,
+        {
+          method: "PUT", headers: auth(tokA),
+          body: JSON.stringify({ allow: [], deny: ["messages.send", "messages.read"] }),
+        },
+      );
+      checkEq(deny.status, 200, `A denies @everyone: ${JSON.stringify(deny.body)}`);
+      const sent = await json(
+        `${hubB.url}/alliances/${roles.alliance}/channels/${roles.channel}/messages`,
+        {
+          method: "POST", headers: auth(roles.plainToken),
+          body: JSON.stringify({ content: "still allowed to speak" }),
+        },
+      );
+      check(
+        sent.status === 200 || sent.status === 201,
+        `the base role, not @everyone, decides for visitors: ${sent.status} ${JSON.stringify(sent.body)}`,
+      );
+    });
+
+    await scenario("removing the role from hub C takes it from every hub", async () => {
+      const gone = await json(
+        `${hubC.url}/alliances/${roles.alliance}/roles/${roles.raiders}`,
+        { method: "DELETE", headers: auth(tokC) },
+      );
+      check(gone.status === 200 || gone.status === 204, `delete on C: ${gone.status} ${JSON.stringify(gone.body)}`);
+      for (const [label, url, tok] of [["A", hubA.url, tokA], ["B", hubB.url, tokB]]) {
+        const list = await json(`${url}/alliances/${roles.alliance}/roles`, { headers: auth(tok) });
+        check(
+          !list.body.some((r) => r.id === roles.raiders),
+          `hub ${label} must have dropped Raiders, got ${JSON.stringify(list.body)}`,
+        );
+      }
     });
   }
 

@@ -26,6 +26,10 @@ pub struct AuditLogEntry {
     pub target_pubkey: Option<String>,
     pub channel_id: Option<String>,
     pub payload: serde_json::Value,
+    /// The allied hub a visitor acted from, for entries by someone who holds no
+    /// account on this hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_hub_pubkey: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

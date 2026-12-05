@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 30;
+pub const SCHEMA_VERSION: i32 = 31;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -621,6 +621,124 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                 )",
             ] {
                 sqlx::query(sql).execute(&mut *conn).await?;
+            }
+        }
+        // Alliance roles (decisions.md, "Alliance roles"). The list is
+        // replicated between member hubs; a removed role stays as a tombstone
+        // so a hub that missed the removal cannot bring it back. Holders are
+        // this hub's own members only. The per-share policies fold into
+        // overwrites on the base role, then their columns go.
+        31 => {
+            for sql in [
+                "CREATE TABLE IF NOT EXISTS alliance_roles (
+                    id          TEXT PRIMARY KEY,
+                    alliance_id TEXT NOT NULL REFERENCES alliances(id) ON DELETE CASCADE,
+                    name        TEXT NOT NULL,
+                    colour      TEXT,
+                    updated_at  BIGINT NOT NULL,
+                    deleted     BOOLEAN NOT NULL DEFAULT FALSE
+                )",
+                "CREATE INDEX IF NOT EXISTS idx_alliance_roles_alliance ON alliance_roles(alliance_id)",
+                "CREATE TABLE IF NOT EXISTS alliance_role_holders (
+                    role_id         TEXT NOT NULL REFERENCES alliance_roles(id) ON DELETE CASCADE,
+                    user_public_key TEXT NOT NULL REFERENCES users(public_key) ON DELETE CASCADE,
+                    assigned_by     TEXT,
+                    assigned_at     BIGINT NOT NULL,
+                    PRIMARY KEY (role_id, user_public_key)
+                )",
+                "CREATE TABLE IF NOT EXISTS channel_alliance_overwrites (
+                    channel_id  TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                    alliance_id TEXT NOT NULL REFERENCES alliances(id) ON DELETE CASCADE,
+                    role_id     TEXT NOT NULL,
+                    permission  TEXT NOT NULL,
+                    allow       BOOLEAN NOT NULL,
+                    created_at  BIGINT NOT NULL,
+                    PRIMARY KEY (channel_id, role_id, permission)
+                )",
+                "CREATE INDEX IF NOT EXISTS idx_cao_channel ON channel_alliance_overwrites(channel_id)",
+                "ALTER TABLE alliance_voice_visitors ADD COLUMN IF NOT EXISTS alliance_id TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE alliance_voice_visitors ADD COLUMN IF NOT EXISTS alliance_role_ids TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE hub_audit_log ADD COLUMN IF NOT EXISTS origin_hub_pubkey TEXT",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
+
+            let has_policies: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.columns
+                               WHERE table_schema = current_schema()
+                                 AND table_name = 'alliance_shared_channels'
+                                 AND column_name = 'voice_remote_join')",
+            )
+            .fetch_one(&mut *conn)
+            .await?;
+            if has_policies {
+                let shares: Vec<(String, String, String, String, String, i64)> = sqlx::query_as(
+                    "SELECT s.alliance_id, s.channel_id, s.forum_remote_write, s.voice_remote_join,
+                            c.channel_type, s.shared_at
+                     FROM alliance_shared_channels s JOIN channels c ON c.id = s.channel_id",
+                )
+                .fetch_all(&mut *conn)
+                .await?;
+                for (alliance_id, channel_id, forum, voice, channel_type, shared_at) in shares {
+                    // A channel @everyone could not read stays closed to the
+                    // alliance: the old rule capped visitors at @everyone.
+                    let closed: bool = sqlx::query_scalar(
+                        "WITH RECURSIVE up(id) AS (
+                             SELECT $1::text
+                             UNION
+                             SELECT c.parent_id FROM channels c JOIN up ON c.id = up.id
+                             WHERE c.parent_id IS NOT NULL
+                         )
+                         SELECT EXISTS(SELECT 1 FROM channel_permission_overwrites
+                                       WHERE role_id = 'builtin-everyone'
+                                         AND permission = 'messages.read' AND NOT allow
+                                         AND channel_id IN (SELECT id FROM up))",
+                    )
+                    .bind(&channel_id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                    if closed {
+                        continue;
+                    }
+                    let base = crate::permissions::alliance_base_role_id(&alliance_id);
+                    let mut rows: Vec<(&str, bool)> = vec![
+                        (MESSAGES_READ, true),
+                        (MESSAGES_SEND, true),
+                        (VOICE_JOIN, voice != "none" || channel_type != "voice"),
+                    ];
+                    if channel_type == "forum" {
+                        match forum.as_str() {
+                            "none" => {
+                                rows[1] = (MESSAGES_SEND, false);
+                                rows.push((FORUM_POSTS_CREATE, false));
+                            }
+                            "posts_and_replies" => rows.push((FORUM_POSTS_CREATE, true)),
+                            _ => {}
+                        }
+                    }
+                    for (permission, allow) in rows {
+                        sqlx::query(
+                            "INSERT INTO channel_alliance_overwrites
+                                 (channel_id, alliance_id, role_id, permission, allow, created_at)
+                             VALUES ($1, $2, $3, $4, $5, $6)
+                             ON CONFLICT DO NOTHING",
+                        )
+                        .bind(&channel_id)
+                        .bind(&alliance_id)
+                        .bind(&base)
+                        .bind(permission)
+                        .bind(allow)
+                        .bind(shared_at)
+                        .execute(&mut *conn)
+                        .await?;
+                    }
+                }
+                for sql in [
+                    "ALTER TABLE alliance_shared_channels DROP COLUMN IF EXISTS forum_remote_write",
+                    "ALTER TABLE alliance_shared_channels DROP COLUMN IF EXISTS voice_remote_join",
+                ] {
+                    sqlx::query(sql).execute(&mut *conn).await?;
+                }
             }
         }
         _ => unreachable!("no schema step {version}"),
@@ -1428,8 +1546,7 @@ async fn baseline(pool: &PgPool) -> Result<()> {
             channel_id          TEXT NOT NULL REFERENCES channels(id),
             shared_at           BIGINT NOT NULL,
             include_descendants BOOLEAN NOT NULL DEFAULT FALSE,
-            PRIMARY KEY (alliance_id, channel_id),
-            forum_remote_write TEXT NOT NULL DEFAULT 'replies_only' -- 'none' | 'replies_only' | 'posts_and_replies' (forum.md 9)
+            PRIMARY KEY (alliance_id, channel_id)
         )",
     )
     .execute(pool)
@@ -2519,17 +2636,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
     )
     .execute(pool)
     .await?;
-
-    // Per-share moderation policy, mirroring `forum_remote_write`: whether
-    // members of allied hubs may join voice in this shared channel at all.
-    // 'allowed' | 'none'. The owning hub stays sovereign over its own rooms
-    // without having to leave the alliance or unshare the channel.
-    let _ = sqlx::query(
-        "ALTER TABLE alliance_shared_channels
-         ADD COLUMN voice_remote_join TEXT NOT NULL DEFAULT 'allowed'",
-    )
-    .execute(pool)
-    .await;
 
     // =======================================================================
     // One-time data cleanup
