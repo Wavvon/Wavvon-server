@@ -48,7 +48,7 @@ pub async fn end_membership_records(
         "UPDATE users SET
             avatar = NULL, bio = NULL, pronouns = NULL, interests = NULL,
             status_message = NULL, activities = NULL, accent_color = NULL,
-            cover = NULL, favorite_hubs = NULL, show_hubs = NULL,
+            cover = NULL, favorite_hubs = NULL, show_hubs = NULL, hidden_badges = NULL,
             findable_by_allies = FALSE, widget_hidden = FALSE, birthday = NULL,
             name_color = NULL, presence_status = NULL, presence_custom = NULL,
             crest_hub_url = NULL, crest_level = NULL, crest_checked_at = NULL,
