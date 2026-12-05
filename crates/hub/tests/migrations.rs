@@ -496,3 +496,23 @@ async fn step_9_turns_inline_and_forum_attachments_into_expired_rows() {
         .unwrap();
     assert_eq!(again, 4);
 }
+
+#[tokio::test]
+async fn step_28_removes_the_moderation_webhook_settings() {
+    let (pool, _guard) = common::create_test_db().await;
+    for sql in [
+        "UPDATE schema_version SET version = 27",
+        "INSERT INTO hub_settings (key, value) VALUES ('moderation_webhook_url', 'https://x.example'), ('moderation_webhook_secret', 's')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+
+    let left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM hub_settings WHERE key LIKE 'moderation_webhook%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+}

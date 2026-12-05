@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 27;
+pub const SCHEMA_VERSION: i32 = 28;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -582,6 +582,16 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             .execute(&mut *conn)
             .await?;
         }
+        // The auto-moderation webhook is gone: no message leaves the hub
+        // before it is stored.
+        28 => {
+            sqlx::query(
+                "DELETE FROM hub_settings
+                 WHERE key IN ('moderation_webhook_url', 'moderation_webhook_secret')",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
         _ => unreachable!("no schema step {version}"),
     }
     Ok(())
@@ -791,8 +801,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
         ("cert_require", "{}"),
         ("hub_tags", "[]"),
         ("hub_nsfw", "false"),
-        ("moderation_webhook_url", ""),
-        ("moderation_webhook_secret", ""),
         ("banlist_sources", "[]"),
         ("bootstrapped_at", ""),
         // Does this hub publish its own /federation/banlist?

@@ -263,10 +263,6 @@ pub fn create_router_full(
             "/admin/settings/widget",
             get(routes::widget::get_widget_settings).put(routes::widget::put_widget_settings),
         )
-        .route(
-            "/admin/settings/moderation",
-            get(routes::hub::get_moderation_settings).patch(routes::hub::patch_moderation_settings),
-        )
         // ---- ME1: Federated ban list admin routes ----
         .route(
             "/admin/banlist/sources",
