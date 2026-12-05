@@ -95,6 +95,12 @@ pub const CAPABILITIES: &[&str] = &[
     // by hand, by rule (with levels) and from programs holding
     // `badges.programs`. A client shows the catalogue only where it exists.
     "badges.catalogue",
+    // `GET /users/{pubkey}/profile` `badges` are the member's active
+    // catalogue awards, each under its catalogue badge id (what
+    // `hidden_badges` names), with `icon` and `program_pubkey`. Before it the
+    // list held hub-to-hub badges, which never match a member, so a client
+    // reads the profile's badges as the member's only here.
+    "badges.earned",
     // A member hides badges from other members: `PATCH /me` takes
     // `hidden_badges` (badge ids, full replacement); the owner's reads carry
     // the list and flag those badges `hidden`, everyone else's omit them.
