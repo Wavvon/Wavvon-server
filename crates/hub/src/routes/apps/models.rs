@@ -106,6 +106,7 @@ pub struct AppMeResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub homepage_url: Option<String>,
     pub commands: Vec<AppCommandDef>,
+    pub needs: Vec<super::needs::NeedStatus>,
 }
 
 #[derive(Deserialize)]

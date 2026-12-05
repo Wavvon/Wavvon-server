@@ -57,6 +57,12 @@ pub const CAPABILITIES: &[&str] = &[
     // client does not offer a delegation an older hub, where all ten endpoints
     // want the hub-wide permission, would answer 403 to.
     "alliance.permissions",
+    // A program lists the permissions it needs in `PUT /me/app/profile`
+    // (`needs`), `GET /admin/apps` shows each with whether it already holds
+    // it, and `POST /admin/apps/{pubkey}/needs/grant` (or `/grant-all`) grants
+    // through a role made for that program. A client shows the Needs list only
+    // here.
+    "apps.needs",
     // There is no bot account. A program joins like anyone — an invite, a
     // keypair, a session — and a member holding `apps.register` registers a
     // profile, slash commands and event subscriptions for it under `/me/app`.

@@ -382,6 +382,15 @@ pub fn create_router_full(
         .route("/admin/audit-log", get(routes::apps::admin_audit_log))
         // ---- Apps: the hub-wide listing, then self-service registration ----
         .route("/apps", get(routes::apps::list_apps))
+        .route("/admin/apps", get(routes::apps::admin_list_apps))
+        .route(
+            "/admin/apps/{pubkey}/needs/grant",
+            post(routes::apps::grant_need),
+        )
+        .route(
+            "/admin/apps/{pubkey}/needs/grant-all",
+            post(routes::apps::grant_all_needs),
+        )
         .route("/me/app", get(routes::apps::get_my_app))
         .route("/me/app/profile", put(routes::apps::put_my_app_profile))
         .route("/me/app/commands", put(routes::apps::put_my_app_commands))
