@@ -1087,7 +1087,7 @@ pub fn create_router_full(
         .route("/admin/emojis", post(routes::emojis::create_emoji))
         .route(
             "/admin/emojis/{id}",
-            axum::routing::delete(routes::emojis::delete_emoji),
+            axum::routing::patch(routes::emojis::rename_emoji).delete(routes::emojis::delete_emoji),
         )
         // ---- Events / calendar (Task #30) ----
         .route(
@@ -1145,7 +1145,8 @@ pub fn create_router_full(
         )
         .route(
             "/soundboard/{id}",
-            axum::routing::delete(routes::soundboard::delete_clip),
+            axum::routing::patch(routes::soundboard::update_clip)
+                .delete(routes::soundboard::delete_clip),
         )
         .route(
             "/soundboard/{id}/audio",
@@ -1172,8 +1173,10 @@ pub fn create_router_full(
         )
         .route(
             "/stickers/packs/{pack_id}/stickers/{sticker_id}",
-            delete(routes::stickers::remove_pack_sticker),
+            axum::routing::patch(routes::stickers::rename_pack_sticker)
+                .delete(routes::stickers::remove_pack_sticker),
         )
+        .route("/stickers/limits", get(routes::stickers::limits))
         .route("/stickers/{sha256}", get(routes::stickers::serve_sticker))
         .route(
             "/channels/{channel_id}/stickers",

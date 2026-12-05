@@ -1004,6 +1004,58 @@ pub async fn remove_pack_sticker(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+pub struct StickerNameRequest {
+    pub name: String,
+}
+
+/// PATCH /stickers/packs/{id}/stickers/{sticker_id} -- renames in place, so
+/// the id, the hash and every message that used it stay. The name is cleaned
+/// as on upload; a blank one is refused rather than becoming "sticker".
+pub async fn rename_pack_sticker(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path((pack_id, sticker_id)): Path<(String, String)>,
+    Json(req): Json<StickerNameRequest>,
+) -> Result<Json<StickerRef>, ApiErr> {
+    require(&state, &user, STICKERS_PACKS_MANAGE).await?;
+    if req
+        .name
+        .chars()
+        .all(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(err(StatusCode::BAD_REQUEST, "sticker name is empty"));
+    }
+    let row: Option<StickerRow> = sqlx::query_as(&format!(
+        "UPDATE stickers SET name = $3 WHERE id = $1 AND pack_id = $2 RETURNING {COLUMNS}"
+    ))
+    .bind(&sticker_id)
+    .bind(&pack_id)
+    .bind(clean_name(&req.name))
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_err)?;
+    let row = row.ok_or_else(|| err(StatusCode::NOT_FOUND, "Sticker not in this pack"))?;
+    Ok(Json(StickerRef::from(&row)))
+}
+
+#[derive(Serialize)]
+pub struct PackLimits {
+    pub stickers_max_file_bytes: u64,
+}
+
+/// GET /stickers/limits -- what a pack upload is held to, for whoever manages
+/// packs; the full settings stay behind `hub.settings`.
+pub async fn limits(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+) -> Result<Json<PackLimits>, ApiErr> {
+    require(&state, &user, STICKERS_PACKS_MANAGE).await?;
+    Ok(Json(PackLimits {
+        stickers_max_file_bytes: read_settings(&state.db).await.stickers_max_file_bytes,
+    }))
+}
+
 // ── Sending: the checks send_message_with makes ─────────────────────────
 
 /// Validates `sticker_id` for a message in a channel whose effective

@@ -108,6 +108,12 @@ pub const CAPABILITIES: &[&str] = &[
     // can be switched to voice and back. A client that does not see this
     // string keeps offering voice in every channel, as such a hub allows.
     "channels.voice",
+    // Edits in place for things the hub could only create and delete:
+    // `PATCH /admin/emojis/{id}` (name), `PATCH /stickers/packs/{p}/stickers/{s}`
+    // (name), `PATCH /soundboard/{id}` (emoji), and `GET /stickers/limits` for
+    // pack managers. Gated so a client offers the edit only where re-creating,
+    // which would change the id, is not the hub's only answer.
+    "content.edit",
     // Adding a member to a group DM, or leaving one, takes the actor's
     // signature (`signed`), and the hub carries the change to the other
     // members' hubs. Gated so a client signs only where the change will be

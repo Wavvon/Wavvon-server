@@ -716,3 +716,93 @@ async fn clip_limit_setting_is_bounded_and_manager_only() {
         reqwest::StatusCode::FORBIDDEN
     );
 }
+
+// ---------------------------------------------------------------------------
+// PATCH /soundboard/:id — the clip's icon
+// ---------------------------------------------------------------------------
+
+async fn patch_clip(base: &str, token: &str, id: &str, body: Value) -> reqwest::Response {
+    reqwest::Client::new()
+        .patch(format!("{base}/soundboard/{id}"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_clip_icon_is_changed_and_cleared_in_place() {
+    let (base, _state, _guard) = start_hub().await;
+    let owner_token = authenticate_http(&base, &Identity::generate()).await;
+    let clip: Value = upload_clip(
+        &base,
+        &owner_token,
+        "Horn",
+        Some("📯"),
+        build_ogg_opus(1_000),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let id = clip["id"].as_str().unwrap();
+
+    let r = patch_clip(&base, &owner_token, id, json!({ "emoji": "🚀" })).await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    let updated: Value = r.json().await.unwrap();
+    assert_eq!(updated["id"], clip["id"]);
+    assert_eq!(updated["name"], "Horn");
+    assert_eq!(updated["emoji"], "🚀");
+    assert_eq!(updated["duration_ms"], clip["duration_ms"]);
+
+    let r = patch_clip(&base, &owner_token, id, json!({ "emoji": null })).await;
+    assert_eq!(r.json::<Value>().await.unwrap()["emoji"], Value::Null);
+    let r = patch_clip(&base, &owner_token, id, json!({ "emoji": "🎉" })).await;
+    assert_eq!(r.json::<Value>().await.unwrap()["emoji"], "🎉");
+    let r = patch_clip(&base, &owner_token, id, json!({ "emoji": "" })).await;
+    assert_eq!(r.json::<Value>().await.unwrap()["emoji"], Value::Null);
+
+    let list: Vec<Value> = reqwest::Client::new()
+        .get(format!("{base}/soundboard"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listed = list.iter().find(|c| c["id"] == clip["id"]).unwrap();
+    assert_eq!(listed["emoji"], Value::Null);
+
+    let r = patch_clip(
+        &base,
+        &owner_token,
+        "no-such-clip",
+        json!({ "emoji": "🚀" }),
+    )
+    .await;
+    assert_eq!(r.status(), reqwest::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn changing_a_clip_icon_needs_manage_soundboard() {
+    let (base, _state, _guard) = start_hub().await;
+    let owner_token = authenticate_http(&base, &Identity::generate()).await;
+    let member_token = authenticate_http(&base, &Identity::generate()).await;
+    let clip: Value = upload_clip(
+        &base,
+        &owner_token,
+        "Horn",
+        Some("📯"),
+        build_ogg_opus(1_000),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let id = clip["id"].as_str().unwrap();
+
+    let r = patch_clip(&base, &member_token, id, json!({ "emoji": "🚀" })).await;
+    assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+}

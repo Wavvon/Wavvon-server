@@ -406,6 +406,55 @@ pub async fn seed_default_clips(db: &sqlx::PgPool) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+pub struct UpdateClipRequest {
+    pub emoji: Option<String>,
+}
+
+/// PATCH /soundboard/:id -- changes the clip's icon; `null` or `""` clears it,
+/// as an upload without one. Requires `voice.soundboard.manage`.
+pub async fn update_clip(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateClipRequest>,
+) -> Result<Json<ClipInfo>, (StatusCode, String)> {
+    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
+    perms.require(VOICE_SOUNDBOARD_MANAGE)?;
+
+    let emoji = req.emoji.filter(|e| !e.is_empty());
+    let clip = sqlx::query_as::<_, ClipInfo>(
+        "UPDATE soundboard_clips SET emoji = $2 WHERE id = $1
+         RETURNING id, name, emoji, COALESCE(uploader, '') AS uploader, size_bytes, duration_ms, created_at",
+    )
+    .bind(&id)
+    .bind(&emoji)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
+    .ok_or_else(|| (StatusCode::NOT_FOUND, "Clip not found".to_string()))?;
+
+    {
+        let state_c = state.clone();
+        let actor = user.public_key.clone();
+        let clip_id = id.clone();
+        let emoji = clip.emoji.clone();
+        tokio::spawn(async move {
+            crate::apps::events::publish_hub_event(
+                &state_c,
+                "soundboard.clip_updated",
+                Some(&actor),
+                None,
+                None,
+                serde_json::json!({ "clip_id": clip_id, "emoji": emoji }),
+            )
+            .await;
+        });
+    }
+
+    Ok(Json(clip))
+}
+
 /// DELETE /soundboard/:id -- requires `voice.soundboard.manage`.
 pub async fn delete_clip(
     State(state): State<Arc<AppState>>,
