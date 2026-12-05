@@ -89,6 +89,10 @@ pub const CAPABILITIES: &[&str] = &[
     // by hand, by rule (with levels) and from programs holding
     // `badges.programs`. A client shows the catalogue only where it exists.
     "badges.catalogue",
+    // A member hides badges from other members: `PATCH /me` takes
+    // `hidden_badges` (badge ids, full replacement); the owner's reads carry
+    // the list and flag those badges `hidden`, everyone else's omit them.
+    "badges.hide",
     // `POST /channels/{id}/read` takes an optional `message_id` and moves the
     // caller's read marker back to just before that message ("mark unread").
     // An older hub ignores the body and marks the channel read, the opposite

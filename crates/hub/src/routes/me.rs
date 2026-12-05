@@ -41,6 +41,8 @@ pub fn parse_favorite_hubs(raw: &Option<String>) -> Vec<FavoriteHub> {
 }
 
 /// Validate a favorite-hubs list against the PATCH /me limits.
+const HIDDEN_BADGES_MAX: usize = 200;
+
 fn validate_favorite_hubs(hubs: &[FavoriteHub]) -> Result<(), (StatusCode, String)> {
     if hubs.len() > FAVORITE_HUBS_MAX {
         return Err((
@@ -189,6 +191,7 @@ pub async fn me(
     let roles = fetch_user_roles(&state.db, &user.public_key).await?;
 
     let (findable_by_allies, widget_hidden) = is_findable(&state.db, &user.public_key).await?;
+    let hidden_badges = fetch_hidden_badges(&state.db, &user.public_key).await?;
     Ok(Json(MeResponse {
         public_key: user.public_key,
         display_name,
@@ -207,7 +210,24 @@ pub async fn me(
         roles,
         birthday,
         name_color,
+        hidden_badges,
     }))
+}
+
+pub async fn fetch_hidden_badges(
+    db: &sqlx::PgPool,
+    pk: &str,
+) -> Result<Vec<String>, (StatusCode, String)> {
+    let raw: Option<Option<String>> =
+        sqlx::query_scalar("SELECT hidden_badges FROM users WHERE public_key = $1")
+            .bind(pk)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    Ok(raw
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default())
 }
 
 /// Update a single nullable text profile column with the shared "absent =
@@ -353,6 +373,36 @@ pub async fn update_me(
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     }
+    if let Some(ref ids) = req.hidden_badges {
+        if ids.len() > HIDDEN_BADGES_MAX || ids.iter().any(|i| i.is_empty() || i.len() > 128) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("hidden_badges must be {HIDDEN_BADGES_MAX} non-empty ids or fewer"),
+            ));
+        }
+        let mut unique: Vec<&String> = Vec::new();
+        for id in ids {
+            if !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        let stored = if unique.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&unique).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("serialize error: {e}"),
+                )
+            })?)
+        };
+        sqlx::query("UPDATE users SET hidden_badges = $1 WHERE public_key = $2")
+            .bind(stored)
+            .bind(pk)
+            .execute(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    }
     if let Some(show_hubs) = req.show_hubs {
         sqlx::query("UPDATE users SET show_hubs = $1 WHERE public_key = $2")
             .bind(show_hubs)
@@ -454,6 +504,7 @@ pub async fn update_me(
     ));
 
     let (findable_by_allies, widget_hidden) = is_findable(&state.db, &user.public_key).await?;
+    let hidden_badges = fetch_hidden_badges(&state.db, pk).await?;
     Ok(Json(MeResponse {
         public_key: user.public_key,
         display_name,
@@ -472,6 +523,7 @@ pub async fn update_me(
         roles,
         birthday,
         name_color,
+        hidden_badges,
     }))
 }
 
@@ -544,6 +596,9 @@ pub struct MeResponse {
     pub favorite_hubs: Vec<FavoriteHub>,
     #[serde(default)]
     pub show_hubs: bool,
+    /// Ids of badges hidden from other members on this card.
+    #[serde(default)]
+    pub hidden_badges: Vec<String>,
     /// Listed to allied hubs' members (alliance-member-discovery.md). Off by default.
     #[serde(default)]
     pub findable_by_allies: bool,
@@ -595,6 +650,9 @@ pub struct UpdateMeRequest {
     pub favorite_hubs: Option<Vec<FavoriteHub>>,
     #[serde(default)]
     pub show_hubs: Option<bool>,
+    /// Full replacement of the hidden-badge ids; `[]` unhides all.
+    #[serde(default)]
+    pub hidden_badges: Option<Vec<String>>,
     #[serde(default)]
     pub findable_by_allies: Option<bool>,
     #[serde(default)]

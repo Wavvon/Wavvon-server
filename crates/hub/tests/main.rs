@@ -52,6 +52,7 @@ mod federation_flow;
 mod forum_flow;
 mod forum_tags_flow;
 mod friends_flow;
+mod hidden_badges_flow;
 mod hub_admin_flow;
 mod hub_icons_flow;
 mod hub_languages_flow;

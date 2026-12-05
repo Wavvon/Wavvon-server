@@ -314,6 +314,9 @@ pub struct RoleSummary {
 pub struct BadgeSummary {
     pub id: String,
     pub label: String,
+    /// Only ever true on the holder's own read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 #[derive(Serialize)]
@@ -563,11 +566,17 @@ pub async fn get_user_profile(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
+    let hidden_ids = crate::routes::me::fetch_hidden_badges(&state.db, &pubkey).await?;
+    let own = user.public_key == pubkey;
     let badge_summaries: Vec<BadgeSummary> = badges
         .into_iter()
-        .map(|b| BadgeSummary {
-            id: b.id,
-            label: b.label,
+        .filter_map(|b| {
+            let hidden = hidden_ids.contains(&b.id);
+            (own || !hidden).then_some(BadgeSummary {
+                id: b.id,
+                label: b.label,
+                hidden,
+            })
         })
         .collect();
 
