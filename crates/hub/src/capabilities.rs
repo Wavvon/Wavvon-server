@@ -236,6 +236,12 @@ pub const CAPABILITIES: &[&str] = &[
     // asks for it only to a hub that will honour it; an older hub pushes every
     // stream of the channel to everyone in it.
     "screenshare.onrequest",
+    // `GET /soundboard/settings` serves the hub's maximum clip duration and
+    // byte cap, `PATCH /soundboard/settings` sets the duration (1-60 s,
+    // `voice.soundboard.manage`), and an upload is held to it. Gated so the
+    // trimmer shows "of N s maximum" only where the number is real; an older
+    // hub holds every clip to 10 s.
+    "soundboard.cliplimit",
     // Sticker packs, copies fetched from the hub that published them, and
     // `sticker_id` on a message (stickers.md). Gated so a client offers the
     // picker only where `POST /channels/{id}/stickers` exists.

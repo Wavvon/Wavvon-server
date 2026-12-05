@@ -617,3 +617,102 @@ async fn default_soundboard_is_installed_once() {
         .unwrap();
     assert_eq!(list(client, owner_token).await.len(), 5);
 }
+
+async fn patch_clip_secs(base: &str, token: &str, secs: i64) -> reqwest::Response {
+    reqwest::Client::new()
+        .patch(format!("{base}/soundboard/settings"))
+        .bearer_auth(token)
+        .json(&json!({ "max_clip_secs": secs }))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn clip_limit_defaults_and_follows_the_setting() {
+    let (base, _state, _guard) = start_hub().await;
+    let owner = authenticate_http(&base, &Identity::generate()).await;
+    let member = authenticate_http(&base, &Identity::generate()).await;
+
+    let get = |token: String| {
+        let base = base.clone();
+        async move {
+            reqwest::Client::new()
+                .get(format!("{base}/soundboard/settings"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let s = get(member.clone()).await;
+    assert_eq!(s["max_clip_secs"], 10);
+    assert_eq!(s["max_clip_bytes"], 512 * 1024);
+
+    assert_eq!(
+        upload_clip(&base, &owner, "Long", None, build_ogg_opus(30_000))
+            .await
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    assert!(patch_clip_secs(&base, &owner, 40)
+        .await
+        .status()
+        .is_success());
+    let s = get(member).await;
+    assert_eq!(s["max_clip_secs"], 40);
+    assert_eq!(s["max_clip_bytes"], 4 * 512 * 1024);
+    assert_eq!(
+        upload_clip(&base, &owner, "Long", None, build_ogg_opus(30_000))
+            .await
+            .status(),
+        reqwest::StatusCode::CREATED
+    );
+    assert_eq!(
+        upload_clip(&base, &owner, "Longer", None, build_ogg_opus(45_000))
+            .await
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    assert!(patch_clip_secs(&base, &owner, 2)
+        .await
+        .status()
+        .is_success());
+    let list: Value = reqwest::Client::new()
+        .get(format!("{base}/soundboard"))
+        .bearer_auth(&owner)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(list
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "Long" && c["duration_ms"] == 30_000));
+}
+
+#[tokio::test]
+async fn clip_limit_setting_is_bounded_and_manager_only() {
+    let (base, _state, _guard) = start_hub().await;
+    let owner = authenticate_http(&base, &Identity::generate()).await;
+    let member = authenticate_http(&base, &Identity::generate()).await;
+
+    for bad in [0, 61, -5] {
+        assert_eq!(
+            patch_clip_secs(&base, &owner, bad).await.status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        patch_clip_secs(&base, &member, 20).await.status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+}

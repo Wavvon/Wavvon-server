@@ -1,6 +1,6 @@
 //! Per-hub soundboard clip library (soundboard.md §1).
 //!
-//! Clips are short (≤10s, ≤512KB) Opus-in-Ogg files members can trigger in
+//! Clips are short (10s by default, the operator's setting) Opus-in-Ogg files members can trigger in
 //! voice. The clip is mixed client-side into the triggering user's own
 //! outgoing stream -- the hub never touches the audio itself. `POST
 //! /soundboard/:id/played` is attribution UX only: it broadcasts a
@@ -24,9 +24,76 @@ use crate::routes::paging::PageQuery;
 use crate::state::AppState;
 
 /// What keeps a clip a soundboard clip (soundboard.md §1 Decisions). How many
-/// clips a hub holds is its operator's call, so there is no count cap.
-const MAX_CLIP_BYTES: usize = 512 * 1024;
-const MAX_CLIP_DURATION_MS: i64 = 10_000;
+/// clips a hub holds is its operator's call, so there is no count cap, and so
+/// is how long one may be: `soundboard_max_clip_secs`, with the byte cap
+/// following it at the default's ratio (512 KB for 10 s).
+pub const DEFAULT_CLIP_SECS: i64 = 10;
+pub const MIN_CLIP_SECS: i64 = 1;
+pub const MAX_CLIP_SECS: i64 = 60;
+const DEFAULT_CLIP_BYTES: i64 = 512 * 1024;
+const SETTING_KEY: &str = "soundboard_max_clip_secs";
+
+/// The upload route's body limit: the byte cap at the longest allowed clip,
+/// plus room for the multipart framing.
+pub const BODY_LIMIT: usize = clip_bytes_for(MAX_CLIP_SECS) as usize + 64 * 1024;
+
+const fn clip_bytes_for(secs: i64) -> i64 {
+    secs * DEFAULT_CLIP_BYTES / DEFAULT_CLIP_SECS
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SoundboardSettings {
+    pub max_clip_secs: i64,
+    pub max_clip_bytes: i64,
+}
+
+#[derive(Deserialize)]
+pub struct SoundboardSettingsPatch {
+    pub max_clip_secs: i64,
+}
+
+/// An out-of-range stored value falls back to the default, like the sticker
+/// limits.
+pub async fn read_settings(db: &sqlx::PgPool) -> SoundboardSettings {
+    let secs = crate::routes::hub::read_setting(db, SETTING_KEY)
+        .await
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| (MIN_CLIP_SECS..=MAX_CLIP_SECS).contains(v))
+        .unwrap_or(DEFAULT_CLIP_SECS);
+    SoundboardSettings {
+        max_clip_secs: secs,
+        max_clip_bytes: clip_bytes_for(secs),
+    }
+}
+
+/// GET /soundboard/settings -- the limits an upload is held to, for a client
+/// that trims a clip to fit. Any member may read.
+pub async fn get_settings(
+    State(state): State<Arc<AppState>>,
+    _user: AuthUser,
+) -> Json<SoundboardSettings> {
+    Json(read_settings(&state.db).await)
+}
+
+/// PATCH /soundboard/settings -- `voice.soundboard.manage`. Clips already in
+/// the library are left alone when the limit drops.
+pub async fn update_settings(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Json(req): Json<SoundboardSettingsPatch>,
+) -> Result<Json<SoundboardSettings>, (StatusCode, String)> {
+    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
+    perms.require(VOICE_SOUNDBOARD_MANAGE)?;
+    if !(MIN_CLIP_SECS..=MAX_CLIP_SECS).contains(&req.max_clip_secs) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("max_clip_secs must be between {MIN_CLIP_SECS} and {MAX_CLIP_SECS}"),
+        ));
+    }
+    crate::routes::hub::upsert_setting(&state.db, SETTING_KEY, &req.max_clip_secs.to_string())
+        .await?;
+    Ok(Json(read_settings(&state.db).await))
+}
 
 /// Audio bytes live under the same directory as attachment uploads
 /// (`uploads.rs`), keyed by clip id rather than a random filename since the
@@ -124,6 +191,7 @@ pub async fn upload_clip(
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(VOICE_SOUNDBOARD_MANAGE)?;
 
+    let limits = read_settings(&state.db).await;
     let mut name: Option<String> = None;
     let mut emoji: Option<String> = None;
     let mut audio_bytes: Option<Vec<u8>> = None;
@@ -156,10 +224,10 @@ pub async fn upload_clip(
                     .bytes()
                     .await
                     .map_err(|e| (StatusCode::BAD_REQUEST, format!("Read error: {e}")))?;
-                if data.len() > MAX_CLIP_BYTES {
+                if data.len() as i64 > limits.max_clip_bytes {
                     return Err((
                         StatusCode::BAD_REQUEST,
-                        format!("Clip exceeds {} KB limit", MAX_CLIP_BYTES / 1024),
+                        format!("Clip exceeds {} KB limit", limits.max_clip_bytes / 1024),
                     ));
                 }
                 audio_bytes = Some(data.to_vec());
@@ -180,13 +248,10 @@ pub async fn upload_clip(
     })?;
 
     let duration_ms = validate_ogg_opus(&bytes).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
-    if duration_ms > MAX_CLIP_DURATION_MS {
+    if duration_ms > limits.max_clip_secs * 1000 {
         return Err((
             StatusCode::BAD_REQUEST,
-            format!(
-                "Clip exceeds {}s duration limit",
-                MAX_CLIP_DURATION_MS / 1000
-            ),
+            format!("Clip exceeds {}s duration limit", limits.max_clip_secs),
         ));
     }
 
