@@ -50,17 +50,7 @@ pub async fn update_hub(
     if let Some(d) = req.max_channel_depth {
         upsert_setting(&state.db, "max_channel_depth", &d.to_string()).await?;
     }
-    if let Some(label) = req.welcome_label.as_deref() {
-        if label.chars().count() > 100 {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "welcome_label must be at most 100 characters".to_string(),
-            ));
-        }
-        upsert_setting(&state.db, "welcome_label", label).await?;
-    }
-    // Longer than welcome_label because it is a sentence or two rather than a
-    // byline, and still capped: it renders inside a dialog, and an operator
+    // A sentence or two rather than a byline, and capped: it renders inside a dialog, and an operator
     // with a wall of text at the moment someone is leaving is the abuse this
     // bound exists for.
     if let Some(label) = req.farewell_label.as_deref() {
@@ -72,16 +62,10 @@ pub async fn update_hub(
         }
         upsert_setting(&state.db, "farewell_label", label).await?;
     }
-    if let Some(invite_url) = req.welcome_invite_url.as_deref() {
-        if !invite_url.is_empty() {
-            validate_welcome_invite_url(invite_url)?;
-        }
-        upsert_setting(&state.db, "welcome_invite_url", invite_url).await?;
-    }
     if let Some(role_id) = req.default_invite_role_id.as_deref() {
         if role_id.is_empty() {
             // Empty string clears the setting, matching the convention used
-            // by `icon` and `welcome_invite_url` above.
+            // by `icon` above.
             upsert_setting(&state.db, "default_invite_role_id", "").await?;
         } else {
             let role_priority: i64 = sqlx::query_scalar("SELECT priority FROM roles WHERE id = $1")
@@ -289,29 +273,6 @@ fn validate_timezone(tz: &str) -> Result<(), (StatusCode, String)> {
             "timezone contains invalid characters".to_string(),
         ));
     }
-    Ok(())
-}
-
-/// Validates the operator-supplied welcome invite link (Feature: welcome
-/// invite banner). Must parse as a URL and use either `https://` (a
-/// federation-style invite to another hub) or `wavvon://` (an in-app deep
-/// link). Callers should skip this check for an empty string, which clears
-/// the setting.
-fn validate_welcome_invite_url(raw: &str) -> Result<(), (StatusCode, String)> {
-    let parsed = url::Url::parse(raw).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            "welcome_invite_url is not a valid URL".to_string(),
-        )
-    })?;
-
-    if parsed.scheme() != "https" && parsed.scheme() != "wavvon" {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "welcome_invite_url must use https:// or wavvon://".to_string(),
-        ));
-    }
-
     Ok(())
 }
 
@@ -831,14 +792,6 @@ pub struct UpdateHubRequest {
     pub min_security_level: Option<u32>,
     #[serde(default)]
     pub max_channel_depth: Option<u32>,
-    /// Label for the welcome invite banner, e.g. "a server by Acme Co."
-    /// Max 100 chars. Empty string clears the setting.
-    #[serde(default)]
-    pub welcome_label: Option<String>,
-    /// Invite link shown alongside `welcome_label`. Must be `https://` or
-    /// `wavvon://`. Empty string clears the setting.
-    #[serde(default)]
-    pub welcome_invite_url: Option<String>,
     /// Farewell shown when someone removes this hub from their device. Plain
     /// text, max 280 chars. Empty string clears the setting.
     #[serde(default)]
