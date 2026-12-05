@@ -312,8 +312,14 @@ pub struct RoleSummary {
 
 #[derive(Serialize)]
 pub struct BadgeSummary {
+    /// The catalogue badge id, stable across levels, so `hidden_badges`
+    /// still names it after the cert behind it is reissued.
     pub id: String,
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_pubkey: Option<String>,
     /// Only ever true on the holder's own read.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
@@ -550,18 +556,29 @@ pub async fn get_user_profile(
         })
         .collect();
 
-    // Fetch badges held by this user (from hub_badges table, linked via subject_pubkey
-    // stored inside the JSON payload).
+    // The member's catalogue awards. `issued_badges` is not read here: those
+    // rows are badges this hub gave to other hubs, keyed by a hub's key.
     #[derive(sqlx::FromRow)]
     struct BadgeRow {
         id: String,
-        label: String,
+        name: String,
+        level_name: Option<String>,
+        icon: Option<String>,
+        program_pubkey: Option<String>,
     }
 
     let badges: Vec<BadgeRow> = sqlx::query_as(
-        "SELECT id, label FROM issued_badges WHERE recipient_hub_pubkey = $1 AND revoked_at IS NULL",
+        "SELECT d.id, d.name, l.name AS level_name, d.icon, d.program_pubkey
+         FROM badge_awards a
+         JOIN badge_defs d ON d.id = a.badge_id
+         JOIN cert_issuances c ON c.id = a.cert_id
+         LEFT JOIN badge_levels l ON l.badge_id = a.badge_id AND l.level = a.level
+         WHERE a.subject_pubkey = $1 AND NOT d.hidden
+           AND c.revoked_at IS NULL AND c.expires_at > $2
+         ORDER BY a.awarded_at, d.id",
     )
     .bind(&pubkey)
+    .bind(crate::auth::handlers::unix_timestamp())
     .fetch_all(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -572,9 +589,16 @@ pub async fn get_user_profile(
         .into_iter()
         .filter_map(|b| {
             let hidden = hidden_ids.contains(&b.id);
+            // Same label the award's cert carries (badge_defs::award).
+            let label = b
+                .level_name
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(b.name);
             (own || !hidden).then_some(BadgeSummary {
                 id: b.id,
-                label: b.label,
+                label,
+                icon: b.icon,
+                program_pubkey: b.program_pubkey,
                 hidden,
             })
         })
