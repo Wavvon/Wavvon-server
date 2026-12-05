@@ -29,6 +29,11 @@ pub struct BanSourceResponse {
     pub policy: String,
     pub added_at: i64,
     pub issuer_pubkey: Option<String>,
+    /// The source hub's name from its `/info`, refreshed on each sync. `None`
+    /// until the first sync that reached it.
+    pub name: Option<String>,
+    /// Entries this source's last sync left in `federated_bans`.
+    pub entry_count: i64,
 }
 
 #[derive(sqlx::FromRow)]
@@ -37,6 +42,8 @@ struct BanSourceRow {
     policy: String,
     added_at: i64,
     issuer_pubkey: Option<String>,
+    name: Option<String>,
+    entry_count: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,24 +75,33 @@ pub async fn list_sources(
 ) -> Result<Json<Vec<BanSourceResponse>>, (StatusCode, String)> {
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(BANLIST_READ)?;
+    Ok(Json(load_sources(&state.db).await?))
+}
 
+/// Every followed source, oldest first, as both `GET /admin/banlist/sources`
+/// and `GET /admin/banlist/settings` serve it.
+async fn load_sources(db: &sqlx::PgPool) -> Result<Vec<BanSourceResponse>, (StatusCode, String)> {
     let rows = sqlx::query_as::<_, BanSourceRow>(
-        "SELECT url, policy, added_at, issuer_pubkey FROM federated_ban_sources ORDER BY added_at",
+        "SELECT s.url, s.policy, s.added_at, s.issuer_pubkey, s.name,
+                (SELECT COUNT(*) FROM federated_bans fb
+                 WHERE fb.source_hub_pubkey = s.issuer_pubkey) AS entry_count
+         FROM federated_ban_sources s ORDER BY s.added_at",
     )
-    .fetch_all(&state.db)
+    .fetch_all(db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    Ok(Json(
-        rows.into_iter()
-            .map(|r| BanSourceResponse {
-                url: r.url,
-                policy: r.policy,
-                added_at: r.added_at,
-                issuer_pubkey: r.issuer_pubkey,
-            })
-            .collect(),
-    ))
+    Ok(rows
+        .into_iter()
+        .map(|r| BanSourceResponse {
+            url: r.url,
+            policy: r.policy,
+            added_at: r.added_at,
+            issuer_pubkey: r.issuer_pubkey,
+            name: r.name,
+            entry_count: r.entry_count,
+        })
+        .collect())
 }
 
 /// POST /admin/banlist/sources — add a source and trigger an immediate sync
@@ -130,6 +146,8 @@ pub async fn add_source(
             policy: req.policy,
             added_at: now,
             issuer_pubkey: None,
+            name: None,
+            entry_count: 0,
         }),
     ))
 }
@@ -468,22 +486,7 @@ pub async fn get_banlist_settings(
     .map(|v| v == "true")
     .unwrap_or(false);
 
-    let rows = sqlx::query_as::<_, BanSourceRow>(
-        "SELECT url, policy, added_at, issuer_pubkey FROM federated_ban_sources ORDER BY added_at",
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-    let sources = rows
-        .into_iter()
-        .map(|r| BanSourceResponse {
-            url: r.url,
-            policy: r.policy,
-            added_at: r.added_at,
-            issuer_pubkey: r.issuer_pubkey,
-        })
-        .collect();
+    let sources = load_sources(&state.db).await?;
 
     Ok(Json(BanlistSettingsResponse {
         publish_banlist,
@@ -637,6 +640,9 @@ pub struct BanlistFlag {
     pub id: String,
     pub subject_pubkey: String,
     pub source_hub_pubkey: String,
+    /// The followed list's hub name, while the list is still followed and a
+    /// sync has reached it.
+    pub source_name: Option<String>,
     pub reason: Option<String>,
     /// When the source listed them.
     pub listed_at: i64,
@@ -656,12 +662,15 @@ pub async fn list_flags(
     perms.require(permissions::MODERATION_BAN_PERMANENT)?;
 
     let rows = sqlx::query_as::<_, BanlistFlag>(
-        "SELECT id, subject_pubkey, source_hub_pubkey, reason, listed_at, raised_at, status
-         FROM banlist_flags
-         WHERE status = $1
-           AND ($2::text IS NULL OR (raised_at, id) <
+        "SELECT f.id, f.subject_pubkey, f.source_hub_pubkey,
+                (SELECT s.name FROM federated_ban_sources s
+                 WHERE s.issuer_pubkey = f.source_hub_pubkey LIMIT 1) AS source_name,
+                f.reason, f.listed_at, f.raised_at, f.status
+         FROM banlist_flags f
+         WHERE f.status = $1
+           AND ($2::text IS NULL OR (f.raised_at, f.id) <
                 ((SELECT raised_at FROM banlist_flags WHERE id = $2), $2))
-         ORDER BY raised_at DESC, id DESC
+         ORDER BY f.raised_at DESC, f.id DESC
          LIMIT $3",
     )
     .bind(q.status.as_deref().unwrap_or("pending"))

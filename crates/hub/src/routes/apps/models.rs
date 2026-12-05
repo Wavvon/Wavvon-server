@@ -10,6 +10,10 @@ use crate::routes::app_models::{AppCommandDef, AppSubscription};
 pub struct AuditLogQuery {
     pub event_type: Option<String>,
     pub actor: Option<String>,
+    /// Only what administrators and moderators did:
+    /// [`crate::apps::events::STAFF_EVENT_TYPES`].
+    #[serde(default)]
+    pub staff_only: bool,
     pub since: Option<i64>,
     pub until: Option<i64>,
     /// The `seq` of the last entry already shown: the page holds older ones.

@@ -121,15 +121,16 @@ pub async fn dispatch_event(state: &Arc<AppState>, event: &HubEvent) {
         let Some(webhook) = webhook else { continue };
 
         // Checked at delivery, not only at subscription: the creator may have
-        // lost the channel since, and a hub-scope subscription names none.
-        if let Some(ch) = channel_id {
-            let may_read =
-                crate::permissions::channel_permissions(&state.db, &webhook.created_by_pubkey, ch)
-                    .await
-                    .is_ok_and(|p| p.has(crate::permissions::MESSAGES_READ));
-            if !may_read {
-                continue;
-            }
+        // lost the channel or the permission since.
+        if !crate::apps::events::may_receive(
+            &state.db,
+            &webhook.created_by_pubkey,
+            event_type,
+            channel_id,
+        )
+        .await
+        {
+            continue;
         }
 
         if !BUCKET.try_take() {

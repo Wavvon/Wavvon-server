@@ -126,6 +126,8 @@ pub async fn sync_one_source(state: &AppState, source_url: &str) {
                     .execute(&state.db)
                     .await;
 
+                    refresh_source_name(state, source_url).await;
+
                     if let Some(entries) = payload.get("entries").and_then(|e| e.as_array()) {
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
@@ -191,5 +193,38 @@ pub async fn sync_one_source(state: &AppState, source_url: &str) {
         Err(e) => {
             tracing::warn!("banlist_worker: failed to fetch {source_url}/federation/banlist: {e}");
         }
+    }
+}
+
+/// The name the source hub goes by, from its `/info`, for a moderator who
+/// would otherwise see a public key. Best-effort: a failed fetch keeps the
+/// name already stored.
+async fn refresh_source_name(state: &AppState, source_url: &str) {
+    let name = match state
+        .http_client
+        .get(format!("{source_url}/info"))
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+    {
+        Ok(resp) => resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|info| info.get("name")?.as_str().map(|n| n.trim().to_string()))
+            .filter(|n| !n.is_empty())
+            // Shown inline in a sentence; a remote hub does not get a paragraph.
+            .map(|n| n.chars().take(100).collect::<String>()),
+        Err(e) => {
+            tracing::warn!("banlist_worker: failed to fetch {source_url}/info: {e}");
+            None
+        }
+    };
+    if let Some(name) = name {
+        let _ = sqlx::query("UPDATE federated_ban_sources SET name = $1 WHERE url = $2")
+            .bind(name)
+            .bind(source_url)
+            .execute(&state.db)
+            .await;
     }
 }

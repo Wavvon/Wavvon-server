@@ -72,7 +72,7 @@ pub async fn list_reports(
     let status = q.status.unwrap_or_else(|| "pending".into());
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let rows = sqlx::query(
-        "SELECT r.id, r.message_id, m.content as message_content, m.channel_id,
+        "SELECT r.id, r.message_id, m.content as message_content, m.channel_id, m.sender,
                 r.reporter_pubkey, r.reason, r.reported_at, r.status
          FROM message_reports r
          JOIN messages m ON m.id = r.message_id
@@ -98,6 +98,7 @@ pub async fn list_reports(
                 "message_id": r.get::<String, _>("message_id"),
                 "message_content": r.get::<Option<String>, _>("message_content"),
                 "channel_id": r.get::<String, _>("channel_id"),
+                "message_author_pubkey": r.get::<String, _>("sender"),
                 "reporter_pubkey": r.get::<String, _>("reporter_pubkey"),
                 "reason": r.get::<String, _>("reason"),
                 "reported_at": r.get::<i64, _>("reported_at"),
@@ -127,6 +128,12 @@ pub async fn review_report(
 
     use sqlx::Row;
     let message_id: String = row.get("message_id");
+    let message: Option<(String, String)> =
+        sqlx::query_as("SELECT sender, channel_id FROM messages WHERE id = $1")
+            .bind(&message_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     match req.action.as_str() {
         "delete_message" => {
@@ -136,33 +143,27 @@ pub async fn review_report(
                 .await
                 .ok();
             crate::routes::messages::reindex_message(&state, &message_id).await;
+            if let Some((sender, channel_id)) = &message {
+                crate::apps::events::publish_hub_event(
+                    &state,
+                    "message.deleted_by_moderator",
+                    Some(&user.public_key),
+                    Some(sender),
+                    Some(channel_id),
+                    serde_json::json!({ "message_id": message_id, "report_id": report_id }),
+                )
+                .await;
+            }
         }
         "ban_user" => {
-            let sender: Option<String> =
-                sqlx::query_scalar("SELECT sender FROM messages WHERE id = $1")
-                    .bind(&message_id)
-                    .fetch_optional(&state.db)
-                    .await
-                    .ok()
-                    .flatten();
-            if let Some(pk) = sender {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                sqlx::query(
-                    "INSERT INTO bans(target_public_key, banned_by, reason, created_at)
-                     VALUES($1,$2,$3,$4) ON CONFLICT (target_public_key) DO NOTHING",
+            if let Some((sender, _)) = &message {
+                crate::routes::moderation::ban_from_report(
+                    &state,
+                    &user.public_key,
+                    sender,
+                    &report_id,
                 )
-                .bind(&pk)
-                .bind(&user.public_key)
-                .bind("Report action")
-                .bind(now)
-                .execute(&state.db)
-                .await
-                .ok();
-                let _ = crate::ban_evasion::flag_banned(&state.db, &pk, None, now).await;
-                let _ = crate::routes::certs::revoke_cert_for(&state, &pk).await;
+                .await?;
             }
         }
         _ => {} // "dismiss" — just update the status below

@@ -407,7 +407,7 @@ pub async fn assign_role(
     perms.require_can_grant(carried.iter().map(String::as_str))?;
 
     let now = crate::auth::handlers::unix_timestamp();
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO user_roles (user_public_key, role_id, assigned_at) VALUES ($1, $2, $3)
          ON CONFLICT (user_public_key, role_id) DO NOTHING",
     )
@@ -417,6 +417,18 @@ pub async fn assign_role(
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+    if inserted.rows_affected() > 0 {
+        crate::apps::events::publish_hub_event(
+            &state,
+            "role.assigned",
+            Some(&user.public_key),
+            Some(&public_key),
+            None,
+            serde_json::json!({ "role_id": role_id, "role_name": role.name }),
+        )
+        .await;
+    }
 
     Ok(StatusCode::OK)
 }
@@ -473,7 +485,7 @@ pub async fn remove_role(
         }
     }
 
-    sqlx::query("DELETE FROM user_roles WHERE user_public_key = $1 AND role_id = $2")
+    let removed = sqlx::query("DELETE FROM user_roles WHERE user_public_key = $1 AND role_id = $2")
         .bind(&public_key)
         .bind(&role_id)
         .execute(&state.db)
@@ -481,6 +493,18 @@ pub async fn remove_role(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     // Access narrowed: the open socket has to compute it again.
     state.close_sessions_of(&public_key).await;
+
+    if removed.rows_affected() > 0 {
+        crate::apps::events::publish_hub_event(
+            &state,
+            "role.unassigned",
+            Some(&user.public_key),
+            Some(&public_key),
+            None,
+            serde_json::json!({ "role_id": role_id, "role_name": role.name }),
+        )
+        .await;
+    }
 
     Ok(StatusCode::OK)
 }

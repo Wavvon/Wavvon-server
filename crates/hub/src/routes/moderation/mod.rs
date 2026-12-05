@@ -5,6 +5,7 @@ pub(crate) mod helpers;
 mod models;
 
 // Re-export all public items so server.rs paths remain unchanged.
+pub(crate) use bans::ban_from_report;
 pub use bans::{
     ban_user, kick_user, list_bans, list_mutes, mute_user, timeout_user, unban_user, unmute_user,
 };

@@ -537,26 +537,40 @@ pub async fn delete_message(
     let may_manage = permissions::user_permissions(&state.db, &user.public_key)
         .await?
         .has(permissions::MESSAGES_MANAGE);
-    delete_message_as(
+    let sender = delete_message_as(
         &state,
         &user.public_key,
         &channel_id,
         &message_id,
         may_manage,
     )
-    .await
+    .await?;
+    if sender != user.public_key {
+        crate::apps::events::publish_hub_event(
+            &state,
+            "message.deleted_by_moderator",
+            Some(&user.public_key),
+            Some(&sender),
+            Some(&channel_id),
+            serde_json::json!({ "message_id": message_id }),
+        )
+        .await;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Deletes `message_id` on behalf of `actor`: their own message always,
 /// anyone's when `may_manage`. The caller decides what `may_manage` rests on:
 /// a member's hub-wide permission, or what a channel grants a visitor's roles.
+/// Returns the message's author, so the caller can record a deletion by
+/// someone else under its own event.
 pub(crate) async fn delete_message_as(
     state: &Arc<AppState>,
     actor: &str,
     channel_id: &str,
     message_id: &str,
     may_manage: bool,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<String, (StatusCode, String)> {
     let channel_id = channel_id.to_string();
     let message_id = message_id.to_string();
     let row: Option<(String, String, Option<String>)> =
@@ -625,7 +639,7 @@ pub(crate) async fn delete_message_as(
         ));
     }
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(sender)
 }
 
 async fn index_message(state: &AppState, msg: &MessageResponse) {
