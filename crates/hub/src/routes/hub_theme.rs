@@ -25,6 +25,8 @@ pub const BODY_LIMIT: usize = theme_package::MAX_ZIP_BYTES + 64 * 1024;
 pub struct HubThemeInfo {
     pub sha256: String,
     pub has_preview: bool,
+    /// RFC 3339, UTC.
+    pub uploaded_at: String,
 }
 
 type ApiError = (StatusCode, String);
@@ -34,16 +36,17 @@ fn db_err(e: sqlx::Error) -> ApiError {
 }
 
 pub async fn read_theme_info(db: &sqlx::PgPool) -> Option<HubThemeInfo> {
-    sqlx::query_as::<_, (String, bool)>(
-        "SELECT sha256, preview IS NOT NULL FROM hub_theme WHERE id = TRUE",
+    sqlx::query_as::<_, (String, bool, i64)>(
+        "SELECT sha256, preview IS NOT NULL, uploaded_at FROM hub_theme WHERE id = TRUE",
     )
     .fetch_optional(db)
     .await
     .ok()
     .flatten()
-    .map(|(sha256, has_preview)| HubThemeInfo {
+    .map(|(sha256, has_preview, uploaded_at)| HubThemeInfo {
         sha256,
         has_preview,
+        uploaded_at: crate::auth::handlers::iso_from_unix(uploaded_at),
     })
 }
 
@@ -63,6 +66,7 @@ pub async fn put_theme(
         None => (None, None),
     };
     let has_preview = preview.is_some();
+    let uploaded_at = crate::auth::handlers::unix_timestamp();
     sqlx::query(
         "INSERT INTO hub_theme (id, sha256, package, preview, preview_mime, uploaded_by, uploaded_at)
          VALUES (TRUE, $1, $2, $3, $4, $5, $6)
@@ -75,7 +79,7 @@ pub async fn put_theme(
     .bind(preview)
     .bind(preview_mime)
     .bind(&user.public_key)
-    .bind(crate::auth::handlers::unix_timestamp())
+    .bind(uploaded_at)
     .execute(&state.db)
     .await
     .map_err(db_err)?;
@@ -83,6 +87,7 @@ pub async fn put_theme(
     Ok(axum::Json(HubThemeInfo {
         sha256,
         has_preview,
+        uploaded_at: crate::auth::handlers::iso_from_unix(uploaded_at),
     }))
 }
 

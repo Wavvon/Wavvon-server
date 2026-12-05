@@ -29,18 +29,29 @@ async fn owner_uploads_and_anyone_fetches_by_hash() {
         .bytes(Bytes::from(package.clone()))
         .await;
     resp.assert_status_ok();
-    let sha = resp.json::<serde_json::Value>()["sha256"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let stored = resp.json::<serde_json::Value>();
+    let sha = stored["sha256"].as_str().unwrap().to_string();
 
     let info: serde_json::Value = server.get("/info").await.json();
     assert_eq!(info["theme"]["sha256"], sha);
     assert_eq!(info["theme"]["has_preview"], true);
-    assert!(info["capabilities"]
-        .as_array()
+    let caps = info["capabilities"].as_array().unwrap();
+    assert!(caps.contains(&"hub.theme".into()));
+    assert!(caps.contains(&"hub.theme.uploadedat".into()));
+
+    let uploaded_at = info["theme"]["uploaded_at"].as_str().unwrap();
+    assert_eq!(stored["uploaded_at"], uploaded_at);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .contains(&"hub.theme".into()));
+        .as_secs() as i64;
+    let recent: Vec<String> = (now - 120..=now + 5)
+        .map(wavvon_hub::auth::handlers::iso_from_unix)
+        .collect();
+    assert!(
+        recent.iter().any(|s| s == uploaded_at),
+        "uploaded_at {uploaded_at} is not an RFC 3339 time from the last two minutes"
+    );
 
     let got = server.get(&format!("/hub/theme/{sha}")).await;
     got.assert_status_ok();
