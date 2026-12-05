@@ -64,6 +64,12 @@ pub const CAPABILITIES: &[&str] = &[
     // `forum_remote_write` and `voice_remote_join` policies, which a client
     // must not offer here.
     "alliance.roles",
+    // A member seated through an invite bound to its key is seated approved,
+    // past `require_approval` and the join application, and may set its app
+    // profile and needs (`PUT /me/app/profile`, `GET /me/app`) without
+    // holding `apps.register`. A client offers "add a program by its key"
+    // only here.
+    "apps.boundinvite",
     // A program lists the permissions it needs in `PUT /me/app/profile`
     // (`needs`), `GET /admin/apps` shows each with whether it already holds
     // it, and `POST /admin/apps/{pubkey}/needs/grant` (or `/grant-all`) grants

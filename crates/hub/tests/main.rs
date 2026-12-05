@@ -18,6 +18,7 @@ mod banner_channels_flow;
 mod birthday_timezone_flow;
 mod body_limits_flow;
 mod bootstrap_flow;
+mod bound_invite_program_flow;
 mod capabilities_flow;
 mod certs_flow;
 mod challenge_flow;

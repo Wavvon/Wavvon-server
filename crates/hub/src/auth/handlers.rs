@@ -706,6 +706,7 @@ pub async fn verify(
     // user presented one. Assigned alongside builtin-everyone below.
     let mut invite_grant_role_id: Option<String> = None;
     let mut invite_created_by: Option<String> = None;
+    let mut invite_bound = false;
 
     // One admission gate, and a program goes through it: a client running
     // unattended presents an invite code like anybody else. The second gate
@@ -749,6 +750,7 @@ pub async fn verify(
                         .await?;
                 invite_created_by = Some(redemption.created_by);
                 invite_grant_role_id = redemption.grant_role_id;
+                invite_bound = redemption.bound;
             }
             None => {
                 let invite_waived =
@@ -765,6 +767,25 @@ pub async fn verify(
 
     if !is_member && !peer {
         admit_member(&state, &canonical_pubkey).await?;
+        // A redeemed invite bound to this key is the admin's decision already
+        // taken, as it is for the puzzle above: no approval queue and no
+        // application. Set only after the invite is spent, so an expired or
+        // used-up one seats nobody approved. A ban-evasion match still holds.
+        if invite_bound {
+            sqlx::query(
+                "UPDATE users SET bound_invite_seat = TRUE,
+                    approval_status = CASE
+                        WHEN EXISTS (SELECT 1 FROM admission_flags WHERE public_key = $1)
+                            THEN approval_status
+                        ELSE 'approved'
+                    END
+                 WHERE public_key = $1",
+            )
+            .bind(&canonical_pubkey)
+            .execute(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        }
         // Once the first-boot owner invite exists, ownership comes from that
         // invite (its role grant, below) and nowhere else. Without this, an
         // operator who switched `invite_only` off before claiming the hub
