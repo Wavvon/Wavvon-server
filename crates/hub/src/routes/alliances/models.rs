@@ -74,7 +74,7 @@ pub(super) struct PendingInviteRow {
 /// hub is in, and the routes below then served their shared channels and their
 /// messages.
 pub(super) async fn require_alliance_visibility(
-    state: &AppState,
+    state: &std::sync::Arc<AppState>,
     caller: &str,
     alliance_id: &str,
 ) -> Result<(), (StatusCode, String)> {
@@ -88,14 +88,27 @@ pub(super) async fn require_alliance_visibility(
         return Ok(());
     }
 
-    let member: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM alliance_members WHERE alliance_id = $1 AND hub_public_key = $2)",
-    )
-    .bind(alliance_id)
-    .bind(caller)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let is_member = || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM alliance_members WHERE alliance_id = $1 AND hub_public_key = $2)",
+        )
+        .bind(alliance_id)
+        .bind(caller)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))
+    };
+
+    // A joiner that could not reach this hub when it announced itself (or a
+    // member that was down for the announcement) is unknown here until
+    // somebody asks the other members. Only an alliance this hub is in can
+    // learn anything, and a member is only added when it is vouched for by a
+    // member already known and its address answers for its key.
+    let mut member = is_member().await?;
+    if !member {
+        super::membership::reconcile_members(state, alliance_id).await;
+        member = is_member().await?;
+    }
 
     if member {
         Ok(())
