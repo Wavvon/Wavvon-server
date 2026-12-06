@@ -2080,6 +2080,101 @@ async fn a_relayed_message_and_its_deletion_follow_the_alliance_grants() {
     let _ = first;
 }
 
+/// A read the channel does not grant the alliance's roles is the owning hub's
+/// refusal, and the visitor's hub passes it on as one: a 403 with a code the
+/// client can show, never a 502 that makes the partner look broken.
+#[tokio::test]
+async fn a_refused_relayed_read_is_passed_on_with_its_code() {
+    let (hub_a_url, _hub_a_state, _ga) = start_hub("hub-a").await;
+    let (hub_b_url, _hub_b_state, _gb) = start_hub("hub-b").await;
+    let client = reqwest::Client::new();
+
+    let user_a = Identity::generate();
+    let user_b = Identity::generate();
+    let (alliance_id, _voice, token_b, _visitor_pk) =
+        alliance_with_shared_voice_channel(&hub_a_url, &hub_b_url, &user_a, &user_b).await;
+    let token_a = authenticate_user(&hub_a_url, &user_a).await;
+    let base = format!("alleati-{alliance_id}");
+
+    let text = create_channel(&client, &hub_a_url, &token_a, json!({ "name": "chiusa" })).await;
+    let forum = create_channel(
+        &client,
+        &hub_a_url,
+        &token_a,
+        json!({ "name": "guide", "channel_type": "forum" }),
+    )
+    .await;
+    for id in [&text.id, &forum.id] {
+        let resp = client
+            .post(format!("{hub_a_url}/alliances/{alliance_id}/channels"))
+            .bearer_auth(&token_a)
+            .json(&json!({ "channel_id": id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+    let post: serde_json::Value = client
+        .post(format!("{hub_a_url}/channels/{}/posts", forum.id))
+        .bearer_auth(&token_a)
+        .json(&json!({ "title": "Leggimi", "body": "o no" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let post_id = post["summary"]["id"]
+        .as_str()
+        .or(post["id"].as_str())
+        .unwrap()
+        .to_string();
+
+    let relayed = [
+        format!(
+            "{hub_b_url}/alliances/{alliance_id}/channels/{}/messages",
+            text.id
+        ),
+        format!(
+            "{hub_b_url}/alliances/{alliance_id}/channels/{}/posts",
+            forum.id
+        ),
+        format!(
+            "{hub_b_url}/alliances/{alliance_id}/channels/{}/posts/{post_id}",
+            forum.id
+        ),
+    ];
+
+    // A fresh share is readable by the base role.
+    for url in &relayed {
+        let resp = client.get(url).bearer_auth(&token_b).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "{url}");
+    }
+
+    for id in [&text.id, &forum.id] {
+        let resp = set_channel_grant(
+            &client,
+            &hub_a_url,
+            &token_a,
+            id,
+            &base,
+            &[],
+            &["messages.read"],
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+    }
+    for url in &relayed {
+        let resp = client.get(url).bearer_auth(&token_b).send().await.unwrap();
+        assert_eq!(resp.status(), 403, "{url}");
+        assert_eq!(
+            resp.text().await.unwrap(),
+            "alliance_read_not_granted",
+            "{url}"
+        );
+    }
+}
+
 /// A visitor has no `users` row here by design, so the plain roster lookup
 /// finds nothing and they used to render as a bare key. They are named by the
 /// hub that vouched for them instead — and that hub travels with the name,

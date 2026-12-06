@@ -1273,6 +1273,49 @@ try {
       );
     });
 
+    // The owning hub refuses this read itself; what is under test is that the
+    // visitor's own hub hands that refusal on rather than reading it as a
+    // broken peer, for messages and for both forum reads.
+    await scenario("a read the alliance roles do not allow is refused as such, through B", async () => {
+      const forum = await json(`${hubA.url}/channels`, {
+        method: "POST", headers: auth(tokA),
+        body: JSON.stringify({ name: "guides", channel_type: "forum" }),
+      });
+      checkEq(forum.status, 201, `create forum: ${JSON.stringify(forum.body)}`);
+      const share = await json(`${hubA.url}/alliances/${roles.alliance}/channels`, {
+        method: "POST", headers: auth(tokA), body: JSON.stringify({ channel_id: forum.body.id }),
+      });
+      checkEq(share.status, 200, `share forum: ${JSON.stringify(share.body)}`);
+      const post = await json(`${hubA.url}/channels/${forum.body.id}/posts`, {
+        method: "POST", headers: auth(tokA),
+        body: JSON.stringify({ title: "Read me", body: "or not" }),
+      });
+      checkEq(post.status, 201, `A posts in the forum: ${JSON.stringify(post.body)}`);
+      const postId = post.body.summary?.id ?? post.body.id;
+
+      for (const id of [roles.channel, forum.body.id]) {
+        const deny = await json(
+          `${hubA.url}/channels/${id}/permissions/alleati-${roles.alliance}`,
+          {
+            method: "PUT", headers: auth(tokA),
+            body: JSON.stringify({ allow: [], deny: ["messages.read"] }),
+          },
+        );
+        checkEq(deny.status, 200, `A takes reading from Alleati: ${JSON.stringify(deny.body)}`);
+      }
+
+      const base = `${hubB.url}/alliances/${roles.alliance}/channels`;
+      for (const [what, url] of [
+        ["messages", `${base}/${roles.channel}/messages`],
+        ["forum posts", `${base}/${forum.body.id}/posts`],
+        ["forum post", `${base}/${forum.body.id}/posts/${postId}`],
+      ]) {
+        const read = await json(url, { headers: auth(roles.plainToken) });
+        checkEq(read.status, 403, `${what}: a refused read must stay a 403: ${JSON.stringify(read.body)}`);
+        checkEq(read.body, "alliance_read_not_granted", `${what}: the refusal's code`);
+      }
+    });
+
     await scenario("removing the role from hub C takes it from every hub", async () => {
       const gone = await json(
         `${hubC.url}/alliances/${roles.alliance}/roles/${roles.raiders}`,

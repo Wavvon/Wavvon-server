@@ -627,7 +627,7 @@ pub async fn get_alliance_forum_posts(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     if effective.iter().any(|c| c.id == channel_id) {
-        let perms = shared_channel_permissions(
+        let perms = shared_channel_read_permissions(
             &state,
             &user.public_key,
             &channel_id,
@@ -693,7 +693,7 @@ pub async fn get_alliance_forum_post(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     if effective.iter().any(|c| c.id == channel_id) {
-        let perms = shared_channel_permissions(
+        let perms = shared_channel_read_permissions(
             &state,
             &user.public_key,
             &channel_id,
@@ -1108,6 +1108,33 @@ pub async fn get_alliance_upload(
     Err((StatusCode::NOT_FOUND, "File not found".to_string()))
 }
 
+/// [`shared_channel_permissions`] for a read. A visitor refused here gets a
+/// stable code rather than the missing-permission text: their own hub relays
+/// it unchanged, and their client has to tell "this channel is closed to you"
+/// apart from a partner that is down. Voice says the same with
+/// `voice_join_not_granted`.
+async fn shared_channel_read_permissions(
+    state: &AppState,
+    public_key: &str,
+    channel_id: &str,
+    alliance_id: &str,
+    headers: &HeaderMap,
+) -> Result<crate::permissions::UserPermissions, (StatusCode, String)> {
+    let perms =
+        shared_channel_permissions(state, public_key, channel_id, alliance_id, headers).await?;
+    if perms.has(crate::permissions::MESSAGES_READ) {
+        return Ok(perms);
+    }
+    if models::caller_is_peer(state, public_key).await? {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "alliance_read_not_granted".to_string(),
+        ));
+    }
+    perms.require(crate::permissions::MESSAGES_READ)?;
+    Ok(perms)
+}
+
 /// What the caller may do in a channel this hub owns and shares: a member's
 /// own channel permissions, or, for a federating peer relaying for one of its
 /// members, what this channel grants the alliance's base role and the roles the
@@ -1194,15 +1221,14 @@ pub async fn get_alliance_channel_messages(
         if local.is_category || !matches!(local.channel_type.as_str(), "text" | "voice" | "forum") {
             return Ok(Json(Vec::new()));
         }
-        shared_channel_permissions(
+        shared_channel_read_permissions(
             &state,
             &user.public_key,
             &channel_id,
             &alliance_id,
             &headers,
         )
-        .await?
-        .require(crate::permissions::MESSAGES_READ)?;
+        .await?;
 
         let rows = sqlx::query_as::<_, LocalMessageRow>(
             "SELECT m.id, m.channel_id, m.sender, u.display_name as sender_name,
