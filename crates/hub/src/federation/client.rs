@@ -25,6 +25,18 @@ impl std::fmt::Display for PeerRefused {
 
 impl std::error::Error for PeerRefused {}
 
+/// A relayed read's answer, with a refusal turned into [`PeerRefused`] before
+/// anything parses the body: a 403 read as JSON is an "invalid response",
+/// which reports a permission the owning hub withheld as a broken peer.
+async fn accepted(resp: reqwest::Response) -> Result<reqwest::Response> {
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    Err(PeerRefused { status, body }.into())
+}
+
 pub struct FederationClient {
     http: reqwest::Client,
 }
@@ -186,7 +198,7 @@ impl FederationClient {
         if let Some(cursor) = cursor {
             query.push(("cursor", cursor.to_string()));
         }
-        vouch
+        let resp = vouch
             .apply(self.http.get(format!(
                 "{base_url}/alliances/{alliance_id}/channels/{channel_id}/messages"
             )))
@@ -194,7 +206,9 @@ impl FederationClient {
             .bearer_auth(token)
             .send()
             .await
-            .context("Failed to fetch messages from peer")?
+            .context("Failed to fetch messages from peer")?;
+        accepted(resp)
+            .await?
             .json()
             .await
             .context("Invalid messages response")
@@ -226,7 +240,7 @@ impl FederationClient {
         if let Some(t) = tag {
             query.push(("tag", t.to_string()));
         }
-        vouch
+        let resp = vouch
             .apply(self.http.get(format!(
                 "{base_url}/alliances/{alliance_id}/channels/{channel_id}/posts"
             )))
@@ -234,7 +248,9 @@ impl FederationClient {
             .query(&query)
             .send()
             .await
-            .context("Failed to fetch forum posts from peer")?
+            .context("Failed to fetch forum posts from peer")?;
+        accepted(resp)
+            .await?
             .json()
             .await
             .context("Invalid forum posts response")
@@ -261,7 +277,7 @@ impl FederationClient {
         if let Some(l) = limit {
             query.push(("limit", l.to_string()));
         }
-        vouch
+        let resp = vouch
             .apply(self.http.get(format!(
                 "{base_url}/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}"
             )))
@@ -269,7 +285,9 @@ impl FederationClient {
             .query(&query)
             .send()
             .await
-            .context("Failed to fetch forum post from peer")?
+            .context("Failed to fetch forum post from peer")?;
+        accepted(resp)
+            .await?
             .json()
             .await
             .context("Invalid forum post response")
