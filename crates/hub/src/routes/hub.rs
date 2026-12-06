@@ -362,6 +362,8 @@ pub async fn list_pending(
          ) a ON TRUE
          WHERE u.approval_status = 'pending'
            AND a.rejected IS NOT TRUE
+           AND NOT EXISTS (SELECT 1 FROM admission_rejections r
+                           WHERE r.pubkey = u.public_key AND r.decided_at > $3)
            AND ($1::text IS NULL OR (u.first_seen_at, u.public_key) >
                 ((SELECT first_seen_at FROM users WHERE public_key = $1), $1))
          ORDER BY u.first_seen_at, u.public_key
@@ -369,6 +371,9 @@ pub async fn list_pending(
     )
     .bind(page.cursor())
     .bind(page.limit())
+    .bind(
+        crate::auth::handlers::unix_timestamp() - crate::routes::application::REAPPLY_COOLDOWN_SECS,
+    )
     .fetch_all(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;

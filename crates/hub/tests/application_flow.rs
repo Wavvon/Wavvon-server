@@ -224,3 +224,142 @@ async fn an_application_cannot_grant_roles_and_its_answers_need_admission() {
         .await
         .assert_status(axum::http::StatusCode::FORBIDDEN);
 }
+
+async fn hold_by_approval(server: &wavvon_test_server::TestServer, owner_token: &str) {
+    server
+        .patch("/hub")
+        .authorization_bearer(owner_token)
+        .json(&json!({ "require_approval": true }))
+        .await
+        .assert_status_ok();
+}
+
+#[tokio::test]
+async fn a_joiner_without_an_application_can_be_rejected_and_reads_why() {
+    let server = common::setup().await;
+    let owner = Identity::generate();
+    let owner_token = common::authenticate(&server, &owner).await;
+    hold_by_approval(&server, &owner_token).await;
+
+    let joiner = Identity::generate();
+    let token = common::authenticate(&server, &joiner).await;
+    let path = format!("/hub/pending/{}/reject", joiner.public_key_hex());
+
+    server
+        .post(&path)
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "reason": "  Not a fit  " }))
+        .await
+        .assert_status(axum::http::StatusCode::NO_CONTENT);
+
+    let status: Value = server
+        .get("/application/status")
+        .authorization_bearer(&token)
+        .await
+        .json();
+    assert_eq!(status["state"], "rejected");
+    assert_eq!(status["reason"], "Not a fit");
+    assert!(status["retry_after"].as_i64().is_some());
+
+    let queue: Vec<Value> = server
+        .get("/hub/pending")
+        .authorization_bearer(&owner_token)
+        .await
+        .json();
+    assert!(queue
+        .iter()
+        .all(|p| p["public_key"] != joiner.public_key_hex()));
+
+    // A second rejection finds nothing to reject.
+    server
+        .post(&path)
+        .authorization_bearer(&owner_token)
+        .json(&json!({}))
+        .await
+        .assert_status(axum::http::StatusCode::NOT_FOUND);
+
+    // The cooldown holds if the hub later asks for an application.
+    server
+        .put("/admin/application")
+        .authorization_bearer(&owner_token)
+        .json(&application())
+        .await
+        .assert_status_ok();
+    server
+        .post("/application")
+        .authorization_bearer(&token)
+        .json(&answers(true))
+        .await
+        .assert_status(axum::http::StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn a_rejection_without_a_reason_and_an_unknown_joiner() {
+    let server = common::setup().await;
+    let owner = Identity::generate();
+    let owner_token = common::authenticate(&server, &owner).await;
+    hold_by_approval(&server, &owner_token).await;
+
+    let joiner = Identity::generate();
+    let token = common::authenticate(&server, &joiner).await;
+    server
+        .post(&format!("/hub/pending/{}/reject", joiner.public_key_hex()))
+        .authorization_bearer(&owner_token)
+        .json(&json!({}))
+        .await
+        .assert_status(axum::http::StatusCode::NO_CONTENT);
+    let status: Value = server
+        .get("/application/status")
+        .authorization_bearer(&token)
+        .await
+        .json();
+    assert_eq!(status["state"], "rejected");
+    assert!(status.get("reason").is_none());
+
+    server
+        .post(&format!(
+            "/hub/pending/{}/reject",
+            Identity::generate().public_key_hex()
+        ))
+        .authorization_bearer(&owner_token)
+        .json(&json!({}))
+        .await
+        .assert_status(axum::http::StatusCode::NOT_FOUND);
+    // The owner is a member, not a pending joiner.
+    server
+        .post(&format!("/hub/pending/{}/reject", owner.public_key_hex()))
+        .authorization_bearer(&owner_token)
+        .json(&json!({}))
+        .await
+        .assert_status(axum::http::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn rejecting_without_an_application_needs_admission_rights() {
+    let server = common::setup().await;
+    let owner = Identity::generate();
+    let owner_token = common::authenticate(&server, &owner).await;
+    hold_by_approval(&server, &owner_token).await;
+
+    let joiner = Identity::generate();
+    let other = Identity::generate();
+    common::authenticate(&server, &joiner).await;
+    let other_token = common::authenticate(&server, &other).await;
+    // A pending joiner holds no permission at all.
+    let res = server
+        .post(&format!("/hub/pending/{}/reject", joiner.public_key_hex()))
+        .authorization_bearer(&other_token)
+        .json(&json!({}))
+        .await;
+    assert!(res.status_code().is_client_error());
+    assert_ne!(res.status_code(), axum::http::StatusCode::NOT_FOUND);
+
+    let queue: Vec<Value> = server
+        .get("/hub/pending")
+        .authorization_bearer(&owner_token)
+        .await
+        .json();
+    assert!(queue
+        .iter()
+        .any(|p| p["public_key"] == joiner.public_key_hex()));
+}
