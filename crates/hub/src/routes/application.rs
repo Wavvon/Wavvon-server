@@ -23,7 +23,7 @@ use crate::permissions::{self, HUB_ADMISSION, SURVEYS_MANAGE};
 use crate::state::AppState;
 
 /// How long a rejected applicant waits before applying again.
-const REAPPLY_COOLDOWN_SECS: i64 = 7 * 24 * 3600;
+pub const REAPPLY_COOLDOWN_SECS: i64 = 7 * 24 * 3600;
 /// How long answers are kept after the decision.
 const RETENTION_SECS: i64 = 30 * 24 * 3600;
 
@@ -73,6 +73,30 @@ async fn own_response(
     .map_err(db_err)
 }
 
+#[derive(sqlx::FromRow)]
+struct OwnRejection {
+    reason: Option<String>,
+    decided_at: i64,
+}
+
+/// A refusal of a joiner who had no application, still inside its cooldown.
+/// Past the cooldown it no longer counts: the joiner is back in the queue.
+async fn active_rejection(
+    db: &sqlx::PgPool,
+    pubkey: &str,
+    now: i64,
+) -> Result<Option<OwnRejection>, (StatusCode, String)> {
+    sqlx::query_as(
+        "SELECT reason, decided_at FROM admission_rejections
+         WHERE pubkey = $1 AND decided_at > $2",
+    )
+    .bind(pubkey)
+    .bind(now - REAPPLY_COOLDOWN_SECS)
+    .fetch_optional(db)
+    .await
+    .map_err(db_err)
+}
+
 /// Whether the hub currently asks joiners to apply. An enabled application
 /// seats every newcomer `pending`, whatever `require_approval` says.
 pub async fn is_enabled(db: &sqlx::PgPool) -> Result<bool, sqlx::Error> {
@@ -100,10 +124,23 @@ pub async fn get_status(
 ) -> Result<Json<ApplicationStatus>, (StatusCode, String)> {
     Ok(Json(
         match own_response(&state.db, &user.public_key).await? {
-            None => ApplicationStatus {
-                state: "none",
-                reason: None,
-                retry_after: None,
+            None => match active_rejection(
+                &state.db,
+                &user.public_key,
+                crate::auth::handlers::unix_timestamp(),
+            )
+            .await?
+            {
+                Some(r) => ApplicationStatus {
+                    state: "rejected",
+                    reason: r.reason,
+                    retry_after: Some(r.decided_at + REAPPLY_COOLDOWN_SECS),
+                },
+                None => ApplicationStatus {
+                    state: "none",
+                    reason: None,
+                    retry_after: None,
+                },
             },
             Some(r) if r.rejected => ApplicationStatus {
                 state: "rejected",
@@ -149,6 +186,17 @@ pub async fn submit(
     }
 
     let now = crate::auth::handlers::unix_timestamp();
+    if let Some(r) = active_rejection(&state.db, &user.public_key, now).await? {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("retry_after:{}", r.decided_at + REAPPLY_COOLDOWN_SECS),
+        ));
+    }
+    sqlx::query("DELETE FROM admission_rejections WHERE pubkey = $1")
+        .bind(&user.public_key)
+        .execute(&state.db)
+        .await
+        .map_err(db_err)?;
     if let Some(prev) = own_response(&state.db, &user.public_key).await? {
         if !prev.rejected {
             return Err((
@@ -258,10 +306,42 @@ pub async fn reject(
     .execute(&state.db)
     .await
     .map_err(db_err)?;
-    if updated.rows_affected() == 0 {
+    if updated.rows_affected() > 0 {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    // No open application: a joiner held by approval alone is refused the
+    // same way, unless they already have a decision on file.
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+    let recorded = sqlx::query(
+        "INSERT INTO admission_rejections (pubkey, reason, decided_at)
+         SELECT u.public_key, $2, $3 FROM users u
+         WHERE u.public_key = $1 AND u.approval_status = 'pending'
+           AND NOT EXISTS (
+               SELECT 1 FROM survey_responses sr
+               JOIN surveys s ON s.id = sr.survey_id AND s.purpose = 'application'
+               WHERE sr.pubkey = u.public_key)
+           AND NOT EXISTS (
+               SELECT 1 FROM admission_rejections r
+               WHERE r.pubkey = u.public_key AND r.decided_at > $4)
+         ON CONFLICT (pubkey) DO UPDATE
+             SET reason = EXCLUDED.reason, decided_at = EXCLUDED.decided_at",
+    )
+    .bind(&pubkey)
+    .bind(reason)
+    .bind(now)
+    .bind(now - REAPPLY_COOLDOWN_SECS)
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?;
+    if recorded.rows_affected() == 0 {
         return Err((
             StatusCode::NOT_FOUND,
-            "No pending application from this identity".to_string(),
+            "No pending joiner to reject".to_string(),
         ));
     }
     Ok(StatusCode::NO_CONTENT)
@@ -269,6 +349,10 @@ pub async fn reject(
 
 /// On approval, start the answers' deletion clock.
 pub async fn mark_approved(db: &sqlx::PgPool, pubkey: &str, now: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM admission_rejections WHERE pubkey = $1")
+        .bind(pubkey)
+        .execute(db)
+        .await?;
     sqlx::query(
         "UPDATE survey_responses SET decided_at = $2
          WHERE pubkey = $1 AND decided_at IS NULL
@@ -293,5 +377,12 @@ pub async fn sweep(db: &sqlx::PgPool, now: i64) {
     .await
     {
         tracing::warn!("application sweep failed: {e}");
+    }
+    if let Err(e) = sqlx::query("DELETE FROM admission_rejections WHERE decided_at <= $1")
+        .bind(now - RETENTION_SECS)
+        .execute(db)
+        .await
+    {
+        tracing::warn!("rejection sweep failed: {e}");
     }
 }

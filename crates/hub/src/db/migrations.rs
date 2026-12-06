@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 35;
+pub const SCHEMA_VERSION: i32 = 36;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -773,6 +773,20 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
         35 => {
             sqlx::query(
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS bound_invite_seat BOOLEAN NOT NULL DEFAULT FALSE",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        // A pending joiner refused without having filed an application: the
+        // decision lives here because there is no application response to
+        // carry it. Same shape and lifetime as a rejected response.
+        36 => {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS admission_rejections (
+                    pubkey TEXT PRIMARY KEY,
+                    reason TEXT,
+                    decided_at BIGINT NOT NULL
+                )",
             )
             .execute(&mut *conn)
             .await?;

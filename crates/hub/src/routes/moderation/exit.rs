@@ -73,6 +73,7 @@ pub async fn end_membership_records(
             .await?;
 
     for sql in [
+        "DELETE FROM admission_rejections WHERE pubkey = $1",
         "DELETE FROM user_roles WHERE user_public_key = $1",
         "DELETE FROM alliance_role_holders WHERE user_public_key = $1",
         "DELETE FROM sessions WHERE public_key = $1",
