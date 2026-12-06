@@ -112,12 +112,7 @@ pub async fn update_hub(
         }
     }
     if let Some(langs) = req.spoken_languages.as_ref() {
-        let valid = langs.len() <= SPOKEN_LANGUAGES_MAX
-            && langs.iter().all(|l| {
-                (2..=8).contains(&l.len())
-                    && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-            });
-        if !valid {
+        if !valid_language_codes(langs) {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "spoken_languages holds up to 5 language codes".to_string(),
@@ -1002,6 +997,15 @@ pub(crate) async fn read_setting(db: &sqlx::PgPool, key: &str) -> Option<String>
 }
 
 const SPOKEN_LANGUAGES_MAX: usize = 5;
+
+/// Up to 5 codes of 2 to 8 letters, digits or hyphens: what the hub card holds
+/// and what a directory listing may carry.
+pub(crate) fn valid_language_codes(langs: &[String]) -> bool {
+    langs.len() <= SPOKEN_LANGUAGES_MAX
+        && langs.iter().all(|l| {
+            (2..=8).contains(&l.len()) && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
 
 /// The languages spoken on the hub, as codes; empty when unset.
 pub async fn spoken_languages(db: &sqlx::PgPool) -> Vec<String> {
