@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 36;
+pub const SCHEMA_VERSION: i32 = 37;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -790,6 +790,12 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             )
             .execute(&mut *conn)
             .await?;
+        }
+        // The operator farewell was removed like the welcome banner.
+        37 => {
+            sqlx::query("DELETE FROM hub_settings WHERE key = 'farewell_label'")
+                .execute(&mut *conn)
+                .await?;
         }
         _ => unreachable!("no schema step {version}"),
     }

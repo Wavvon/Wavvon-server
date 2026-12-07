@@ -81,19 +81,6 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
     let branding = crate::routes::hub::read_branding(&state).await;
     let cert_requirement = crate::routes::certs::load_cert_requirement(&state).await;
 
-    // Shown by a client when someone removes this hub from their device. The
-    // operator writes it; the client renders it attributed and secondary,
-    // because that moment is exactly when a hub has an incentive to mislead
-    // (decisions.md, "Leave hub does not leave").
-    let farewell_label: Option<String> = sqlx::query_scalar::<_, String>(
-        "SELECT value FROM hub_settings WHERE key = 'farewell_label'",
-    )
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
-    .filter(|s| !s.is_empty());
-
     let emoji_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hub_emojis")
         .fetch_optional(&state.db)
         .await
@@ -144,7 +131,6 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
         lan_mode: state.lan_mode,
         lan_tls: state.lan_tls_mode.clone(),
         lan_fingerprint: state.lan_fingerprint.clone(),
-        farewell_label,
         timezone,
         birthdays_enabled,
         max_attachment_bytes,
@@ -225,10 +211,6 @@ pub struct InfoResponse {
     /// it is NOT itself a secure channel (see lan-mode.md §3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lan_fingerprint: Option<String>,
-    /// Operator-written farewell, shown when someone removes this hub from
-    /// their device. Absent when unset. Plain text, capped at 280 chars.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub farewell_label: Option<String>,
     /// Operator-configured IANA timezone name (e.g. "Europe/Rome"). Absent
     /// when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
