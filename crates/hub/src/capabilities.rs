@@ -151,6 +151,10 @@ pub const CAPABILITIES: &[&str] = &[
     // an older hub `member.joined` still means a voice join, so an app must
     // not treat it as a greeting trigger without this string.
     "events.member.joined",
+    // `/info` carries `created_at` (unix seconds): when the hub was created,
+    // for the hub card. Omitted when unknown, so a client shows the date only
+    // where the field can be present.
+    "hub.createdat",
     // The hub crest (hub-crest.md): `GET /crest`, `GET /crest/{pubkey}`,
     // `PUT /admin/crest`, `/admin/crest/policy`, `PATCH /me` takes
     // `crest_hub_url`, members carry `crest` in `/users` and profiles, and

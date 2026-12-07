@@ -106,7 +106,16 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
     let max_attachment_bytes = crate::routes::hub::read_attachment_cap(&state.db).await;
     let stream_limits = crate::routes::hub::read_stream_limits(&state.db).await;
 
+    let created_at: Option<i64> =
+        sqlx::query_scalar::<_, String>("SELECT value FROM hub_settings WHERE key = 'created_at'")
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse().ok());
+
     Json(InfoResponse {
+        created_at,
         name: branding.name,
         description: branding.description,
         icon: branding.icon,
@@ -146,6 +155,9 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
 
 #[derive(Serialize, Deserialize)]
 pub struct InfoResponse {
+    /// When the hub was created, unix seconds; absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
