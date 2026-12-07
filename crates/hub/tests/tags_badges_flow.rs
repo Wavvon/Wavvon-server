@@ -161,6 +161,87 @@ async fn patch_tags_rejects_invalid_chars() {
 }
 
 #[tokio::test]
+async fn tag_emoji_set_kept_and_cleared() {
+    let (server, owner) = setup().await;
+    let token = authenticate(&server, &owner).await;
+
+    let body: Value = server
+        .patch("/admin/settings/tags")
+        .authorization_bearer(&token)
+        .json(&json!({ "tags": ["boardgames", "rust"], "emoji": { "BoardGames": "🎲" } }))
+        .await
+        .json();
+    assert_eq!(body["tags"], json!(["boardgames", "rust"]));
+    assert_eq!(body["emoji"], json!({ "boardgames": "🎲" }));
+
+    let info: Value = server.get("/info").await.json();
+    assert_eq!(info["self_tags"], json!(["boardgames", "rust"]));
+    assert_eq!(info["self_tag_emoji"], json!({ "boardgames": "🎲" }));
+
+    // A PATCH without `emoji` keeps the emoji of the tags that stay.
+    let body: Value = server
+        .patch("/admin/settings/tags")
+        .authorization_bearer(&token)
+        .json(&json!({ "tags": ["boardgames"] }))
+        .await
+        .json();
+    assert_eq!(body["emoji"], json!({ "boardgames": "🎲" }));
+
+    // Dropping a tag drops its emoji.
+    server
+        .patch("/admin/settings/tags")
+        .authorization_bearer(&token)
+        .json(&json!({ "tags": ["rust"] }))
+        .await
+        .assert_status_ok();
+    let body: Value = server
+        .patch("/admin/settings/tags")
+        .authorization_bearer(&token)
+        .json(&json!({ "tags": ["rust", "boardgames"] }))
+        .await
+        .json();
+    assert_eq!(body["emoji"], json!({}));
+
+    // An empty value clears it.
+    server
+        .patch("/admin/settings/tags")
+        .authorization_bearer(&token)
+        .json(&json!({ "tags": ["rust"], "emoji": { "rust": "🦀" } }))
+        .await
+        .assert_status_ok();
+    let body: Value = server
+        .patch("/admin/settings/tags")
+        .authorization_bearer(&token)
+        .json(&json!({ "tags": ["rust"], "emoji": { "rust": "" } }))
+        .await
+        .json();
+    assert_eq!(body["emoji"], json!({}));
+    let info: Value = server.get("/info").await.json();
+    assert_eq!(info["self_tag_emoji"], json!({}));
+}
+
+#[tokio::test]
+async fn tag_emoji_rejects_text_and_unknown_tags() {
+    let (server, owner) = setup().await;
+    let token = authenticate(&server, &owner).await;
+
+    for bad in ["x", "🎲🎲", "ok 🎲"] {
+        server
+            .patch("/admin/settings/tags")
+            .authorization_bearer(&token)
+            .json(&json!({ "tags": ["games"], "emoji": { "games": bad } }))
+            .await
+            .assert_status_bad_request();
+    }
+    server
+        .patch("/admin/settings/tags")
+        .authorization_bearer(&token)
+        .json(&json!({ "tags": ["games"], "emoji": { "other": "🎲" } }))
+        .await
+        .assert_status_bad_request();
+}
+
+#[tokio::test]
 async fn tags_appear_in_info() {
     let (server, owner) = setup().await;
     let token = authenticate(&server, &owner).await;

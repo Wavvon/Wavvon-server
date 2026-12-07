@@ -75,6 +75,7 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
         .await
         .unwrap_or_default();
     let nsfw = crate::routes::tags::load_nsfw(&state).await;
+    let self_tag_emoji = crate::routes::tags::load_tag_emoji(&state, &self_tags).await;
     let spoken_languages = crate::routes::hub::spoken_languages(&state.db).await;
     let badges = crate::routes::badges::load_active_badges(&state).await;
 
@@ -130,6 +131,7 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
         challenge_mode,
         farm_url: state.farm_url.clone(),
         self_tags,
+        self_tag_emoji,
         spoken_languages,
         nsfw,
         badges,
@@ -182,6 +184,10 @@ pub struct InfoResponse {
     /// Hub-authoritative self-tags (free-form search keywords, not trust marks).
     #[serde(default)]
     pub self_tags: Vec<String>,
+    /// Optional emoji per self-tag, keyed by tag; presentation only, never
+    /// part of the tag itself (`hub.tagemoji`).
+    #[serde(default)]
+    pub self_tag_emoji: std::collections::BTreeMap<String, String>,
     /// Languages spoken on the hub, as language codes, for the hub card.
     #[serde(default)]
     pub spoken_languages: Vec<String>,
