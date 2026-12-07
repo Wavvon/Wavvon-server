@@ -21,6 +21,62 @@ use crate::state::AppState;
 /// How much the widget shows.
 const MODES: &[&str] = &["off", "counts", "names", "voice"];
 
+/// The name an unnamed member gets in `/public/widget.json`.
+const UNNAMED: &str = "Member";
+
+/// The widget page's own words, in the languages the official client ships.
+struct PageStrings {
+    lang: &'static str,
+    /// "{n} online", with `{n}` replaced by the count.
+    online: &'static str,
+    join: &'static str,
+    member: &'static str,
+    not_found: &'static str,
+}
+
+const PAGE_STRINGS: &[PageStrings] = &[
+    PageStrings {
+        lang: "en",
+        online: "{n} online",
+        join: "Join",
+        member: "Member",
+        not_found: "Not found",
+    },
+    PageStrings {
+        lang: "it",
+        online: "{n} online",
+        join: "Entra",
+        member: "Membro",
+        not_found: "Non trovato",
+    },
+    PageStrings {
+        lang: "es",
+        online: "{n} en línea",
+        join: "Unirse",
+        member: "Miembro",
+        not_found: "No encontrado",
+    },
+    PageStrings {
+        lang: "de",
+        online: "{n} online",
+        join: "Beitreten",
+        member: "Mitglied",
+        not_found: "Nicht gefunden",
+    },
+];
+
+/// The strings for `?lang=`: its primary subtag (`it-IT` reads as `it`),
+/// falling back to English for anything else.
+fn page_strings(lang: Option<&str>) -> &'static PageStrings {
+    let primary = lang
+        .and_then(|l| l.split(['-', '_']).next())
+        .map(|l| l.to_ascii_lowercase());
+    PAGE_STRINGS
+        .iter()
+        .find(|s| Some(s.lang) == primary.as_deref())
+        .unwrap_or(&PAGE_STRINGS[0])
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct WidgetSettings {
     /// "off" (default), "counts", "names" or "voice" (names plus who is in
@@ -86,6 +142,10 @@ pub async fn put_widget_settings(
 #[derive(Serialize, Clone)]
 pub struct WidgetMember {
     pub name: String,
+    /// The member set no display name; `name` then holds the English
+    /// fallback, and the page shows its own language's word instead.
+    #[serde(skip)]
+    pub unnamed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
 }
@@ -94,6 +154,9 @@ pub struct WidgetMember {
 pub struct WidgetVoiceRoom {
     pub channel: String,
     pub members: Vec<String>,
+    /// Per entry of `members`: whether it is the unnamed fallback.
+    #[serde(skip)]
+    pub unnamed: Vec<bool>,
 }
 
 #[derive(Serialize, Clone)]
@@ -146,22 +209,24 @@ async fn compute(state: &AppState) -> Option<WidgetData> {
     .fetch_all(&state.db)
     .await
     .unwrap_or_default();
-    let name_of = |pk: &str| -> Option<String> {
+    let name_of = |pk: &str| -> Option<(String, bool)> {
         rows.iter().find(|(k, _, _)| k == pk).map(|(_, n, _)| {
-            n.clone()
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| "Member".to_string())
+            match n.clone().filter(|n| !n.trim().is_empty()) {
+                Some(n) => (n, false),
+                None => (UNNAMED.to_string(), true),
+            }
         })
     };
     let branding = crate::routes::hub::read_branding(state).await;
     let members = matches!(settings.mode.as_str(), "names" | "voice").then(|| {
         rows.iter()
-            .map(|(_, n, a)| WidgetMember {
-                name: n
-                    .clone()
-                    .filter(|n| !n.trim().is_empty())
-                    .unwrap_or_else(|| "Member".to_string()),
-                avatar: a.clone().filter(|a| !a.is_empty()),
+            .map(|(_, n, a)| {
+                let name = n.clone().filter(|n| !n.trim().is_empty());
+                WidgetMember {
+                    unnamed: name.is_none(),
+                    name: name.unwrap_or_else(|| UNNAMED.to_string()),
+                    avatar: a.clone().filter(|a| !a.is_empty()),
+                }
             })
             .collect()
     });
@@ -193,9 +258,14 @@ async fn compute(state: &AppState) -> Option<WidgetData> {
         let mut out: Vec<WidgetVoiceRoom> = visible
             .into_iter()
             .filter_map(|(id, pks)| {
-                let members: Vec<String> = pks.iter().filter_map(|pk| name_of(pk)).collect();
+                let (members, unnamed): (Vec<String>, Vec<bool>) =
+                    pks.iter().filter_map(|pk| name_of(pk)).unzip();
                 let channel = names.iter().find(|(c, _)| *c == id)?.1.clone();
-                (!members.is_empty()).then_some(WidgetVoiceRoom { channel, members })
+                (!members.is_empty()).then_some(WidgetVoiceRoom {
+                    channel,
+                    members,
+                    unnamed,
+                })
             })
             .collect();
         out.sort_by(|a, b| a.channel.cmp(&b.channel));
@@ -242,6 +312,9 @@ pub async fn widget_json(State(state): State<Arc<AppState>>) -> Response {
 pub struct WidgetPageQuery {
     #[serde(default)]
     theme: Option<String>,
+    /// The language of the page's own words (`en`, `it`, `es`, `de`).
+    #[serde(default)]
+    lang: Option<String>,
 }
 
 fn esc(s: &str) -> String {
@@ -259,9 +332,11 @@ pub async fn widget_page(
     State(state): State<Arc<AppState>>,
     Query(q): Query<WidgetPageQuery>,
 ) -> Response {
+    let words = page_strings(q.lang.as_deref());
     let Some(data) = widget_data(&state).await else {
-        return (StatusCode::NOT_FOUND, "Not found").into_response();
+        return (StatusCode::NOT_FOUND, words.not_found).into_response();
     };
+    let shown = |name: &str, unnamed: bool| esc(if unnamed { words.member } else { name });
     let dark = q.theme.as_deref() == Some("dark");
     let (bg, fg, muted) = if dark {
         ("#16171a", "#e8e8ea", "#9a9ba1")
@@ -269,9 +344,9 @@ pub async fn widget_page(
         ("#ffffff", "#1b1c1f", "#6b6c72")
     };
     let mut body = format!(
-        "<h1>{}</h1><p class=m>{} online</p>",
+        "<h1>{}</h1><p class=m>{}</p>",
         esc(&data.name),
-        data.online_count
+        esc(&words.online.replace("{n}", &data.online_count.to_string()))
     );
     if let Some(voice) = &data.voice {
         for room in voice {
@@ -280,7 +355,8 @@ pub async fn widget_page(
                 esc(&room.channel),
                 room.members
                     .iter()
-                    .map(|m| format!("<li>{}</li>", esc(m)))
+                    .zip(&room.unnamed)
+                    .map(|(m, u)| format!("<li>{}</li>", shown(m, *u)))
                     .collect::<String>()
             ));
         }
@@ -290,22 +366,24 @@ pub async fn widget_page(
             "<ul>{}</ul>",
             members
                 .iter()
-                .map(|m| format!("<li>{}</li>", esc(&m.name)))
+                .map(|m| format!("<li>{}</li>", shown(&m.name, m.unnamed)))
                 .collect::<String>()
         ));
     }
     if let Some(url) = &data.invite_url {
         body.push_str(&format!(
-            "<a class=j href=\"{}\" target=_blank rel=noopener>Join</a>",
-            esc(url)
+            "<a class=j href=\"{}\" target=_blank rel=noopener>{}</a>",
+            esc(url),
+            esc(words.join)
         ));
     }
     let html = format!(
-        "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\">\
+        "<!doctype html><html lang={lang}><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\">\
          <style>body{{margin:0;padding:12px;font:14px system-ui,sans-serif;background:{bg};color:{fg}}}\
          h1{{font-size:16px;margin:0}}h2{{font-size:13px;margin:10px 0 2px}}.m{{color:{muted};margin:2px 0 8px}}\
          ul{{margin:0;padding-left:18px}}.j{{display:inline-block;margin-top:10px;padding:6px 12px;border-radius:6px;\
-         background:#d99a2b;color:#111;text-decoration:none;font-weight:600}}</style></head><body>{body}</body></html>"
+         background:#d99a2b;color:#111;text-decoration:none;font-weight:600}}</style></head><body>{body}</body></html>",
+        lang = words.lang
     );
     let mut resp = (StatusCode::OK, html).into_response();
     let h = resp.headers_mut();
@@ -324,4 +402,18 @@ pub async fn widget_page(
         HeaderValue::from_static("public, max-age=10"),
     );
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_strings;
+
+    #[test]
+    fn lang_picks_the_primary_subtag_and_falls_back_to_english() {
+        assert_eq!(page_strings(Some("it")).join, "Entra");
+        assert_eq!(page_strings(Some("it-IT")).lang, "it");
+        assert_eq!(page_strings(Some("DE")).lang, "de");
+        assert_eq!(page_strings(Some("fr")).lang, "en");
+        assert_eq!(page_strings(None).lang, "en");
+    }
 }

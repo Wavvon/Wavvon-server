@@ -93,6 +93,22 @@ async fn widget_is_off_by_default_and_never_shows_the_hidden_or_a_key() {
     assert!(!csp.contains("script-src"), "{csp}");
     assert!(page.text().contains("Alice"));
     assert!(!page.text().contains("Carol"));
+    assert!(page.text().contains("1 online"), "{}", page.text());
+
+    // The embed picks the language of the page's own words (#552).
+    let it = h.get("/widget").add_query_param("lang", "it").await.text();
+    assert!(it.contains("<html lang=it>"), "{it}");
+    let es = h
+        .get("/widget")
+        .add_query_param("lang", "es-MX")
+        .await
+        .text();
+    assert!(es.contains("1 en línea"), "{es}");
+    let fr = h.get("/widget").add_query_param("lang", "fr").await.text();
+    assert!(
+        fr.contains("<html lang=en>") && fr.contains("1 online"),
+        "{fr}"
+    );
 
     // Counts mode drops the names.
     h.put("/admin/settings/widget")
