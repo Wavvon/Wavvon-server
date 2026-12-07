@@ -244,10 +244,6 @@ pub fn create_router_full(
                 .layer(DefaultBodyLimit::max(routes::hub_languages::BODY_LIMIT)),
         )
         .route(
-            "/hub/languages/default",
-            axum::routing::put(routes::hub_languages::put_default),
-        )
-        .route(
             "/hub/languages/{sha256}",
             get(routes::hub_languages::get_language).delete(routes::hub_languages::delete_language),
         )

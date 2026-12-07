@@ -161,8 +161,8 @@ pub const CAPABILITIES: &[&str] = &[
     // An admin page must not offer fields an older hub would silently drop.
     "hub.landing",
     // `PUT /hub/languages` takes a `.wavvonlang` package (language-packs.md
-    // §3), one per code; `DELETE /hub/languages/{sha256}` removes it and
-    // `PUT /hub/languages/default` sets the default code. `GET /hub/languages`
+    // §3), one per code; `DELETE /hub/languages/{sha256}` removes it.
+    // A hub offers languages and never picks one. `GET /hub/languages`
     // lists them, `GET /hub/languages/{sha256}` serves one with immutable
     // caching, and `/info` carries `languages` while there is any.
     "hub.languages",

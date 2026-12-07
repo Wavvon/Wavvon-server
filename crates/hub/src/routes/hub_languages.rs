@@ -1,4 +1,4 @@
-//! The hub's language packs and default language (language-packs.md §3):
+//! The hub's language packs (language-packs.md §3):
 //! `.wavvonlang` packages the owner uploads, one per language code, listed
 //! publicly and served at a URL carrying their hash.
 
@@ -19,7 +19,6 @@ use crate::state::AppState;
 
 /// Room for a stored 512 KB manifest plus zip framing.
 pub const BODY_LIMIT: usize = lang_package::MAX_LANG_BYTES as usize + 64 * 1024;
-const DEFAULT_KEY: &str = "default_language";
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct HubLanguagePack {
@@ -32,8 +31,6 @@ pub struct HubLanguagePack {
 /// `GET /hub/languages`, and `languages` on `/info`.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct HubLanguages {
-    /// A language code: a pack's, or one the client ships. None = no default.
-    pub default: Option<String>,
     pub packs: Vec<HubLanguagePack>,
 }
 
@@ -53,10 +50,7 @@ pub async fn read_languages(db: &sqlx::PgPool) -> Result<HubLanguages, ApiError>
     .into_iter()
     .map(|(code, name, sha256)| HubLanguagePack { code, name, sha256 })
     .collect();
-    Ok(HubLanguages {
-        default: crate::routes::hub::read_setting(db, DEFAULT_KEY).await,
-        packs,
-    })
+    Ok(HubLanguages { packs })
 }
 
 /// For `/info`: absent while the hub offers nothing.
@@ -64,7 +58,7 @@ pub async fn info_languages(db: &sqlx::PgPool) -> Option<HubLanguages> {
     read_languages(db)
         .await
         .ok()
-        .filter(|l| l.default.is_some() || !l.packs.is_empty())
+        .filter(|l| !l.packs.is_empty())
 }
 
 /// GET /hub/languages — public.
@@ -127,46 +121,6 @@ pub async fn delete_language(
         return Err(not_found());
     }
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-pub struct DefaultBody {
-    pub code: Option<String>,
-}
-
-/// PUT /hub/languages/default — `{ "code": "sc" }`, or null to clear.
-pub async fn put_default(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-    Json(body): Json<DefaultBody>,
-) -> Result<Json<HubLanguages>, ApiError> {
-    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-    perms.require_owner("manage the hub's languages")?;
-    match body.code {
-        Some(raw) => {
-            let code = lang_package::canonical_code(&raw).ok_or((
-                StatusCode::BAD_REQUEST,
-                "Invalid code (must be a BCP-47 language tag)".to_string(),
-            ))?;
-            sqlx::query(
-                "INSERT INTO hub_settings (key, value) VALUES ($1, $2)
-                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
-            )
-            .bind(DEFAULT_KEY)
-            .bind(code)
-            .execute(&state.db)
-            .await
-            .map_err(db_err)?;
-        }
-        None => {
-            sqlx::query("DELETE FROM hub_settings WHERE key = $1")
-                .bind(DEFAULT_KEY)
-                .execute(&state.db)
-                .await
-                .map_err(db_err)?;
-        }
-    }
-    Ok(Json(read_languages(&state.db).await?))
 }
 
 fn not_found() -> ApiError {
