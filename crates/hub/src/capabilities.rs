@@ -155,11 +155,6 @@ pub const CAPABILITIES: &[&str] = &[
     // for the hub card. Omitted when unknown, so a client shows the date only
     // where the field can be present.
     "hub.createdat",
-    // An optional emoji per self-tag: `PATCH /admin/settings/tags` takes and
-    // returns an `emoji` map, `/info` serves `self_tag_emoji`. The tag strings
-    // and every search are unchanged.
-    "hub.tagemoji",
-    // The hub crest (hub-crest.md): `GET /crest`, `GET /crest/{pubkey}`,
     // `PUT /admin/crest`, `/admin/crest/policy`, `PATCH /me` takes
     // `crest_hub_url`, members carry `crest` in `/users` and profiles, and
     // `PATCH /hub` and `/info` carry `spoken_languages`.
@@ -184,6 +179,11 @@ pub const CAPABILITIES: &[&str] = &[
     // joining (and optionally holds back recent joiners), plus a join-rate
     // alert that can throw it. Events hub.lockdown and raid.suspected.
     "hub.lockdown",
+    // An optional emoji per self-tag: `PATCH /admin/settings/tags` takes and
+    // returns an `emoji` map, `/info` serves `self_tag_emoji`. The tag strings
+    // and every search are unchanged.
+    "hub.tagemoji",
+    // The hub crest (hub-crest.md): `GET /crest`, `GET /crest/{pubkey}`,
     // `PUT`/`DELETE /hub/theme` take a `.wavvontheme` package (themes.md §4),
     // `GET /hub/theme/{sha256}` serves it with immutable caching, and `/info`
     // carries `theme { sha256, has_preview }` while one is set. Gated so a
