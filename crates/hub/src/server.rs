@@ -190,8 +190,7 @@ pub fn create_router_full(
 
     let widget_limiter = RateLimiter::new(Config::WIDGET, trusted_proxy);
     let widget_routes = Router::new()
-        .route("/public/widget.json", get(routes::widget::widget_json))
-        .route("/widget", get(routes::widget::widget_page))
+        .route("/widget/{id}", get(routes::widget::widget_public))
         .layer(from_fn(move |req, next| {
             let l = widget_limiter.clone();
             async move { rate_limit::enforce(l, req, next).await }
@@ -256,8 +255,16 @@ pub fn create_router_full(
             get(routes::lockdown::get_lockdown).put(routes::lockdown::put_lockdown),
         )
         .route(
-            "/admin/settings/widget",
-            get(routes::widget::get_widget_settings).put(routes::widget::put_widget_settings),
+            "/admin/widgets",
+            get(routes::widget::list_widgets).post(routes::widget::create_widget),
+        )
+        .route(
+            "/admin/widgets/preview",
+            post(routes::widget::preview_widget),
+        )
+        .route(
+            "/admin/widgets/{id}",
+            axum::routing::put(routes::widget::update_widget).delete(routes::widget::delete_widget),
         )
         // ---- ME1: Federated ban list admin routes ----
         .route(

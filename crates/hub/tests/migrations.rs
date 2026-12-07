@@ -624,3 +624,61 @@ async fn step_31_folds_the_share_policies_into_overwrites_on_the_base_role() {
 
     db::migrations::run(&pool).await.unwrap();
 }
+
+#[tokio::test]
+async fn step_40_turns_the_hub_wide_widget_into_one_saved_widget() {
+    let (pool, _guard) = common::create_test_db().await;
+    for sql in [
+        "UPDATE schema_version SET version = 39",
+        "INSERT INTO hub_settings (key, value) VALUES ('widget_mode', 'voice'), ('widget_invite_code', 'abc123')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+
+    let (name, mode, invite): (String, String, Option<String>) =
+        sqlx::query_as("SELECT name, mode, invite_code FROM widgets")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (name.as_str(), mode.as_str(), invite.as_deref()),
+        ("Widget", "voice", Some("abc123"))
+    );
+    let (theme, max_names, banner): (String, i32, bool) =
+        sqlx::query_as("SELECT theme, max_names, show_banner FROM widgets")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((theme.as_str(), max_names, banner), ("light", 10, false));
+    let left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM hub_settings WHERE key IN ('widget_mode', 'widget_invite_code')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn step_40_creates_no_widget_when_the_old_one_was_off() {
+    let (pool, _guard) = common::create_test_db().await;
+    for sql in [
+        "UPDATE schema_version SET version = 39",
+        "INSERT INTO hub_settings (key, value) VALUES ('widget_mode', 'off'), ('widget_invite_code', 'abc123')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+    let widgets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM widgets")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(widgets, 0);
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM hub_settings WHERE key LIKE 'widget_%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
+}
