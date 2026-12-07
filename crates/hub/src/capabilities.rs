@@ -192,10 +192,14 @@ pub const CAPABILITIES: &[&str] = &[
     // `/info`'s `theme` (and `PUT /hub/theme`'s answer) carries `uploaded_at`,
     // RFC 3339. Gated so a client shows the upload date only where it exists.
     "hub.theme.uploadedat",
-    // `GET /public/widget.json`, `GET /widget`, `/admin/settings/widget`
-    // and `widget_hidden` on `/me`: an admin page offers the widget, and a
-    // member the opt-out, only where the hub honours them.
+    // `widget_hidden` on `/me`: a member's opt-out of the public online
+    // widget. The hub-wide widget routes this string once named are gone
+    // (replaced by `hub.widgets`); the spelling stays because it is still
+    // what advertises the opt-out.
     "hub.widget",
+    // Saved widgets: `/admin/widgets` (list, create, `/{id}` replace and
+    // delete, `/preview`), `GET /widget/{id}` and `GET /widget/{id}.json`.
+    "hub.widgets",
     // `POST /invites` accepts `bound_pubkey`: the invite admits that identity
     // and nobody else, and redeeming it also satisfies the admission
     // challenge. A client that cannot see this string must not offer the

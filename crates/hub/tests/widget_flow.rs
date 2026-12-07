@@ -1,75 +1,236 @@
-//! The public online widget (Wavvon-server#341). One test: the widget's
-//! answer is cached process-wide for a few seconds, so separate tests in one
-//! binary would read each other's hubs.
+//! Saved widgets (Wavvon-server#341, #551). A widget's answer is cached per
+//! widget id, so each test reads only the widgets it created.
 
 use serde_json::{json, Value};
 use wavvon_identity::Identity;
 
-use crate::common;
+use crate::common::{self, TestHarness};
+
+async fn create(h: &TestHarness, token: &str, body: Value) -> Value {
+    let resp = h
+        .post("/admin/widgets")
+        .authorization_bearer(token)
+        .json(&body)
+        .await;
+    resp.assert_status(axum::http::StatusCode::CREATED);
+    resp.json()
+}
+
+/// The Join button needs the hub's public address to build the invite link.
+async fn set_public_url(h: &TestHarness) {
+    *h.state().canonical_url.write().await = Some("https://hub.example".to_string());
+}
+
+/// Seats a named member and marks them online.
+async fn online(h: &TestHarness, name: &str) -> (Identity, String) {
+    let id = Identity::generate();
+    let token = common::authenticate(h, &id).await;
+    h.patch("/me")
+        .authorization_bearer(&token)
+        .json(&json!({ "display_name": name }))
+        .await
+        .assert_status_success();
+    h.state()
+        .online_users
+        .write()
+        .await
+        .insert(id.public_key_hex(), 1);
+    (id, token)
+}
 
 #[tokio::test]
-async fn widget_is_off_by_default_and_never_shows_the_hidden_or_a_key() {
+async fn an_admin_creates_lists_updates_and_deletes_widgets() {
     let (h, owner) = common::setup_with_owner().await;
-    let state = h.state();
 
-    // Off: nothing is revealed, not even that the feature exists.
-    h.get("/public/widget.json").await.assert_status_not_found();
-    h.get("/widget").await.assert_status_not_found();
+    let empty: Value = h
+        .get("/admin/widgets")
+        .authorization_bearer(&owner)
+        .await
+        .json();
+    assert!(
+        empty.as_array().unwrap().is_empty(),
+        "a fresh hub has no widget"
+    );
 
-    let visible = Identity::generate();
-    let invisible = Identity::generate();
-    let opted_out = Identity::generate();
-    let mut tokens = Vec::new();
-    for (id, name) in [
-        (&visible, "Alice"),
-        (&invisible, "Bob"),
-        (&opted_out, "Carol"),
+    let w = create(
+        &h,
+        &owner,
+        json!({
+            "name": "Italian site", "mode": "names", "lang": "it", "theme": "auto",
+            "invite_code": "abc123", "accent": "#AA00FF", "button_label": "Vieni",
+            "show_banner": true, "avatars": true, "max_names": 5,
+            "width": 300, "height": 400
+        }),
+    )
+    .await;
+    let id = w["id"].as_str().unwrap().to_string();
+    assert_eq!(id.len(), 10);
+    assert_eq!(w["accent"], "#aa00ff");
+    assert_eq!(w["voice_rooms"], Value::Null);
+    assert_eq!(w["max_names"], 5);
+    assert!(w["created_at"].as_i64().unwrap() > 0);
+
+    let list: Value = h
+        .get("/admin/widgets")
+        .authorization_bearer(&owner)
+        .await
+        .json();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["name"], "Italian site");
+
+    let put = h
+        .put(&format!("/admin/widgets/{id}"))
+        .authorization_bearer(&owner)
+        .json(&json!({ "name": "Renamed", "mode": "counts" }))
+        .await;
+    put.assert_status_ok();
+    let put: Value = put.json();
+    assert_eq!(put["name"], "Renamed");
+    assert_eq!(put["lang"], "en", "a replace resets what it leaves out");
+    assert_eq!(put["created_at"], w["created_at"]);
+    assert!(put["invite_code"].is_null());
+
+    h.put("/admin/widgets/nosuchid")
+        .authorization_bearer(&owner)
+        .json(&json!({ "name": "x", "mode": "counts" }))
+        .await
+        .assert_status_not_found();
+
+    h.delete(&format!("/admin/widgets/{id}"))
+        .authorization_bearer(&owner)
+        .await
+        .assert_status(axum::http::StatusCode::NO_CONTENT);
+    h.delete(&format!("/admin/widgets/{id}"))
+        .authorization_bearer(&owner)
+        .await
+        .assert_status_not_found();
+    let list: Value = h
+        .get("/admin/widgets")
+        .authorization_bearer(&owner)
+        .await
+        .json();
+    assert!(list.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn every_admin_route_refuses_a_caller_without_hub_settings() {
+    let (h, owner) = common::setup_with_owner().await;
+    let w = create(&h, &owner, json!({ "name": "W", "mode": "counts" })).await;
+    let id = w["id"].as_str().unwrap();
+    let (_, member) = online(&h, "Alice").await;
+    let body = json!({ "name": "W", "mode": "counts" });
+
+    h.get("/admin/widgets")
+        .authorization_bearer(&member)
+        .await
+        .assert_status_forbidden();
+    h.post("/admin/widgets")
+        .authorization_bearer(&member)
+        .json(&body)
+        .await
+        .assert_status_forbidden();
+    h.put(&format!("/admin/widgets/{id}"))
+        .authorization_bearer(&member)
+        .json(&body)
+        .await
+        .assert_status_forbidden();
+    h.delete(&format!("/admin/widgets/{id}"))
+        .authorization_bearer(&member)
+        .await
+        .assert_status_forbidden();
+    h.post("/admin/widgets/preview")
+        .authorization_bearer(&member)
+        .json(&body)
+        .await
+        .assert_status_forbidden();
+    h.post("/admin/widgets/preview")
+        .json(&body)
+        .await
+        .assert_status_unauthorized();
+    h.get(&format!("/widget/{id}")).await.assert_status_ok();
+}
+
+#[tokio::test]
+async fn a_bad_configuration_is_refused() {
+    let (h, owner) = common::setup_with_owner().await;
+    for body in [
+        json!({ "name": "W", "mode": "off" }),
+        json!({ "name": "", "mode": "counts" }),
+        json!({ "name": "W", "mode": "counts", "theme": "sepia" }),
+        json!({ "name": "W", "mode": "counts", "lang": "fr" }),
+        json!({ "name": "W", "mode": "counts", "accent": "red" }),
+        json!({ "name": "W", "mode": "counts", "max_names": 0 }),
+        json!({ "name": "W", "mode": "counts", "width": 100 }),
+        json!({ "name": "W", "mode": "counts", "invite_code": "a b" }),
+        json!({ "name": "W", "mode": "voice", "voice_rooms": ["no-such-channel"] }),
     ] {
-        let token = common::authenticate(&h, id).await;
-        h.patch("/me")
-            .authorization_bearer(&token)
-            .json(&json!({ "display_name": name }))
-            .await
-            .assert_status_success();
-        state
-            .online_users
-            .write()
-            .await
-            .insert(id.public_key_hex(), 1);
-        tokens.push(token);
+        let resp = h
+            .post("/admin/widgets")
+            .authorization_bearer(&owner)
+            .json(&body)
+            .await;
+        resp.assert_status_bad_request();
     }
+    h.post("/admin/widgets")
+        .authorization_bearer(&owner)
+        .json(&json!({ "name": "W", "mode": "counts", "surprise": 1 }))
+        .await
+        .assert_status(axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn a_hub_holds_at_most_fifty_widgets() {
+    let (h, owner) = common::setup_with_owner().await;
+    for i in 0..50 {
+        create(
+            &h,
+            &owner,
+            json!({ "name": format!("W{i}"), "mode": "counts" }),
+        )
+        .await;
+    }
+    let over = h
+        .post("/admin/widgets")
+        .authorization_bearer(&owner)
+        .json(&json!({ "name": "one too many", "mode": "counts" }))
+        .await;
+    over.assert_status(axum::http::StatusCode::CONFLICT);
+    assert!(over.text().contains("50"), "{}", over.text());
+}
+
+#[tokio::test]
+async fn the_page_and_the_data_show_only_what_may_be_shown() {
+    let (h, owner) = common::setup_with_owner().await;
+    let (visible, _) = online(&h, "Alice").await;
+    let (invisible, _) = online(&h, "Bob").await;
+    let (opted_out, tok) = online(&h, "Carol").await;
     sqlx::query("UPDATE users SET presence_status = 'invisible' WHERE public_key = $1")
         .bind(invisible.public_key_hex())
-        .execute(&state.db)
+        .execute(&h.state().db)
         .await
         .unwrap();
     let me: Value = h
         .patch("/me")
-        .authorization_bearer(&tokens[2])
+        .authorization_bearer(&tok)
         .json(&json!({ "widget_hidden": true }))
         .await
         .json();
     assert_eq!(me["widget_hidden"], true);
 
-    // Only an admin turns it on, and only to a known mode.
-    h.put("/admin/settings/widget")
-        .authorization_bearer(&tokens[0])
-        .json(&json!({ "mode": "names" }))
-        .await
-        .assert_status_forbidden();
-    h.put("/admin/settings/widget")
-        .authorization_bearer(&owner)
-        .json(&json!({ "mode": "everything" }))
-        .await
-        .assert_status_bad_request();
-    h.put("/admin/settings/widget")
-        .authorization_bearer(&owner)
-        .json(&json!({ "mode": "names", "invite_code": "abc123" }))
-        .await
-        .assert_status_success();
+    let w = create(
+        &h,
+        &owner,
+        json!({ "name": "W", "mode": "names", "invite_code": "abc123" }),
+    )
+    .await;
+    let id = w["id"].as_str().unwrap();
 
-    let resp = h.get("/public/widget.json").await;
+    let resp = h.get(&format!("/widget/{id}.json")).await;
     resp.assert_status_ok();
+    assert_eq!(
+        resp.header("access-control-allow-origin").to_str().unwrap(),
+        "*"
+    );
     let text = resp.text();
     let body: Value = serde_json::from_str(&text).unwrap();
     let names: Vec<&str> = body["members"]
@@ -80,81 +241,372 @@ async fn widget_is_off_by_default_and_never_shows_the_hidden_or_a_key() {
         .collect();
     assert_eq!(names, ["Alice"], "{text}");
     assert_eq!(body["online_count"], 1);
-    for id in [&visible, &invisible, &opted_out] {
-        assert!(!text.contains(&id.public_key_hex()), "a key leaked: {text}");
+    for i in [&visible, &invisible, &opted_out] {
+        assert!(!text.contains(&i.public_key_hex()), "a key leaked: {text}");
     }
 
-    // The page may be framed by any site; the client's pages may not.
-    let page = h.get("/widget").add_query_param("theme", "dark").await;
+    let page = h.get(&format!("/widget/{id}")).await;
     page.assert_status_ok();
     let csp = page.header("content-security-policy");
     let csp = csp.to_str().unwrap();
     assert!(csp.contains("frame-ancestors *"), "{csp}");
+    assert!(csp.contains("default-src 'none'"), "{csp}");
+    assert!(csp.contains("img-src data: 'self'"), "{csp}");
     assert!(!csp.contains("script-src"), "{csp}");
-    assert!(page.text().contains("Alice"));
-    assert!(!page.text().contains("Carol"));
-    assert!(page.text().contains("1 online"), "{}", page.text());
+    let html = page.text();
+    assert!(html.contains("Alice") && !html.contains("Carol"), "{html}");
+    assert!(html.contains("1 online"), "{html}");
+    assert!(!html.contains("<script"), "{html}");
+}
 
-    // The embed picks the language of the page's own words (#552).
-    let it = h.get("/widget").add_query_param("lang", "it").await.text();
-    assert!(it.contains("<html lang=it>"), "{it}");
-    let es = h
-        .get("/widget")
-        .add_query_param("lang", "es-MX")
+#[tokio::test]
+async fn counts_drop_names_and_a_language_picks_the_words() {
+    let (h, owner) = common::setup_with_owner().await;
+    set_public_url(&h).await;
+    online(&h, "Alice").await;
+    let counts = create(&h, &owner, json!({ "name": "C", "mode": "counts" })).await;
+    let body: Value = h
+        .get(&format!("/widget/{}.json", counts["id"].as_str().unwrap()))
         .await
-        .text();
-    assert!(es.contains("1 en línea"), "{es}");
-    let fr = h.get("/widget").add_query_param("lang", "fr").await.text();
-    assert!(
-        fr.contains("<html lang=en>") && fr.contains("1 online"),
-        "{fr}"
-    );
-
-    // Counts mode drops the names.
-    h.put("/admin/settings/widget")
-        .authorization_bearer(&owner)
-        .json(&json!({ "mode": "counts" }))
-        .await
-        .assert_status_success();
-    let body: Value = h.get("/public/widget.json").await.json();
+        .json();
     assert_eq!(body["online_count"], 1);
     assert!(body.get("members").is_none(), "{body}");
 
-    // Voice mode lists the rooms a plain member could see, never a staff
-    // room (#474).
-    let mut room_ids = Vec::new();
-    for name in ["Lounge", "Mod office"] {
+    for (lang, word, tag) in [
+        ("it", "Entra", "<html lang=it>"),
+        ("es", "Unirse", "<html lang=es>"),
+        ("de", "Beitreten", "<html lang=de>"),
+        ("en", "Join", "<html lang=en>"),
+    ] {
+        let w = create(
+            &h,
+            &owner,
+            json!({ "name": lang, "mode": "counts", "lang": lang, "invite_code": "x" }),
+        )
+        .await;
+        let page = h
+            .get(&format!("/widget/{}", w["id"].as_str().unwrap()))
+            .await;
+        let html = page.text();
+        assert!(html.contains(tag) && html.contains(word), "{html}");
+    }
+}
+
+#[tokio::test]
+async fn names_are_capped_with_a_more_line_and_avatars_are_optional() {
+    let (h, owner) = common::setup_with_owner().await;
+    for name in ["Ann", "Ben", "Cat"] {
+        let (_, tok) = online(&h, name).await;
+        h.patch("/me")
+            .authorization_bearer(&tok)
+            .json(&json!({ "avatar": "data:image/png;base64,AAAA" }))
+            .await
+            .assert_status_success();
+    }
+    let capped = create(
+        &h,
+        &owner,
+        json!({ "name": "c", "mode": "names", "max_names": 2, "lang": "it", "avatars": true }),
+    )
+    .await;
+    let html = h
+        .get(&format!("/widget/{}", capped["id"].as_str().unwrap()))
+        .await
+        .text();
+    assert!(html.contains("Ann") && html.contains("Ben"), "{html}");
+    assert!(!html.contains("Cat"), "{html}");
+    assert!(html.contains("+1 altri"), "{html}");
+    assert!(html.contains("<img class=a src=\"data:image/png"), "{html}");
+    assert!(html.contains("3 online"), "{html}");
+
+    let plain = create(
+        &h,
+        &owner,
+        json!({ "name": "p", "mode": "names", "max_names": 10 }),
+    )
+    .await;
+    let pid = plain["id"].as_str().unwrap();
+    let html = h.get(&format!("/widget/{pid}")).await.text();
+    assert!(html.contains("Cat") && !html.contains("more"), "{html}");
+    assert!(!html.contains("class=a"), "avatars are off: {html}");
+    let body: Value = h.get(&format!("/widget/{pid}.json")).await.json();
+    assert!(body["members"][0].get("avatar").is_none(), "{body}");
+    let body: Value = h
+        .get(&format!("/widget/{}.json", capped["id"].as_str().unwrap()))
+        .await
+        .json();
+    assert_eq!(body["more"], 1);
+    assert_eq!(body["members"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_remote_avatar_never_becomes_an_image_source() {
+    let (h, owner) = common::setup_with_owner().await;
+    let (_, tok) = online(&h, "Ann").await;
+    h.patch("/me")
+        .authorization_bearer(&tok)
+        .json(&json!({ "avatar": "https://tracker.example/a.png" }))
+        .await
+        .assert_status_success();
+    let w = create(
+        &h,
+        &owner,
+        json!({ "name": "w", "mode": "names", "avatars": true }),
+    )
+    .await;
+    let html = h
+        .get(&format!("/widget/{}", w["id"].as_str().unwrap()))
+        .await
+        .text();
+    assert!(!html.contains("tracker.example"), "{html}");
+}
+
+#[tokio::test]
+async fn theme_accent_and_button_label_shape_the_page() {
+    let (h, owner) = common::setup_with_owner().await;
+    set_public_url(&h).await;
+    let auto = create(
+        &h,
+        &owner,
+        json!({
+            "name": "a", "mode": "counts", "theme": "auto", "invite_code": "x",
+            "accent": "#112233", "button_label": "Hop in"
+        }),
+    )
+    .await;
+    let html = h
+        .get(&format!("/widget/{}", auto["id"].as_str().unwrap()))
+        .await
+        .text();
+    assert!(
+        html.contains("@media (prefers-color-scheme:dark)"),
+        "{html}"
+    );
+    assert!(html.contains("background:#112233"), "{html}");
+    assert!(html.contains(">Hop in</a>"), "{html}");
+
+    let dark = create(
+        &h,
+        &owner,
+        json!({ "name": "d", "mode": "counts", "theme": "dark" }),
+    )
+    .await;
+    let html = h
+        .get(&format!("/widget/{}", dark["id"].as_str().unwrap()))
+        .await
+        .text();
+    assert!(!html.contains("prefers-color-scheme"), "{html}");
+    assert!(html.contains("--bg:#16171a"), "{html}");
+    assert!(!html.contains("class=j"), "no invite, no button: {html}");
+    assert!(
+        !html.contains("#d99a2b") || !html.contains("class=j"),
+        "{html}"
+    );
+
+    let light = create(
+        &h,
+        &owner,
+        json!({ "name": "l", "mode": "counts", "invite_code": "x" }),
+    )
+    .await;
+    let html = h
+        .get(&format!("/widget/{}", light["id"].as_str().unwrap()))
+        .await
+        .text();
+    assert!(html.contains("background:#d99a2b"), "{html}");
+    assert!(
+        html.contains("href=\"https://hub.example/join/x\""),
+        "{html}"
+    );
+}
+
+#[tokio::test]
+async fn the_banner_shows_only_when_asked_and_the_hub_has_one() {
+    let (h, owner) = common::setup_with_owner().await;
+    let w = create(
+        &h,
+        &owner,
+        json!({ "name": "b", "mode": "counts", "show_banner": true }),
+    )
+    .await;
+    let url = format!("/widget/{}", w["id"].as_str().unwrap());
+    assert!(!h.get(&url).await.text().contains("hub/landing-image"));
+
+    sqlx::query("INSERT INTO hub_settings (key, value) VALUES ('landing_image_mime', 'image/png') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value")
+        .execute(&h.state().db)
+        .await
+        .unwrap();
+    // The first answer is cached for a few seconds; an update drops it.
+    h.put(&format!("/admin/widgets/{}", w["id"].as_str().unwrap()))
+        .authorization_bearer(&owner)
+        .json(&json!({ "name": "b", "mode": "counts", "show_banner": true }))
+        .await
+        .assert_status_ok();
+    assert!(h
+        .get(&url)
+        .await
+        .text()
+        .contains("src=\"/hub/landing-image\""));
+
+    let off = create(&h, &owner, json!({ "name": "o", "mode": "counts" })).await;
+    let html = h
+        .get(&format!("/widget/{}", off["id"].as_str().unwrap()))
+        .await
+        .text();
+    assert!(!html.contains("hub/landing-image"), "{html}");
+}
+
+#[tokio::test]
+async fn voice_lists_visible_rooms_and_honours_a_chosen_set() {
+    let (h, owner) = common::setup_with_owner().await;
+    let (alice, _) = online(&h, "Alice").await;
+    let mut ids = Vec::new();
+    for name in ["Lounge", "Mod office", "Games"] {
         let ch: Value = h
             .post("/channels")
             .authorization_bearer(&owner)
             .json(&json!({ "name": name, "channel_type": "voice" }))
             .await
             .json();
-        room_ids.push(ch["id"].as_str().unwrap().to_string());
+        ids.push(ch["id"].as_str().unwrap().to_string());
     }
     h.put(&format!(
         "/channels/{}/permissions/builtin-everyone",
-        room_ids[1]
+        ids[1]
     ))
     .authorization_bearer(&owner)
     .json(&json!({ "allow": [], "deny": ["voice.join", "messages.read"] }))
     .await
     .assert_status_success();
-    for id in &room_ids {
-        state
+    for id in &ids {
+        h.state()
             .voice_channels
             .write()
             .await
             .entry(id.clone())
             .or_default()
-            .insert(visible.public_key_hex(), None);
+            .insert(alice.public_key_hex(), None);
     }
-    h.put("/admin/settings/widget")
-        .authorization_bearer(&owner)
-        .json(&json!({ "mode": "voice" }))
+
+    let all = create(&h, &owner, json!({ "name": "all", "mode": "voice" })).await;
+    let text = h
+        .get(&format!("/widget/{}.json", all["id"].as_str().unwrap()))
         .await
-        .assert_status_success();
-    let text = h.get("/public/widget.json").await.text();
-    assert!(text.contains("Lounge"), "{text}");
+        .text();
+    assert!(text.contains("Lounge") && text.contains("Games"), "{text}");
     assert!(!text.contains("Mod office"), "a staff room leaked: {text}");
+
+    // A chosen set narrows it, and cannot widen it to a staff room.
+    let some = create(
+        &h,
+        &owner,
+        json!({ "name": "some", "mode": "voice", "voice_rooms": [ids[0], ids[1]] }),
+    )
+    .await;
+    assert_eq!(some["voice_rooms"].as_array().unwrap().len(), 2);
+    let text = h
+        .get(&format!("/widget/{}.json", some["id"].as_str().unwrap()))
+        .await
+        .text();
+    assert!(text.contains("Lounge"), "{text}");
+    assert!(
+        !text.contains("Games") && !text.contains("Mod office"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn preview_renders_the_page_the_saved_widget_would_serve() {
+    let (h, owner) = common::setup_with_owner().await;
+    online(&h, "Alice").await;
+    let config = json!({
+        "name": "Draft", "mode": "names", "lang": "de", "theme": "auto",
+        "invite_code": "abc", "accent": "#445566", "avatars": true
+    });
+    let w = create(&h, &owner, config.clone()).await;
+    let public = h
+        .get(&format!("/widget/{}", w["id"].as_str().unwrap()))
+        .await
+        .text();
+    let preview = h
+        .post("/admin/widgets/preview")
+        .authorization_bearer(&owner)
+        .json(&config)
+        .await;
+    preview.assert_status_ok();
+    assert_eq!(
+        preview.header("cache-control").to_str().unwrap(),
+        "no-store"
+    );
+    assert!(preview
+        .header("content-security-policy")
+        .to_str()
+        .unwrap()
+        .contains("frame-ancestors *"));
+    assert_eq!(preview.text(), public);
+
+    let nameless = h
+        .post("/admin/widgets/preview")
+        .authorization_bearer(&owner)
+        .json(&json!({ "mode": "counts" }))
+        .await;
+    nameless.assert_status_ok();
+    assert!(nameless.text().contains("online"));
+    h.post("/admin/widgets/preview")
+        .authorization_bearer(&owner)
+        .json(&json!({ "mode": "off" }))
+        .await
+        .assert_status_bad_request();
+}
+
+#[tokio::test]
+async fn a_deleted_or_unknown_widget_answers_not_found_on_both_routes() {
+    let (h, owner) = common::setup_with_owner().await;
+    let w = create(&h, &owner, json!({ "name": "W", "mode": "counts" })).await;
+    let id = w["id"].as_str().unwrap();
+    h.get(&format!("/widget/{id}")).await.assert_status_ok();
+    h.get(&format!("/widget/{id}.json"))
+        .await
+        .assert_status_ok();
+
+    h.delete(&format!("/admin/widgets/{id}"))
+        .authorization_bearer(&owner)
+        .await
+        .assert_status(axum::http::StatusCode::NO_CONTENT);
+    for path in [format!("/widget/{id}"), format!("/widget/{id}.json")] {
+        let resp = h.get(&path).await;
+        resp.assert_status_not_found();
+        assert_eq!(resp.text(), "Not found");
+    }
+    h.get("/widget/neverexisted")
+        .await
+        .assert_status_not_found();
+    h.get("/widget").await.assert_status_not_found();
+    h.get("/public/widget.json").await.assert_status_not_found();
+    h.get("/admin/settings/widget")
+        .authorization_bearer(&owner)
+        .await
+        .assert_status_not_found();
+}
+
+#[tokio::test]
+async fn an_update_reaches_the_public_page_at_once() {
+    let (h, owner) = common::setup_with_owner().await;
+    let w = create(&h, &owner, json!({ "name": "W", "mode": "counts" })).await;
+    let id = w["id"].as_str().unwrap();
+    assert!(h
+        .get(&format!("/widget/{id}"))
+        .await
+        .text()
+        .contains("html lang=en"));
+    h.put(&format!("/admin/widgets/{id}"))
+        .authorization_bearer(&owner)
+        .json(&json!({ "name": "W", "mode": "counts", "lang": "it" }))
+        .await
+        .assert_status_ok();
+    assert!(h
+        .get(&format!("/widget/{id}"))
+        .await
+        .text()
+        .contains("html lang=it"));
 }

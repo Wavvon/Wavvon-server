@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 39;
+pub const SCHEMA_VERSION: i32 = 40;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -807,6 +807,48 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
         // history gets the earliest date its own rows attest; an empty one
         // (a fresh install runs every step) gets now.
         39 => record_created_at(&mut *conn).await?,
+        // Saved widgets replace the one hub-wide widget setting. A hub whose
+        // widget was on keeps it as one widget named "Widget", with defaults
+        // for what the old widget could not say.
+        40 => {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS widgets (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    show_banner BOOLEAN NOT NULL DEFAULT FALSE,
+                    avatars BOOLEAN NOT NULL DEFAULT FALSE,
+                    max_names INTEGER NOT NULL DEFAULT 10,
+                    voice_rooms TEXT[],
+                    invite_code TEXT,
+                    button_label TEXT,
+                    accent TEXT,
+                    theme TEXT NOT NULL DEFAULT 'light',
+                    lang TEXT NOT NULL DEFAULT 'en',
+                    width INTEGER NOT NULL DEFAULT 320,
+                    height INTEGER NOT NULL DEFAULT 240,
+                    created_at BIGINT NOT NULL,
+                    updated_at BIGINT NOT NULL
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "INSERT INTO widgets (id, name, mode, invite_code, created_at, updated_at)
+                 SELECT SUBSTR(MD5(RANDOM()::TEXT), 1, 10), 'Widget', m.value,
+                        (SELECT NULLIF(value, '') FROM hub_settings WHERE key = 'widget_invite_code'),
+                        EXTRACT(EPOCH FROM now())::BIGINT, EXTRACT(EPOCH FROM now())::BIGINT
+                 FROM hub_settings m
+                 WHERE m.key = 'widget_mode' AND m.value IN ('counts', 'names', 'voice')",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "DELETE FROM hub_settings WHERE key IN ('widget_mode', 'widget_invite_code')",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
         _ => unreachable!("no schema step {version}"),
     }
     Ok(())
