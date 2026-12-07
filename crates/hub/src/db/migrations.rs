@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 40;
+pub const SCHEMA_VERSION: i32 = 41;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -849,10 +849,86 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             .execute(&mut *conn)
             .await?;
         }
+        // Hub themes become a collection with one in use. A hub's single
+        // theme becomes the first entry, in use, named from its manifest;
+        // the old single-row table goes.
+        41 => {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS hub_themes (
+                    id           TEXT PRIMARY KEY,
+                    seq          BIGSERIAL,
+                    name         TEXT NOT NULL,
+                    sha256       TEXT NOT NULL,
+                    package      BYTEA NOT NULL,
+                    preview      BYTEA,
+                    preview_mime TEXT,
+                    in_use       BOOLEAN NOT NULL DEFAULT FALSE,
+                    uploaded_by  TEXT NOT NULL,
+                    uploaded_at  BIGINT NOT NULL,
+                    updated_at   BIGINT NOT NULL
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "CREATE UNIQUE INDEX IF NOT EXISTS hub_themes_one_in_use
+                 ON hub_themes (in_use) WHERE in_use",
+            )
+            .execute(&mut *conn)
+            .await?;
+            // A database rewound past this step by a test may no longer have it.
+            let has_old: bool = sqlx::query_scalar("SELECT to_regclass('hub_theme') IS NOT NULL")
+                .fetch_one(&mut *conn)
+                .await?;
+            let old: Option<OldThemeRow> = if has_old {
+                sqlx::query_as(
+                    "SELECT package, sha256, preview, preview_mime, uploaded_by, uploaded_at
+                     FROM hub_theme WHERE id = TRUE",
+                )
+                .fetch_optional(&mut *conn)
+                .await?
+            } else {
+                None
+            };
+            if let Some((package, sha256, preview, preview_mime, uploaded_by, uploaded_at)) = old {
+                let name = crate::theme_package::validate(&package)
+                    .map(|c| c.name)
+                    .unwrap_or_else(|_| "Hub theme".to_string());
+                sqlx::query(
+                    "INSERT INTO hub_themes
+                       (id, name, sha256, package, preview, preview_mime, in_use,
+                        uploaded_by, uploaded_at, updated_at)
+                     VALUES (SUBSTR(MD5(RANDOM()::TEXT), 1, 10), $1, $2, $3, $4, $5, TRUE, $6, $7, $7)",
+                )
+                .bind(name)
+                .bind(sha256)
+                .bind(package)
+                .bind(preview)
+                .bind(preview_mime)
+                .bind(uploaded_by)
+                .bind(uploaded_at)
+                .execute(&mut *conn)
+                .await?;
+            }
+            sqlx::query("DROP TABLE IF EXISTS hub_theme")
+                .execute(&mut *conn)
+                .await?;
+        }
         _ => unreachable!("no schema step {version}"),
     }
     Ok(())
 }
+
+/// The single-row `hub_theme` as step 41 reads it: package, sha256, preview,
+/// preview mime, uploader, upload time.
+type OldThemeRow = (
+    Vec<u8>,
+    String,
+    Option<Vec<u8>>,
+    Option<String>,
+    String,
+    i64,
+);
 
 /// Writes `hub_settings.created_at` (unix seconds) unless it is already there.
 /// The value is the earliest positive timestamp among users, channels, roles,

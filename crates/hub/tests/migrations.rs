@@ -682,3 +682,100 @@ async fn step_40_creates_no_widget_when_the_old_one_was_off() {
             .unwrap();
     assert_eq!(left, 0);
 }
+
+async fn restore_single_theme_table(pool: &sqlx::PgPool, package: &[u8], preview: Option<&[u8]>) {
+    for sql in [
+        "DROP TABLE hub_themes",
+        "CREATE TABLE hub_theme (
+            id           BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id),
+            sha256       TEXT NOT NULL,
+            package      BYTEA NOT NULL,
+            preview      BYTEA,
+            preview_mime TEXT,
+            uploaded_by  TEXT NOT NULL,
+            uploaded_at  BIGINT NOT NULL
+        )",
+        "UPDATE schema_version SET version = 40",
+    ] {
+        sqlx::query(sql).execute(pool).await.unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO hub_theme (id, sha256, package, preview, preview_mime, uploaded_by, uploaded_at)
+         VALUES (TRUE, 'abc123', $1, $2, 'image/png', 'owner-key', 1700000000)",
+    )
+    .bind(package)
+    .bind(preview)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn step_41_turns_the_single_hub_theme_into_the_first_one_in_use() {
+    use std::io::Write;
+    let manifest = r##"{"format":"wavvon.theme","version":1,"name":"Sakura","colors":{"dark":{"--accent":"#ff8fb1"}}}"##;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    w.start_file("theme.json", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    w.write_all(manifest.as_bytes()).unwrap();
+    let package = w.finish().unwrap().into_inner();
+
+    let (pool, _guard) = common::create_test_db().await;
+    restore_single_theme_table(&pool, &package, Some(b"png")).await;
+    db::migrations::run(&pool).await.unwrap();
+
+    let (name, sha, in_use, uploaded, updated, has_preview): (
+        String,
+        String,
+        bool,
+        i64,
+        i64,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT name, sha256, in_use, uploaded_at, updated_at, preview IS NOT NULL FROM hub_themes",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(name, "Sakura");
+    assert_eq!(sha, "abc123");
+    assert!(in_use && has_preview);
+    assert_eq!((uploaded, updated), (1700000000, 1700000000));
+    let old: Option<String> = sqlx::query_scalar("SELECT to_regclass('hub_theme')::TEXT")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(old.is_none(), "the single-row table is dropped");
+    db::migrations::run(&pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn step_41_keeps_an_unreadable_theme_under_a_fallback_name() {
+    let (pool, _guard) = common::create_test_db().await;
+    restore_single_theme_table(&pool, b"not a zip", None).await;
+    db::migrations::run(&pool).await.unwrap();
+    let (name, in_use): (String, bool) = sqlx::query_as("SELECT name, in_use FROM hub_themes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!((name.as_str(), in_use), ("Hub theme", true));
+}
+
+#[tokio::test]
+async fn at_most_one_hub_theme_is_in_use() {
+    let (pool, _guard) = common::create_test_db().await;
+    let insert = |id: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO hub_themes (id, name, sha256, package, in_use, uploaded_by, uploaded_at, updated_at)
+                 VALUES ($1, 'T', 'h', 'x', TRUE, 'k', 1, 1)",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+        }
+    };
+    insert("a").await.unwrap();
+    assert!(insert("b").await.is_err());
+}

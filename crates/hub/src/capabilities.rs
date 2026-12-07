@@ -183,15 +183,21 @@ pub const CAPABILITIES: &[&str] = &[
     // returns an `emoji` map, `/info` serves `self_tag_emoji`. The tag strings
     // and every search are unchanged.
     "hub.tagemoji",
-    // The hub crest (hub-crest.md): `GET /crest`, `GET /crest/{pubkey}`,
-    // `PUT`/`DELETE /hub/theme` take a `.wavvontheme` package (themes.md §4),
-    // `GET /hub/theme/{sha256}` serves it with immutable caching, and `/info`
-    // carries `theme { sha256, has_preview }` while one is set. Gated so a
-    // client offers the upload, and fetches a theme, only where both exist.
+    // The hub crest (hub-crest.md): `GET /crest`, `GET /crest/{pubkey}`.
+    // `GET /hub/theme/{sha256}` serves the hub's theme in use (a
+    // `.wavvontheme` package, themes.md §4) with immutable caching, and `/info`
+    // carries `theme { sha256, has_preview }` while one is in use. The routes
+    // that set a theme are `hub.themes`; this string still advertises the
+    // public read, so a client fetches a theme only where it exists.
     "hub.theme",
-    // `/info`'s `theme` (and `PUT /hub/theme`'s answer) carries `uploaded_at`,
-    // RFC 3339. Gated so a client shows the upload date only where it exists.
+    // `/info`'s `theme` carries `uploaded_at` (RFC 3339; when the package in
+    // use was last uploaded). Gated so a client shows the upload date only
+    // where it exists.
     "hub.theme.uploadedat",
+    // Saved hub themes, one in use (Wavvon-server#561): `/hub/themes` (list,
+    // create), `/hub/themes/{id}` (replace, delete), `/hub/themes/{id}/use`
+    // and `/hub/themes/{id}/package`. Replaces `PUT`/`DELETE /hub/theme`.
+    "hub.themes",
     // `widget_hidden` on `/me`: a member's opt-out of the public online
     // widget. The hub-wide widget routes this string once named are gone
     // (replaced by `hub.widgets`); the spelling stays because it is still

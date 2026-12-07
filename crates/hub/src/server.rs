@@ -230,10 +230,24 @@ pub fn create_router_full(
                 .delete(routes::hub_icons::delete_icon),
         )
         .route(
-            "/hub/theme",
-            axum::routing::put(routes::hub_theme::put_theme)
+            "/hub/themes",
+            get(routes::hub_theme::list_themes)
+                .post(routes::hub_theme::create_theme)
+                .layer(DefaultBodyLimit::max(routes::hub_theme::BODY_LIMIT)),
+        )
+        .route(
+            "/hub/themes/{id}",
+            axum::routing::put(routes::hub_theme::replace_theme)
                 .delete(routes::hub_theme::delete_theme)
                 .layer(DefaultBodyLimit::max(routes::hub_theme::BODY_LIMIT)),
+        )
+        .route(
+            "/hub/themes/{id}/use",
+            axum::routing::put(routes::hub_theme::use_theme),
+        )
+        .route(
+            "/hub/themes/{id}/package",
+            get(routes::hub_theme::get_package),
         )
         .route("/hub/theme/{sha256}", get(routes::hub_theme::get_theme))
         .route(
