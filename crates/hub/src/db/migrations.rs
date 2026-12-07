@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 38;
+pub const SCHEMA_VERSION: i32 = 39;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -803,8 +803,36 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                 .execute(&mut *conn)
                 .await?;
         }
+        // The hub card shows when the hub was created. A hub that already has
+        // history gets the earliest date its own rows attest; an empty one
+        // (a fresh install runs every step) gets now.
+        39 => record_created_at(&mut *conn).await?,
         _ => unreachable!("no schema step {version}"),
     }
+    Ok(())
+}
+
+/// Writes `hub_settings.created_at` (unix seconds) unless it is already there.
+/// The value is the earliest positive timestamp among users, channels, roles,
+/// invites and messages (messages are stored in milliseconds), or now when
+/// none exists, so an old hub does not claim to be new.
+pub async fn record_created_at(conn: &mut PgConnection) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO hub_settings (key, value)
+         SELECT 'created_at', COALESCE(
+             (SELECT MIN(t)::BIGINT FROM (
+                 SELECT MIN(first_seen_at) AS t FROM users WHERE first_seen_at > 0
+                 UNION ALL SELECT MIN(created_at) FROM channels WHERE created_at > 0
+                 UNION ALL SELECT MIN(created_at) FROM roles WHERE created_at > 0
+                 UNION ALL SELECT MIN(created_at) FROM invites WHERE created_at > 0
+                 UNION ALL SELECT MIN(created_at) / 1000 FROM messages WHERE created_at > 0
+             ) AS earliest),
+             EXTRACT(EPOCH FROM now())::BIGINT
+         )::TEXT
+         ON CONFLICT (key) DO NOTHING",
+    )
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
