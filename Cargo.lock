@@ -5598,6 +5598,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "unicode-segmentation",
  "url",
  "uuid",
  "wavvon-hub-env",

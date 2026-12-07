@@ -155,6 +155,10 @@ pub const CAPABILITIES: &[&str] = &[
     // for the hub card. Omitted when unknown, so a client shows the date only
     // where the field can be present.
     "hub.createdat",
+    // An optional emoji per self-tag: `PATCH /admin/settings/tags` takes and
+    // returns an `emoji` map, `/info` serves `self_tag_emoji`. The tag strings
+    // and every search are unchanged.
+    "hub.tagemoji",
     // The hub crest (hub-crest.md): `GET /crest`, `GET /crest/{pubkey}`,
     // `PUT /admin/crest`, `/admin/crest/policy`, `PATCH /me` takes
     // `crest_hub_url`, members carry `crest` in `/users` and profiles, and
