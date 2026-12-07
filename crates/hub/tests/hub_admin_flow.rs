@@ -146,6 +146,23 @@ async fn welcome_banner_settings_are_gone() {
     assert!(info.get("welcome_invite_url").is_none());
 }
 
+#[tokio::test]
+async fn farewell_setting_is_gone() {
+    let server = common::setup().await;
+    let owner = Identity::generate();
+    let token = common::authenticate(&server, &owner).await;
+
+    server
+        .patch("/hub")
+        .authorization_bearer(&token)
+        .json(&json!({ "farewell_label": "Sorry to see you go." }))
+        .await
+        .assert_status_ok();
+
+    let info: serde_json::Value = server.get("/info").await.json();
+    assert!(info.get("farewell_label").is_none());
+}
+
 // ---------------------------------------------------------------------------
 // Per-message attachment cap — an operator-settable limit
 // ---------------------------------------------------------------------------
@@ -221,80 +238,6 @@ async fn attachment_cap_rejects_values_outside_the_bounds() {
 // Farewell label — shown by a client when someone removes this hub from their
 // device (decisions.md, "Leave hub does not leave").
 
-#[tokio::test]
-async fn farewell_label_absent_by_default() {
-    let server = common::setup().await;
-    let owner = Identity::generate();
-    common::authenticate(&server, &owner).await;
-
-    let info: serde_json::Value = server.get("/info").await.json();
-    assert!(
-        info.get("farewell_label").is_none(),
-        "farewell_label should be absent when unset, not an empty string"
-    );
-}
-
-#[tokio::test]
-async fn farewell_label_round_trips_and_is_cleared_by_an_empty_string() {
-    let server = common::setup().await;
-    let owner = Identity::generate();
-    let token = common::authenticate(&server, &owner).await;
-
-    server
-        .patch("/hub")
-        .authorization_bearer(&token)
-        .json(&json!({ "farewell_label": "Sorry to see you go. The door stays open." }))
-        .await
-        .assert_status_ok();
-
-    let info: serde_json::Value = server.get("/info").await.json();
-    assert_eq!(
-        info["farewell_label"],
-        "Sorry to see you go. The door stays open."
-    );
-
-    server
-        .patch("/hub")
-        .authorization_bearer(&token)
-        .json(&json!({ "farewell_label": "" }))
-        .await
-        .assert_status_ok();
-
-    let info: serde_json::Value = server.get("/info").await.json();
-    assert!(
-        info.get("farewell_label").is_none(),
-        "an empty string clears the setting rather than serving an empty one"
-    );
-}
-
-#[tokio::test]
-async fn farewell_label_is_length_capped() {
-    let server = common::setup().await;
-    let owner = Identity::generate();
-    let token = common::authenticate(&server, &owner).await;
-
-    // Multi-byte on purpose: the cap counts characters, and a byte-length
-    // check would refuse a legitimate message in most of the languages the
-    // client ships.
-    server
-        .patch("/hub")
-        .authorization_bearer(&token)
-        .json(&json!({ "farewell_label": "é".repeat(280) }))
-        .await
-        .assert_status_ok();
-
-    server
-        .patch("/hub")
-        .authorization_bearer(&token)
-        .json(&json!({ "farewell_label": "é".repeat(281) }))
-        .await
-        .assert_status_bad_request();
-}
-
-/// The audit log reads newest first and pages backwards: a log viewer opens on
-/// what just happened, and "Load older" walks into the past
-/// (Wavvon-server#189). It used to page forwards from seq 0, so a hub with any
-/// history opened on its very first actions.
 #[tokio::test]
 async fn audit_log_reads_newest_first_and_pages_backwards() {
     let (server, token) = common::setup_with_owner().await;

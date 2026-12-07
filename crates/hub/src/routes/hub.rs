@@ -54,18 +54,6 @@ pub async fn update_hub(
     if let Some(d) = req.max_channel_depth {
         upsert_setting(&state.db, "max_channel_depth", &d.to_string()).await?;
     }
-    // A sentence or two rather than a byline, and capped: it renders inside a dialog, and an operator
-    // with a wall of text at the moment someone is leaving is the abuse this
-    // bound exists for.
-    if let Some(label) = req.farewell_label.as_deref() {
-        if label.chars().count() > 280 {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "farewell_label must be at most 280 characters".to_string(),
-            ));
-        }
-        upsert_setting(&state.db, "farewell_label", label).await?;
-    }
     if let Some(role_id) = req.default_invite_role_id.as_deref() {
         if role_id.is_empty() {
             // Empty string clears the setting, matching the convention used
@@ -878,10 +866,6 @@ pub struct UpdateHubRequest {
     pub min_security_level: Option<u32>,
     #[serde(default)]
     pub max_channel_depth: Option<u32>,
-    /// Farewell shown when someone removes this hub from their device. Plain
-    /// text, max 280 chars. Empty string clears the setting.
-    #[serde(default)]
-    pub farewell_label: Option<String>,
     /// Languages spoken on the hub, at most 5 codes such as "it" or "pt-BR".
     #[serde(default)]
     pub spoken_languages: Option<Vec<String>>,
