@@ -21,7 +21,7 @@ This repository is the entire backend: the hub server plus the optional
 fleet tooling (farm controller, server agent) and the canonical identity
 crate.
 
-![A community served by a single hub binary - unified channels, voice, presence](https://raw.githubusercontent.com/Wavvon/Wavvon-docs/main/assets/screenshot-channel.png)
+![A tour of Wavvon on a single hub binary: live chat with reactions and events, joining a voice room, switching between hubs, and restyling the whole app in the theme editor](https://raw.githubusercontent.com/Wavvon/Wavvon-docs/main/assets/tour.gif)
 
 ## Highlights
 
