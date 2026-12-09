@@ -44,7 +44,7 @@ pub fn http_listener(ip: IpAddr, port: u16) -> std::io::Result<TcpListener> {
 
 /// Open connections beyond this are closed on accept. WebSockets count, so it
 /// bounds sockets per hub, not requests.
-// ponytail: fixed cap; make it a setting when a hub outgrows it.
+// Fixed cap; make it a setting when a hub outgrows it.
 pub const MAX_CONNECTIONS: usize = 10_000;
 
 /// How long a client may take to send a request's headers, including the wait

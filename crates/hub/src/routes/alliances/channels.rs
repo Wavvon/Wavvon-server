@@ -855,9 +855,8 @@ pub async fn post_alliance_forum_reply(
 }
 
 /// React to a post in an alliance-shared forum channel. Same local-vs-proxy
-/// split as [`post_alliance_forum_post`]. Reply reactions are not yet
-/// federated (ponytail: add a matching proxy if allied reply-reaction
-/// federation is needed -- post reactions cover the primary use case).
+/// split as [`post_alliance_forum_post`]. Removing a reaction and reacting
+/// to a reply are not federated yet (#565).
 pub async fn react_alliance_forum(
     State(state): State<Arc<AppState>>,
     user: AuthUser,

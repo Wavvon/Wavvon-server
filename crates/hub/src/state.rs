@@ -253,7 +253,7 @@ impl RateLimiters {
                 return Some((window - elapsed).as_secs_f64().ceil() as u64);
             }
         }
-        // ponytail: past 10k entries drop anything older than a day (assumed
+        // Past 10k entries drop anything older than a day (assumed
         // ceiling on a sane cooldown); store the window per entry to be exact.
         if map.len() > 10_000 {
             map.retain(|_, t| now.duration_since(*t) < std::time::Duration::from_secs(86_400));
@@ -548,7 +548,7 @@ pub struct AppState {
     /// an unattended pusher usually does not. A program that does hold one
     /// is bounded by the same channel permission as everyone else.
     ///
-    /// ponytail: coarse hub-wide counter, not per-channel. Upgrade to a
+    /// Coarse hub-wide counter, not per-channel. Upgrade to a
     /// finer-grained budget if one cap proves too blunt.
     pub http_video_stream_budget: usize,
 

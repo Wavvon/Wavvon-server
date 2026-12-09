@@ -399,7 +399,7 @@ pub async fn ingest(
 
     match t.pack_id {
         Some(pack) => check_pack_room(db, &s, pack, size).await?,
-        // ponytail: concurrent ingests can each see room and overshoot the
+        // Concurrent ingests can each see room and overshoot the
         // copies cap briefly; the next ingest evicts back under it.
         None => make_room(db, s.stickers_copies_cap_bytes as i64, size, "").await?,
     }
