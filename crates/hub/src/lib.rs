@@ -41,7 +41,7 @@ pub mod webm_replay;
 
 /// Whether `ip` is in Cloudflare's published proxy ranges: a record proxied
 /// there passes HTTP and WebSockets but drops the UDP voice runs on.
-// ponytail: Cloudflare's list as published (cloudflare.com/ips); it changes
+// Cloudflare's list as published (cloudflare.com/ips); it changes
 // rarely, and a stale entry costs one missed --doctor warning.
 pub fn udp_dropping_proxy(ip: std::net::IpAddr) -> bool {
     const V4: &[(u32, u8)] = &[

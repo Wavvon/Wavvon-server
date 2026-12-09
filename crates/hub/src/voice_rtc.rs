@@ -117,7 +117,7 @@ pub async fn start(
     } else {
         public_ips
     };
-    // ponytail: IPv4 only, one socket. Add a second socket on `[::]` when a
+    // IPv4 only, one socket. Add a second socket on `[::]` when a
     // hub needs IPv6 voice.
     let mut candidates: Vec<SocketAddr> = ips
         .into_iter()
@@ -190,7 +190,7 @@ async fn run(
             received = socket.recv_from(&mut buf) => {
                 let Ok((n, source)) = received else { continue };
                 let Ok(contents) = buf[..n].try_into() else { continue };
-                // ponytail: the first candidate stands in for the local
+                // The first candidate stands in for the local
                 // address the datagram hit; exact with one public address.
                 let Some(&destination) = candidates.first() else { continue };
                 let input = Input::Receive(
