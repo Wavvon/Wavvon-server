@@ -112,15 +112,28 @@ pub struct PushPayload {
     pub conversation_id: Option<String>,
 }
 
-/// After a channel message is stored: push to members it mentions (`@name`
-/// or their public key) and to the author of the message it replies to.
-pub fn notify_channel_message(
-    state: Arc<AppState>,
-    channel_id: String,
-    sender: String,
-    content: String,
-    reply_to_sender: Option<String>,
-) {
+/// What `notify_channel_message` needs of a stored message.
+pub struct StoredMessage {
+    pub channel_id: String,
+    pub message_id: String,
+    pub created_at: i64,
+    pub sender: String,
+    pub content: String,
+    pub reply_to_sender: Option<String>,
+}
+
+/// After a channel message is stored: for members it mentions (`@name` or
+/// their public key) and the author of the message it replies to, record a
+/// notification in their inbox and push to them.
+pub fn notify_channel_message(state: Arc<AppState>, msg: StoredMessage) {
+    let StoredMessage {
+        channel_id,
+        message_id,
+        created_at,
+        sender,
+        content,
+        reply_to_sender,
+    } = msg;
     tokio::spawn(async move {
         let (names, keys) = mention_tokens(&content);
         let mentioned: Vec<String> = if names.is_empty() && keys.is_empty() {
@@ -154,6 +167,16 @@ pub fn notify_channel_message(
             if !readable {
                 continue;
             }
+            crate::routes::notifications::record(
+                &state.db,
+                &pk,
+                kind,
+                &channel_id,
+                &message_id,
+                &sender,
+                created_at,
+            )
+            .await;
             let payload = PushPayload {
                 hub: state.hub_identity.public_key_hex(),
                 kind,

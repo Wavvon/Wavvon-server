@@ -269,6 +269,11 @@ pub const CAPABILITIES: &[&str] = &[
     // Without it a client must not show those columns, or read an empty
     // staff log as nothing having happened.
     "moderation.pages",
+    // `GET /notifications` lists the member's mentions and replies on this hub,
+    // read once the channel's read marker passes them, and `GET
+    // /channels/unread` carries `mention_count`. A client shows a red number
+    // on a hub tab and the Activity list only where this is present.
+    "notifications.inbox",
     // The permission catalogue is served by the hub and no longer copied into
     // each client: GET /permissions lists every id with its scope, and
     // GET /users/{pubkey}/permissions/why explains one answer. A client that

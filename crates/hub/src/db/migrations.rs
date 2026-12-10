@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 42;
+pub const SCHEMA_VERSION: i32 = 43;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -932,6 +932,31 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                 .execute(&mut *conn)
                 .await?;
             }
+        }
+        // The notifications inbox: a member's mentions and replies, kept so a
+        // client that was closed still learns of them. They go with their
+        // message and their channel; `id` is the paging key.
+        43 => {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS notifications (
+                    id         BIGSERIAL PRIMARY KEY,
+                    recipient  TEXT NOT NULL,
+                    kind       TEXT NOT NULL,
+                    channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                    sender     TEXT NOT NULL,
+                    created_at BIGINT NOT NULL,
+                    UNIQUE (recipient, message_id)
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_notifications_recipient
+                 ON notifications (recipient, id DESC)",
+            )
+            .execute(&mut *conn)
+            .await?;
         }
         _ => unreachable!("no schema step {version}"),
     }
