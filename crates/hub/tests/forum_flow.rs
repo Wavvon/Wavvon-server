@@ -1201,6 +1201,44 @@ async fn alliance_forum_proxied_reply_carries_author_hub() {
     );
 }
 
+/// A member of the allied hub has no `users` row on the owning hub, and their
+/// reaction must still land there (#570: it was a foreign-key 500).
+#[tokio::test]
+async fn alliance_forum_visitor_reaction_lands_on_owning_hub() {
+    let s = setup_forum_alliance(None).await;
+
+    let resp = s
+        .client
+        .post(format!(
+            "{}/alliances/{}/channels/{}/posts/{}/reactions",
+            s.hub_a_url, s.alliance_id, s.channel_id, s.post_id
+        ))
+        .bearer_auth(&s.token_a)
+        .json(&json!({ "emoji": "👍" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+
+    let detail: Value = s
+        .client
+        .get(format!(
+            "{}/channels/{}/posts/{}",
+            s.hub_b_url, s.channel_id, s.post_id
+        ))
+        .bearer_auth(&s.token_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reactions = detail["reactions"].as_array().unwrap();
+    assert_eq!(reactions.len(), 1, "{detail}");
+    assert_eq!(reactions[0]["emoji"].as_str(), Some("👍"));
+    assert_eq!(reactions[0]["count"].as_i64(), Some(1));
+}
+
 /// An alliance that may not write rejects every federated write, including
 /// replies.
 #[tokio::test]
