@@ -1201,6 +1201,117 @@ async fn alliance_forum_proxied_reply_carries_author_hub() {
     );
 }
 
+/// A member of the allied hub has no `users` row on the owning hub, and their
+/// reactions must still land there (#570: it was a foreign-key 500). They can
+/// also take a post reaction back and react to a reply (#565), and no other
+/// hub can remove what they placed.
+#[tokio::test]
+async fn alliance_forum_visitor_reactions_round_trip_on_owning_hub() {
+    let s = setup_forum_alliance(None).await;
+    let proxy = format!(
+        "{}/alliances/{}/channels/{}/posts/{}",
+        s.hub_a_url, s.alliance_id, s.channel_id, s.post_id
+    );
+    let detail = || async {
+        s.client
+            .get(format!(
+                "{}/channels/{}/posts/{}",
+                s.hub_b_url, s.channel_id, s.post_id
+            ))
+            .bearer_auth(&s.token_b)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+
+    let reply: Value = s
+        .client
+        .post(format!("{proxy}/replies"))
+        .bearer_auth(&s.token_a)
+        .json(&json!({ "body": "a reply to react to" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reply_id = reply["id"].as_str().unwrap().to_string();
+
+    for url in [
+        format!("{proxy}/reactions"),
+        format!("{proxy}/replies/{reply_id}/reactions"),
+    ] {
+        let resp = s
+            .client
+            .post(url)
+            .bearer_auth(&s.token_a)
+            .json(&json!({ "emoji": "👍" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+    }
+    let d = detail().await;
+    assert_eq!(d["reactions"][0]["emoji"].as_str(), Some("👍"), "{d}");
+    assert_eq!(d["reactions"][0]["count"].as_i64(), Some(1), "{d}");
+    assert_eq!(
+        d["replies"][0]["reactions"][0]["count"].as_i64(),
+        Some(1),
+        "{d}"
+    );
+
+    // A hub outside the alliance cannot take them back.
+    let visitor = reply["author_pubkey"].as_str().unwrap().to_string();
+    let stranger = FederationClient::new();
+    let stranger_token = stranger
+        .authenticate(&s.hub_b_url, &Identity::generate())
+        .await
+        .unwrap();
+    let resp = stranger
+        .forum_reaction(
+            &s.hub_b_url,
+            &stranger_token,
+            &wavvon_hub::federation::client::Vouch {
+                alliance_id: &s.alliance_id,
+                roles: &[],
+            },
+            &s.channel_id,
+            &s.post_id,
+            None,
+            &visitor,
+            "👍",
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!resp.status().is_success(), "{}", resp.status());
+    assert_eq!(detail().await["reactions"][0]["count"].as_i64(), Some(1));
+
+    for url in [
+        format!("{proxy}/reactions/👍"),
+        format!("{proxy}/replies/{reply_id}/reactions/👍"),
+    ] {
+        let resp = s
+            .client
+            .delete(url)
+            .bearer_auth(&s.token_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 204, "{}", resp.text().await.unwrap());
+    }
+    let d = detail().await;
+    assert_eq!(d["reactions"].as_array().map(Vec::len), Some(0), "{d}");
+    assert_eq!(
+        d["replies"][0]["reactions"].as_array().map(Vec::len),
+        Some(0),
+        "{d}"
+    );
+}
+
 /// An alliance that may not write rejects every federated write, including
 /// replies.
 #[tokio::test]
@@ -1615,7 +1726,7 @@ async fn a_peer_cannot_react_as_a_member_of_the_owning_hub() {
         .await
         .unwrap();
     let resp = fed
-        .add_forum_post_reaction(
+        .forum_reaction(
             &s.hub_b_url,
             &token,
             &wavvon_hub::federation::client::Vouch {
@@ -1624,8 +1735,10 @@ async fn a_peer_cannot_react_as_a_member_of_the_owning_hub() {
             },
             &s.channel_id,
             &s.post_id,
+            None,
             &local_member,
             "👍",
+            true,
         )
         .await
         .unwrap();

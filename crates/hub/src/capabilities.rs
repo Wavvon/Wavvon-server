@@ -48,6 +48,11 @@ pub const CAPABILITIES: &[&str] = &[
     // filed no application: the reason is read at `GET /application/status`.
     // Older hubs answer 404, so a client offers the button only here.
     "admission.rejectany",
+    // In a forum an alliance shares, a member of an allied hub can take a
+    // post reaction back and add or remove one on a reply, not only add one
+    // to a post. Gated so a client does not offer controls an older hub
+    // answers 404/405 to.
+    "alliance.forumreactions",
     // `GET /alliances/{id}/people` lists the members of one allied hub who
     // opted in (`PATCH /me` `findable_by_allies`) under an alliance whose
     // manager allowed it (`PUT /alliances/{id}/people-visibility`). Gated so a

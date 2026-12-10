@@ -795,6 +795,18 @@ pub fn create_router_full(
             post(routes::alliances::react_alliance_forum),
         )
         .route(
+            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/reactions/{emoji}",
+            delete(routes::alliances::unreact_alliance_forum),
+        )
+        .route(
+            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/replies/{reply_id}/reactions",
+            post(routes::alliances::react_alliance_forum_reply),
+        )
+        .route(
+            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/replies/{reply_id}/reactions/{emoji}",
+            delete(routes::alliances::unreact_alliance_forum_reply),
+        )
+        .route(
             "/federation/forum/channels/{channel_id}/posts",
             post(routes::posts::federated_create_post),
         )
@@ -813,6 +825,18 @@ pub fn create_router_full(
         .route(
             "/federation/forum/channels/{channel_id}/posts/{post_id}/reactions",
             post(routes::posts::federated_add_post_reaction),
+        )
+        .route(
+            "/federation/forum/channels/{channel_id}/posts/{post_id}/reactions/{emoji}",
+            delete(routes::posts::federated_remove_post_reaction),
+        )
+        .route(
+            "/federation/forum/channels/{channel_id}/posts/{post_id}/replies/{reply_id}/reactions",
+            post(routes::posts::federated_add_reply_reaction),
+        )
+        .route(
+            "/federation/forum/channels/{channel_id}/posts/{post_id}/replies/{reply_id}/reactions/{emoji}",
+            delete(routes::posts::federated_remove_reply_reaction),
         )
         .route(
             "/federation/alliance-member",

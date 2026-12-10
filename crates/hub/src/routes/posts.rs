@@ -1857,7 +1857,11 @@ pub async fn federated_create_reply(
     Ok((StatusCode::CREATED, Json(view)))
 }
 
-// ── POST /federation/forum/channels/:cid/posts/:pid/reactions ───────────────
+// ── Federated reactions: add/remove, on a post or a reply ──────────────────
+//
+// The ally asserts which of its members reacts. Adding is gated like any
+// federated write; a removal touches only a row this same peer placed for
+// that same member (`author_hub`), so one ally cannot take back another's.
 
 pub async fn federated_add_post_reaction(
     State(state): State<Arc<AppState>>,
@@ -1866,24 +1870,116 @@ pub async fn federated_add_post_reaction(
     Path((channel_id, post_id)): Path<(String, String)>,
     Json(req): Json<FederatedReactionRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    require_forum_channel(&state.db, &channel_id).await?;
+    federated_react(
+        &state,
+        &peer,
+        &headers,
+        &channel_id,
+        &post_id,
+        None,
+        &req.author_pubkey,
+        &req.emoji,
+        true,
+    )
+    .await
+}
 
-    federated_visitor_permissions(&state, &peer, &headers, &channel_id)
-        .await?
-        .require(permissions::MESSAGES_SEND)?;
-    check_forum_federated_rate_limit(&state, &peer.public_key)?;
+pub async fn federated_remove_post_reaction(
+    State(state): State<Arc<AppState>>,
+    peer: PeerHub,
+    headers: HeaderMap,
+    Path((channel_id, post_id, emoji)): Path<(String, String, String)>,
+    Json(req): Json<FederatedRetractRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    federated_react(
+        &state,
+        &peer,
+        &headers,
+        &channel_id,
+        &post_id,
+        None,
+        &req.author_pubkey,
+        &emoji,
+        false,
+    )
+    .await
+}
 
-    let _ = require_post(&state.db, &channel_id, &post_id).await?;
+pub async fn federated_add_reply_reaction(
+    State(state): State<Arc<AppState>>,
+    peer: PeerHub,
+    headers: HeaderMap,
+    Path((channel_id, post_id, reply_id)): Path<(String, String, String)>,
+    Json(req): Json<FederatedReactionRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    federated_react(
+        &state,
+        &peer,
+        &headers,
+        &channel_id,
+        &post_id,
+        Some(&reply_id),
+        &req.author_pubkey,
+        &req.emoji,
+        true,
+    )
+    .await
+}
 
-    let author_pubkey = req.author_pubkey.trim().to_string();
+pub async fn federated_remove_reply_reaction(
+    State(state): State<Arc<AppState>>,
+    peer: PeerHub,
+    headers: HeaderMap,
+    Path((channel_id, post_id, reply_id, emoji)): Path<(String, String, String, String)>,
+    Json(req): Json<FederatedRetractRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    federated_react(
+        &state,
+        &peer,
+        &headers,
+        &channel_id,
+        &post_id,
+        Some(&reply_id),
+        &req.author_pubkey,
+        &emoji,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn federated_react(
+    state: &Arc<AppState>,
+    peer: &PeerHub,
+    headers: &HeaderMap,
+    channel_id: &str,
+    post_id: &str,
+    reply_id: Option<&str>,
+    author_pubkey: &str,
+    emoji: &str,
+    add: bool,
+) -> Result<StatusCode, (StatusCode, String)> {
+    require_forum_channel(&state.db, channel_id).await?;
+    let perms = federated_visitor_permissions(state, peer, headers, channel_id).await?;
+    if add {
+        perms.require(permissions::MESSAGES_SEND)?;
+    }
+    check_forum_federated_rate_limit(state, &peer.public_key)?;
+
+    let _ = require_post(&state.db, channel_id, post_id).await?;
+    if let Some(reply_id) = reply_id {
+        let _ = require_reply(&state.db, post_id, reply_id).await?;
+    }
+
+    let author_pubkey = author_pubkey.trim();
     if author_pubkey.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             "author_pubkey_required".to_string(),
         ));
     }
-    refuse_local_author(&state, &author_pubkey).await?;
-    let emoji = req.emoji.trim();
+    refuse_local_author(state, author_pubkey).await?;
+    let emoji = emoji.trim();
     if emoji.is_empty() || emoji.chars().count() > 8 {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1891,30 +1987,61 @@ pub async fn federated_add_post_reaction(
         ));
     }
 
-    let now = unix_timestamp();
-    sqlx::query(
-        "INSERT INTO post_reactions (post_id, emoji, user_key, created_at)
-         VALUES ($1, $2, $3, $4) ON CONFLICT (post_id, emoji, user_key) DO NOTHING",
-    )
-    .bind(&post_id)
-    .bind(emoji)
-    .bind(&author_pubkey)
-    .bind(now)
-    .execute(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let (table, key) = match reply_id {
+        Some(_) => ("reply_reactions", "reply_id"),
+        None => ("post_reactions", "post_id"),
+    };
+    let target = reply_id.unwrap_or(post_id);
+    let sql = if add {
+        format!(
+            "INSERT INTO {table} ({key}, emoji, user_key, created_at, author_hub)
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT ({key}, emoji, user_key) DO NOTHING"
+        )
+    } else {
+        format!(
+            "DELETE FROM {table}
+             WHERE {key} = $1 AND emoji = $2 AND user_key = $3 AND author_hub = $4"
+        )
+    };
+    let query = if add {
+        sqlx::query(&sql)
+            .bind(target)
+            .bind(emoji)
+            .bind(author_pubkey)
+            .bind(unix_timestamp())
+            .bind(&peer.public_key)
+    } else {
+        sqlx::query(&sql)
+            .bind(target)
+            .bind(emoji)
+            .bind(author_pubkey)
+            .bind(&peer.public_key)
+    };
+    query
+        .execute(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    broadcast_forum_event(
-        &state,
-        &channel_id,
-        serde_json::json!({
+    let event = match reply_id {
+        Some(reply_id) => serde_json::json!({
+            "type": "reply_updated",
+            "channel_id": channel_id,
+            "post_id": post_id,
+            "reply_id": reply_id,
+        }),
+        None => serde_json::json!({
             "type": "post_updated",
             "channel_id": channel_id,
             "post_id": post_id,
         }),
-    );
+    };
+    broadcast_forum_event(state, channel_id, event);
 
-    Ok(StatusCode::CREATED)
+    Ok(if add {
+        StatusCode::CREATED
+    } else {
+        StatusCode::NO_CONTENT
+    })
 }
 
 // ── Federation: origin-hub retraction (forum.md §9 phase 3) ────────────────

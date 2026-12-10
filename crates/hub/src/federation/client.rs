@@ -378,30 +378,58 @@ impl FederationClient {
             .context("Invalid forum reply create response")
     }
 
-    /// Proxied post reaction, sibling of [`Self::create_forum_post`].
+    /// Adds (`add`) or removes a reaction on a post, or on one of its
+    /// replies, on the hub that owns the forum.
     #[allow(clippy::too_many_arguments)]
-    pub async fn add_forum_post_reaction(
+    pub async fn forum_reaction(
         &self,
         base_url: &str,
         token: &str,
         vouch: &Vouch<'_>,
         channel_id: &str,
         post_id: &str,
+        reply_id: Option<&str>,
         author_pubkey: &str,
         emoji: &str,
+        add: bool,
     ) -> Result<reqwest::Response> {
-        vouch
-            .apply(self.http.post(format!(
-                "{base_url}/federation/forum/channels/{channel_id}/posts/{post_id}/reactions"
-            )))
-            .bearer_auth(token)
-            .json(&serde_json::json!({
+        let mut url = reqwest::Url::parse(base_url).context("Invalid peer hub URL")?;
+        {
+            let mut path = url
+                .path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("Peer hub URL cannot carry a path"))?;
+            path.pop_if_empty().extend([
+                "federation",
+                "forum",
+                "channels",
+                channel_id,
+                "posts",
+                post_id,
+            ]);
+            if let Some(reply_id) = reply_id {
+                path.extend(["replies", reply_id]);
+            }
+            path.push("reactions");
+            if !add {
+                path.push(emoji);
+            }
+        }
+        let request = if add {
+            self.http.post(url).json(&serde_json::json!({
                 "author_pubkey": author_pubkey,
                 "emoji": emoji,
             }))
+        } else {
+            self.http
+                .delete(url)
+                .json(&serde_json::json!({ "author_pubkey": author_pubkey }))
+        };
+        vouch
+            .apply(request)
+            .bearer_auth(token)
             .send()
             .await
-            .context("Failed to add forum reaction on peer")
+            .context("Failed to relay forum reaction to peer")
     }
 
     /// Proxied post retraction (forum.md §9 "Origin-hub retraction"). Hits
