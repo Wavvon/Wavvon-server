@@ -1045,6 +1045,8 @@ pub(crate) async fn read_max_depth(db: &sqlx::PgPool) -> u32 {
 pub struct UnreadCount {
     pub channel_id: String,
     pub unread_count: i64,
+    /// Of those, the ones addressed to this member: mentions and replies.
+    pub mention_count: i64,
 }
 
 /// GET /channels/unread — returns [{channel_id, unread_count}] for every
@@ -1060,6 +1062,9 @@ pub async fn get_unread_counts(
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
+    let mentions = crate::routes::notifications::unread_counts(&state.db, &user.public_key)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     let mut result = Vec::with_capacity(channel_ids.len());
     for channel_id in channel_ids {
         // Look up last_read_at for this user/channel; default to 0 (never read).
@@ -1082,9 +1087,11 @@ pub async fn get_unread_counts(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
+        let mention_count = mentions.get(&channel_id).copied().unwrap_or(0);
         result.push(UnreadCount {
             channel_id,
             unread_count,
+            mention_count,
         });
     }
 

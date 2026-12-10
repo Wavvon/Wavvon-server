@@ -36,6 +36,7 @@ pub mod messages;
 pub mod metrics;
 pub mod moderation;
 pub mod moderation_models;
+pub mod notifications;
 pub mod paging;
 pub mod pairing;
 pub mod permission_catalogue;

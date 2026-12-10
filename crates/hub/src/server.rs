@@ -580,6 +580,10 @@ pub fn create_router_full(
         // ---- Unread counts (Feature 2) ----
         // Must be registered before /channels/{channel_id} to avoid "unread" being matched as a path param.
         .route("/channels/unread", get(routes::channels::get_unread_counts))
+        .route(
+            "/notifications",
+            get(routes::notifications::list_notifications),
+        )
         // ---- Web Push (push.rs) ----
         .route("/push/vapid-key", get(routes::push::get_vapid_key))
         .route(
