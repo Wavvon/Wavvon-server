@@ -855,58 +855,161 @@ pub async fn post_alliance_forum_reply(
 }
 
 /// React to a post in an alliance-shared forum channel. Same local-vs-proxy
-/// split as [`post_alliance_forum_post`]. Removing a reaction and reacting
-/// to a reply are not federated yet (#565).
+/// split as [`post_alliance_forum_post`], as are the three below: removing a
+/// post reaction, and adding or removing one on a reply.
 pub async fn react_alliance_forum(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     Path((alliance_id, channel_id, post_id)): Path<(String, String, String)>,
     Json(req): Json<ReactionRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    models::require_alliance_visibility(&state, &user.public_key, &alliance_id).await?;
-    let effective = effective_shared_channels(&state.db, &alliance_id)
+    let target = ForumReaction {
+        alliance_id,
+        channel_id,
+        post_id,
+        reply_id: None,
+        emoji: req.emoji,
+        add: true,
+    };
+    relay_forum_reaction(state, user, target).await
+}
+
+pub async fn unreact_alliance_forum(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path((alliance_id, channel_id, post_id, emoji)): Path<(String, String, String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let target = ForumReaction {
+        alliance_id,
+        channel_id,
+        post_id,
+        reply_id: None,
+        emoji,
+        add: false,
+    };
+    relay_forum_reaction(state, user, target).await
+}
+
+pub async fn react_alliance_forum_reply(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path((alliance_id, channel_id, post_id, reply_id)): Path<(String, String, String, String)>,
+    Json(req): Json<ReactionRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let target = ForumReaction {
+        alliance_id,
+        channel_id,
+        post_id,
+        reply_id: Some(reply_id),
+        emoji: req.emoji,
+        add: true,
+    };
+    relay_forum_reaction(state, user, target).await
+}
+
+pub async fn unreact_alliance_forum_reply(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path((alliance_id, channel_id, post_id, reply_id, emoji)): Path<(
+        String,
+        String,
+        String,
+        String,
+        String,
+    )>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let target = ForumReaction {
+        alliance_id,
+        channel_id,
+        post_id,
+        reply_id: Some(reply_id),
+        emoji,
+        add: false,
+    };
+    relay_forum_reaction(state, user, target).await
+}
+
+struct ForumReaction {
+    alliance_id: String,
+    channel_id: String,
+    post_id: String,
+    reply_id: Option<String>,
+    emoji: String,
+    add: bool,
+}
+
+async fn relay_forum_reaction(
+    state: Arc<AppState>,
+    user: AuthUser,
+    r: ForumReaction,
+) -> Result<StatusCode, (StatusCode, String)> {
+    use crate::routes::posts;
+
+    models::require_alliance_visibility(&state, &user.public_key, &r.alliance_id).await?;
+    let effective = effective_shared_channels(&state.db, &r.alliance_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    if effective.iter().any(|c| c.id == channel_id) {
-        return crate::routes::posts::add_post_reaction(
-            State(state),
-            user,
-            Path((channel_id, post_id)),
-            Json(req),
-        )
-        .await;
+    if effective.iter().any(|c| c.id == r.channel_id) {
+        let (cid, pid) = (r.channel_id, r.post_id);
+        let body = Json(ReactionRequest {
+            emoji: r.emoji.clone(),
+        });
+        return match (r.reply_id, r.add) {
+            (None, true) => {
+                posts::add_post_reaction(State(state), user, Path((cid, pid)), body).await
+            }
+            (None, false) => {
+                posts::remove_post_reaction(State(state), user, Path((cid, pid, r.emoji))).await
+            }
+            (Some(rid), true) => {
+                posts::add_reply_reaction(State(state), user, Path((cid, pid, rid)), body).await
+            }
+            (Some(rid), false) => {
+                posts::remove_reply_reaction(State(state), user, Path((cid, pid, rid, r.emoji)))
+                    .await
+            }
+        };
     }
 
     // The owning hub sees neither this hub's mutes nor its rate limits, so
-    // they are applied here, before the hop.
-    crate::routes::messages::require_may_post(&state, &user.public_key, &channel_id).await?;
-    let Some((member, token)) = owning_member(&state, &alliance_id, &channel_id).await? else {
+    // they are applied here, before the hop. Taking a reaction back is not
+    // posting, so a muted member may still do it.
+    if r.add {
+        crate::routes::messages::require_may_post(&state, &user.public_key, &r.channel_id).await?;
+    }
+    let Some((member, token)) = owning_member(&state, &r.alliance_id, &r.channel_id).await? else {
         return Err((
             StatusCode::NOT_FOUND,
             "Alliance channel not found on any member hub".to_string(),
         ));
     };
 
-    let roles = super::vouch_roles(&state.db, &alliance_id, &user.public_key).await?;
+    let roles = super::vouch_roles(&state.db, &r.alliance_id, &user.public_key).await?;
     let resp = state
         .federation_client
-        .add_forum_post_reaction(
+        .forum_reaction(
             &member.hub_url,
             &token,
             &Vouch {
-                alliance_id: &alliance_id,
+                alliance_id: &r.alliance_id,
                 roles: &roles,
             },
-            &channel_id,
-            &post_id,
+            &r.channel_id,
+            &r.post_id,
+            r.reply_id.as_deref(),
             &user.public_key,
-            &req.emoji,
+            &r.emoji,
+            r.add,
         )
         .await
-        .map_err(|e| relay_error(e, "Failed to add forum reaction on peer"))?;
+        .map_err(|e| relay_error(e, "Failed to relay forum reaction to peer"))?;
 
     if resp.status().is_success() {
-        Ok(StatusCode::CREATED)
+        Ok(if r.add {
+            StatusCode::CREATED
+        } else {
+            StatusCode::NO_CONTENT
+        })
     } else {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();

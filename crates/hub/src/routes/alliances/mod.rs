@@ -14,8 +14,9 @@ pub use channels::{
     delete_alliance_forum_post, delete_alliance_forum_reply, delete_alliance_message,
     get_alliance_channel_messages, get_alliance_forum_post, get_alliance_forum_posts,
     get_alliance_upload, list_shared_channels, post_alliance_channel_message,
-    post_alliance_forum_post, post_alliance_forum_reply, react_alliance_forum, share_channel,
-    unshare_channel,
+    post_alliance_forum_post, post_alliance_forum_reply, react_alliance_forum,
+    react_alliance_forum_reply, share_channel, unreact_alliance_forum,
+    unreact_alliance_forum_reply, unshare_channel,
 };
 pub use crud::{create_alliance, get_alliance, leave_alliance, list_alliances};
 pub use managers::{

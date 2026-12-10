@@ -916,11 +916,18 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
         }
         // An ally reacting in a forum this hub shares has no `users` row
         // here, so a reaction keyed to `users` could never be stored and the
-        // relay answered 500. Same shape as the visitor DH key.
+        // relay answered 500. Same shape as the visitor DH key. `author_hub`
+        // records which ally placed a reaction, so only that ally may take it
+        // back; NULL for a local member's.
         42 => {
             for table in ["post_reactions", "reply_reactions"] {
                 sqlx::query(&format!(
                     "ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {table}_user_key_fkey"
+                ))
+                .execute(&mut *conn)
+                .await?;
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS author_hub TEXT"
                 ))
                 .execute(&mut *conn)
                 .await?;
