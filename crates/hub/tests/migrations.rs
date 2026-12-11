@@ -367,18 +367,13 @@ async fn fresh_db_grants_everyone_defaults() {
 #[tokio::test]
 async fn step_7_drops_cleartext_attachments_of_encrypted_dms() {
     let (pool, _guard) = common::create_test_db().await;
-    for (id, enc, group) in [
-        ("enc", true, false),
-        ("grp", false, true),
-        ("plain", false, false),
-    ] {
+    for (id, enc) in [("enc", true), ("plain", false)] {
         sqlx::query(
-            "INSERT INTO dm_messages (id, conversation_id, sender, created_at, attachments, is_encrypted, is_group_encrypted)
-             VALUES ($1, 'c', 's', 0, '[{}]', $2, $3)",
+            "INSERT INTO dm_messages (id, conversation_id, sender, created_at, attachments, is_encrypted)
+             VALUES ($1, 'c', 's', 0, '[{}]', $2)",
         )
         .bind(id)
         .bind(enc)
-        .bind(group)
         .execute(&pool)
         .await
         .unwrap();
@@ -395,6 +390,46 @@ async fn step_7_drops_cleartext_attachments_of_encrypted_dms() {
             .await
             .unwrap();
     assert_eq!(kept, vec!["plain".to_string()]);
+}
+
+#[tokio::test]
+async fn step_45_deletes_group_conversations_and_keeps_direct_ones() {
+    let (pool, _guard) = common::create_test_db().await;
+    for sql in [
+        "INSERT INTO users (public_key, first_seen_at, last_seen_at) VALUES ('a', 0, 0), ('b', 0, 0)",
+        "INSERT INTO conversations (id, conv_type, created_at) VALUES ('dm', 'dm', 0), ('grp', 'group', 0)",
+        "INSERT INTO conversation_members (conversation_id, public_key, joined_at)
+         VALUES ('dm', 'a', 0), ('dm', 'b', 0), ('grp', 'a', 0), ('grp', 'b', 0)",
+        "INSERT INTO dm_messages (id, conversation_id, sender, created_at)
+         VALUES ('m-dm', 'dm', 'a', 0), ('m-grp', 'grp', 'a', 0)",
+        "INSERT INTO dm_outbox (message_id, recipient_hub_url, next_attempt_at)
+         VALUES ('m-dm', 'https://x', 0), ('m-grp', 'https://x', 0)",
+        "UPDATE schema_version SET version = 44",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+
+    let convs: Vec<String> = sqlx::query_scalar("SELECT id FROM conversations")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(convs, vec!["dm".to_string()]);
+    let messages: Vec<String> = sqlx::query_scalar("SELECT id FROM dm_messages")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(messages, vec!["m-dm".to_string()]);
+    let queued: Vec<String> = sqlx::query_scalar("SELECT message_id FROM dm_outbox")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, vec!["m-dm".to_string()]);
+    let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_members")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(members, 2);
 }
 
 #[tokio::test]

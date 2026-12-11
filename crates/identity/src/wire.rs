@@ -390,25 +390,6 @@ pub fn dr_envelope_signing_bytes(
     buf
 }
 
-/// Signing bytes for a group encrypted DM envelope
-/// (`GroupEncryptedEnvelope`). The u32 fields are encoded as
-/// length-prefixed **decimal strings**, not raw integers.
-pub fn group_dm_envelope_signing_bytes(
-    conv_id: &str,
-    sender_key_version: u32,
-    iteration: u32,
-    ciphertext_hex: &str,
-    nonce_hex: &str,
-) -> Vec<u8> {
-    let mut buf = b"wavvon/group-dm-ciphertext/v1\0".to_vec();
-    write_str(&mut buf, conv_id);
-    write_str(&mut buf, &sender_key_version.to_string());
-    write_str(&mut buf, &iteration.to_string());
-    write_str(&mut buf, ciphertext_hex);
-    write_str(&mut buf, nonce_hex);
-    buf
-}
-
 /// The scheme a hub or farm names in its `/auth/challenge` response when it
 /// accepts an answer signed over [`auth_challenge_signing_bytes`].
 pub const AUTH_CHALLENGE_SCHEME: &str = "tagged-v1";
@@ -595,48 +576,6 @@ pub fn federated_plaintext_dm_v2_signing_bytes(
     buf.extend_from_slice(&(sorted.len() as u32).to_le_bytes());
     for member in sorted {
         write_str(&mut buf, member);
-    }
-    buf
-}
-
-/// What a group member signs to add members to a group DM or to leave it.
-/// A remote hub applies the change only on this signature, from someone its
-/// own roster already holds: trusting the member list a peer hub sends is what
-/// let anyone who knew a conversation id write into it (Wavvon-server#119).
-pub fn dm_member_change_signing_bytes(
-    conversation_id: &str,
-    actor: &str,
-    added: &[String],
-    removed: &[String],
-    issued_at: u64,
-) -> Vec<u8> {
-    let mut buf = b"wavvon/dm-member-change/v1\0".to_vec();
-    write_str(&mut buf, conversation_id);
-    write_str(&mut buf, actor);
-    write_str_vec(&mut buf, added);
-    write_str_vec(&mut buf, removed);
-    write_u64_le(&mut buf, issued_at);
-    buf
-}
-
-/// Signing bytes for a sender-key distribution push
-/// (`PushSenderKeyRequest`). Each recipient is a
-/// `(recipient_pubkey, wrapped_key_hex)` pair; pairs are sorted by
-/// `recipient_pubkey` before encoding so the signature is independent
-/// of submission order.
-pub fn sender_key_dist_signing_bytes(
-    conv_id: &str,
-    sender_key_version: u32,
-    recipients: &[(String, String)],
-) -> Vec<u8> {
-    let mut buf = b"wavvon/group-key-dist/v1\0".to_vec();
-    write_str(&mut buf, conv_id);
-    write_str(&mut buf, &sender_key_version.to_string());
-    let mut sorted: Vec<&(String, String)> = recipients.iter().collect();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
-    for (pubkey, wrapped_hex) in sorted {
-        write_str(&mut buf, pubkey);
-        write_str(&mut buf, wrapped_hex);
     }
     buf
 }

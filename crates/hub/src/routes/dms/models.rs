@@ -25,7 +25,6 @@ pub(super) struct DmMessageRow {
     pub created_at: i64,
     pub is_encrypted: bool,
     pub ciphertext_json: Option<String>,
-    pub is_group_encrypted: bool,
     /// PostgreSQL EXISTS returns a native bool.
     pub delivery_failed: bool,
 }

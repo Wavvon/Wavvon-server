@@ -17,9 +17,7 @@ use crate::auth::middleware::{AuthUser, PeerHub};
 use crate::routes::dm_models::*;
 use crate::state::{AppState, DmEvent};
 
-use super::keys::{
-    bind_cert_master, group_envelope_signing_bytes, verify_envelope_sender, verify_tiered_signature,
-};
+use super::keys::{bind_cert_master, verify_envelope_sender, verify_tiered_signature};
 use super::models::{
     ensure_user_stub, load_members, parse_dm_attachments, ConvMember, DmMessageRow,
 };
@@ -85,7 +83,6 @@ pub async fn send_dm(
                     delivery_failed: false,
                     is_encrypted: false,
                     encrypted_envelope: None,
-                    group_encrypted_envelope: None,
                 }),
             ));
         }
@@ -98,51 +95,29 @@ pub async fn send_dm(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
         .ok_or((StatusCode::NOT_FOUND, "Conversation not found".to_string()))?;
 
-    // Validate: exactly one of content, encrypted_envelope, or group_encrypted_envelope
-    // must be provided.
-    let present = [
-        req.content.is_some(),
-        req.encrypted_envelope.is_some(),
-        req.group_encrypted_envelope.is_some(),
-    ]
-    .iter()
-    .filter(|&&v| v)
-    .count();
-    if present == 0 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "One of content, encrypted_envelope, or group_encrypted_envelope is required"
-                .to_string(),
-        ));
-    }
-    if present > 1 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Provide exactly one of content, encrypted_envelope, or group_encrypted_envelope"
-                .to_string(),
-        ));
+    // Exactly one of content or encrypted_envelope.
+    match (req.content.is_some(), req.encrypted_envelope.is_some()) {
+        (false, false) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "One of content or encrypted_envelope is required".to_string(),
+            ))
+        }
+        (true, true) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Provide exactly one of content or encrypted_envelope".to_string(),
+            ))
+        }
+        _ => {}
     }
 
     let is_encrypted = req.encrypted_envelope.is_some();
-    let is_group_encrypted = req.group_encrypted_envelope.is_some();
-
-    if is_encrypted && conv_type != "dm" {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "E2E encryption is only supported for 1:1 DMs".to_string(),
-        ));
-    }
-    if is_group_encrypted && conv_type != "group" {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Group E2E encryption is only supported for group conversations".to_string(),
-        ));
-    }
 
     // An encrypted message carries its attachments inside the ciphertext
     // (e2e-encryption.md, "Attachment encryption"). Any beside it would be
     // stored readable under a message the sender believes is private.
-    if (is_encrypted || is_group_encrypted) && !req.attachments.is_empty() {
+    if is_encrypted && !req.attachments.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             "attachments_must_be_encrypted".to_string(),
@@ -194,38 +169,6 @@ pub async fn send_dm(
         }
     }
 
-    if is_group_encrypted {
-        let env = req.group_encrypted_envelope.as_ref().ok_or((
-            StatusCode::BAD_REQUEST,
-            "group_encrypted_envelope missing".to_string(),
-        ))?;
-        let msg = group_envelope_signing_bytes(
-            &env.conv_id,
-            env.sender_key_version,
-            env.iteration,
-            &env.ciphertext_hex,
-            &env.nonce_hex,
-        );
-        // Tiered, for the same reason the 1:1 envelope above is: a paired
-        // device holds its subkey and a cert, never the canonical signing key.
-        let cert_master = verify_tiered_signature(
-            &msg,
-            &env.signature_hex,
-            env.signer_cert.as_ref(),
-            &user.public_key,
-            "group envelope",
-        )?;
-        bind_cert_master(cert_master, &user)?;
-
-        if env.sender_pubkey != user.public_key {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "group_encrypted_envelope.sender_pubkey must match the authenticated identity"
-                    .to_string(),
-            ));
-        }
-    }
-
     let attachments_json = if req.attachments.is_empty() {
         None
     } else {
@@ -240,7 +183,7 @@ pub async fn send_dm(
     // signature without them is the v1 form, which covered neither, and is no
     // longer federated.
     let hub_now = crate::auth::handlers::unix_timestamp();
-    let signs_plaintext = !is_encrypted && !is_group_encrypted && req.plaintext_signature.is_some();
+    let signs_plaintext = !is_encrypted && req.plaintext_signature.is_some();
     let (message_id, now) = match (signs_plaintext, req.message_id.as_deref(), req.created_at) {
         (true, Some(id), Some(at)) => {
             if Uuid::parse_str(id).is_err() {
@@ -279,32 +222,8 @@ pub async fn send_dm(
             )
         })?;
         sqlx::query(
-            "INSERT INTO dm_messages (id, conversation_id, sender, content, attachments, signature, created_at, is_encrypted, ciphertext_json, is_group_encrypted)
-             VALUES ($1, $2, $3, NULL, $4, NULL, $5, TRUE, $6, FALSE)",
-        )
-        .bind(&message_id)
-        .bind(&conversation_id)
-        .bind(&user.public_key)
-        .bind(&attachments_json)
-        .bind(now)
-        .bind(&ciphertext_json)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    } else if is_group_encrypted {
-        let env = req.group_encrypted_envelope.as_ref().ok_or((
-            StatusCode::BAD_REQUEST,
-            "group_encrypted_envelope missing".to_string(),
-        ))?;
-        let ciphertext_json = serde_json::to_string(env).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Encode group envelope: {e}"),
-            )
-        })?;
-        sqlx::query(
-            "INSERT INTO dm_messages (id, conversation_id, sender, content, attachments, signature, created_at, is_encrypted, ciphertext_json, is_group_encrypted)
-             VALUES ($1, $2, $3, NULL, $4, NULL, $5, FALSE, $6, TRUE)",
+            "INSERT INTO dm_messages (id, conversation_id, sender, content, attachments, signature, created_at, is_encrypted, ciphertext_json)
+             VALUES ($1, $2, $3, NULL, $4, NULL, $5, TRUE, $6)",
         )
         .bind(&message_id)
         .bind(&conversation_id)
@@ -347,8 +266,8 @@ pub async fn send_dm(
         };
 
         sqlx::query(
-            "INSERT INTO dm_messages (id, conversation_id, sender, content, attachments, signature, created_at, is_encrypted, ciphertext_json, is_group_encrypted)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, NULL, FALSE)",
+            "INSERT INTO dm_messages (id, conversation_id, sender, content, attachments, signature, created_at, is_encrypted, ciphertext_json)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, NULL)",
         )
         .bind(&message_id)
         .bind(&conversation_id)
@@ -373,7 +292,7 @@ pub async fn send_dm(
 
     // For encrypted messages, broadcast a placeholder so WS subscribers get
     // notified and know to re-fetch the full envelope via the HTTP API.
-    let ws_content = if is_encrypted || is_group_encrypted {
+    let ws_content = if is_encrypted {
         "[encrypted]".to_string()
     } else {
         req.content.clone().unwrap_or_default()
@@ -422,7 +341,6 @@ pub async fn send_dm(
             signature: req.plaintext_signature.clone(),
             created_at: now,
             encrypted_envelope: req.encrypted_envelope.clone(),
-            group_encrypted_envelope: req.group_encrypted_envelope.clone(),
             sender_hub_url: None,
             // Forward the cert-chained attribution proof (if any) so a
             // federated hub can verify a paired-device sender without a
@@ -504,7 +422,6 @@ pub async fn send_dm(
             delivery_failed: false,
             is_encrypted,
             encrypted_envelope: req.encrypted_envelope,
-            group_encrypted_envelope: req.group_encrypted_envelope,
         }),
     ))
 }
@@ -545,7 +462,6 @@ pub async fn list_dm_messages(
                 m.content, m.attachments, m.created_at,
                 COALESCE(m.is_encrypted, FALSE) AS is_encrypted,
                 m.ciphertext_json,
-                COALESCE(m.is_group_encrypted, FALSE) AS is_group_encrypted,
                 EXISTS (
                     SELECT 1 FROM dm_outbox o
                     WHERE o.message_id = m.id AND o.bounced_at IS NOT NULL
@@ -569,18 +485,10 @@ pub async fn list_dm_messages(
     let mut responses = Vec::with_capacity(rows.len());
     for r in rows {
         let is_enc = r.is_encrypted;
-        let is_group_enc = r.is_group_encrypted;
         let encrypted_envelope = if is_enc {
             r.ciphertext_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<EncryptedDmEnvelope>(s).ok())
-        } else {
-            None
-        };
-        let group_encrypted_envelope = if is_group_enc {
-            r.ciphertext_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<GroupEncryptedEnvelope>(s).ok())
         } else {
             None
         };
@@ -595,7 +503,6 @@ pub async fn list_dm_messages(
             delivery_failed: r.delivery_failed,
             is_encrypted: is_enc,
             encrypted_envelope,
-            group_encrypted_envelope,
         });
     }
 
@@ -649,11 +556,18 @@ pub async fn receive_federated_dm(
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
+    // Direct messages are 1:1 only (decisions.md, "Direct messages are 1:1
+    // only"): a group from an older hub is refused, never stored.
+    if req.conv_type != "dm" || req.members.len() != 2 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Only 1:1 direct messages are accepted".to_string(),
+        ));
+    }
+
     // Once this hub holds a roster, it is the roster: `req.members` is the
     // sending hub's to write, so trusting it let anyone who knew the id post
-    // into the conversation (Wavvon-server#119). Members added since arrive
-    // as signed changes (`members.rs`); a DM that outruns its change is
-    // refused here and the sender's outbox retries it.
+    // into the conversation (Wavvon-server#119).
     let stored: Vec<String> = sqlx::query_scalar(
         "SELECT public_key FROM conversation_members WHERE conversation_id = $1",
     )
@@ -723,12 +637,11 @@ pub async fn receive_federated_dm(
     ensure_user_stub(&state.db, &req.sender, req.created_at).await?;
 
     let is_encrypted = req.encrypted_envelope.is_some();
-    let is_group_encrypted = req.group_encrypted_envelope.is_some();
 
     // Cleartext attachments beside an envelope are dropped, not refused: a
     // refusal would leave the sending hub's outbox retrying a row that can
     // never succeed. Fixed clients carry them inside the ciphertext.
-    let attachments_json = if req.attachments.is_empty() || is_encrypted || is_group_encrypted {
+    let attachments_json = if req.attachments.is_empty() || is_encrypted {
         None
     } else {
         serde_json::to_string(&req.attachments).ok()
@@ -764,50 +677,8 @@ pub async fn receive_federated_dm(
         let ciphertext_json = serde_json::to_string(env)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Encode: {e}")))?;
         sqlx::query(
-            "INSERT INTO dm_messages (id, conversation_id, sender, content, attachments, signature, created_at, is_encrypted, ciphertext_json, is_group_encrypted)
-             VALUES ($1, $2, $3, NULL, $4, $5, $6, TRUE, $7, FALSE)
-             ON CONFLICT (id) DO NOTHING",
-        )
-        .bind(&req.message_id)
-        .bind(&req.conversation_id)
-        .bind(&req.sender)
-        .bind(&attachments_json)
-        .bind(&req.signature)
-        .bind(req.created_at)
-        .bind(&ciphertext_json)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    } else if is_group_encrypted {
-        let env = req.group_encrypted_envelope.as_ref().ok_or((
-            StatusCode::BAD_REQUEST,
-            "group_encrypted_envelope missing".to_string(),
-        ))?;
-        let msg = group_envelope_signing_bytes(
-            &env.conv_id,
-            env.sender_key_version,
-            env.iteration,
-            &env.ciphertext_hex,
-            &env.nonce_hex,
-        );
-        let sig_bytes = hex::decode(&env.signature_hex).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("Bad group envelope signature hex: {e}"),
-            )
-        })?;
-        wavvon_identity::verify_signature(&req.sender, &msg, &sig_bytes).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("Invalid group envelope signature: {e}"),
-            )
-        })?;
-
-        let ciphertext_json = serde_json::to_string(env)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Encode: {e}")))?;
-        sqlx::query(
-            "INSERT INTO dm_messages (id, conversation_id, sender, content, attachments, signature, created_at, is_encrypted, ciphertext_json, is_group_encrypted)
-             VALUES ($1, $2, $3, NULL, $4, $5, $6, FALSE, $7, TRUE)
+            "INSERT INTO dm_messages (id, conversation_id, sender, content, attachments, signature, created_at, is_encrypted, ciphertext_json)
+             VALUES ($1, $2, $3, NULL, $4, $5, $6, TRUE, $7)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(&req.message_id)
@@ -875,8 +746,8 @@ pub async fn receive_federated_dm(
         }
 
         sqlx::query(
-            "INSERT INTO dm_messages (id, conversation_id, sender, content, attachments, signature, created_at, is_encrypted, ciphertext_json, is_group_encrypted)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, NULL, FALSE)
+            "INSERT INTO dm_messages (id, conversation_id, sender, content, attachments, signature, created_at, is_encrypted, ciphertext_json)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, NULL)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(&req.message_id)
@@ -900,7 +771,7 @@ pub async fn receive_federated_dm(
             .ok()
             .flatten();
 
-    let ws_content = if is_encrypted || is_group_encrypted {
+    let ws_content = if is_encrypted {
         "[encrypted]".to_string()
     } else {
         req.content.clone().unwrap_or_default()

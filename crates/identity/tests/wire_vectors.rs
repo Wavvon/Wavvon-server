@@ -16,15 +16,14 @@ use sha2::{Digest, Sha512};
 use std::sync::OnceLock;
 use wavvon_identity::{
     auth_challenge_signing_bytes, bound_auth_challenge_signing_bytes, dm_envelope_signing_bytes,
-    dm_member_change_signing_bytes, dr_envelope_signing_bytes,
-    federated_plaintext_dm_signing_bytes, federated_plaintext_dm_v2_signing_bytes,
-    group_dm_envelope_signing_bytes, outgoing_webhook_signing_key,
-    recovery_attestation_signing_bytes, recovery_request_signing_bytes,
-    sender_key_dist_signing_bytes, unwrap_blob_key, voice_grant_signing_bytes, voice_key_unwrap,
-    voice_key_wrap_with_nonce, voice_packet_open, voice_packet_seal,
-    webhook_delivery_signing_bytes, webhook_hmac_sha256, wrap_blob_key, wrap_blob_key_with,
-    DhKeyRecord, HomeHubList, MasterIdentity, PairingClaim, PairingComplete, PairingOffer,
-    PairingStatus, PublicHubEntry, PublicHubProfile, RevocationEntry, SignedPrefsBlob, SubkeyCert,
+    dr_envelope_signing_bytes, federated_plaintext_dm_signing_bytes,
+    federated_plaintext_dm_v2_signing_bytes, outgoing_webhook_signing_key,
+    recovery_attestation_signing_bytes, recovery_request_signing_bytes, unwrap_blob_key,
+    voice_grant_signing_bytes, voice_key_unwrap, voice_key_wrap_with_nonce, voice_packet_open,
+    voice_packet_seal, webhook_delivery_signing_bytes, webhook_hmac_sha256, wrap_blob_key,
+    wrap_blob_key_with, DhKeyRecord, HomeHubList, MasterIdentity, PairingClaim, PairingComplete,
+    PairingOffer, PairingStatus, PublicHubEntry, PublicHubProfile, RevocationEntry,
+    SignedPrefsBlob, SubkeyCert,
 };
 
 fn doc() -> &'static Value {
@@ -443,36 +442,6 @@ fn dr_envelope_vector() {
 }
 
 #[test]
-fn group_dm_envelope_vector() {
-    let v = vec_("group_dm_envelope");
-    let sb = group_dm_envelope_signing_bytes(
-        &s(v, "conversation_id"),
-        n(v, "sender_key_version") as u32,
-        n(v, "iteration") as u32,
-        &s(v, "ciphertext"),
-        &s(v, "nonce"),
-    );
-    check_signed("group_dm_envelope", "signature", &sb);
-}
-
-#[test]
-fn sender_key_dist_vector() {
-    let v = vec_("sender_key_dist");
-    let recipients: Vec<(String, String)> = inp(v, "recipients")
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| (r(&p[0]), r(&p[1])))
-        .collect();
-    let sb = sender_key_dist_signing_bytes(
-        &s(v, "conversation_id"),
-        n(v, "version") as u32,
-        &recipients,
-    );
-    check_signed("sender_key_dist", "signature", &sb);
-}
-
-#[test]
 fn federated_plaintext_dm_vector() {
     let v = vec_("federated_plaintext_dm");
     let sb = federated_plaintext_dm_signing_bytes(
@@ -481,19 +450,6 @@ fn federated_plaintext_dm_vector() {
         &s(v, "content"),
     );
     check_signed("federated_plaintext_dm", "signature", &sb);
-}
-
-#[test]
-fn dm_member_change_vector() {
-    let v = vec_("dm_member_change");
-    let sb = dm_member_change_signing_bytes(
-        &s(v, "conversation_id"),
-        &s(v, "actor"),
-        &strings(&inp(v, "added")),
-        &strings(&inp(v, "removed")),
-        n(v, "timestamp"),
-    );
-    check_signed("dm_member_change", "signature", &sb);
 }
 
 // ---------------------------------------------------------------------------
@@ -839,50 +795,5 @@ fn dr_session_vector() {
     assert_eq!(
         dr_message_open(&alice_mk, &reply).unwrap(),
         s(v, "reply_plaintext").as_bytes()
-    );
-}
-
-#[test]
-fn group_ratchet_vector() {
-    use wavvon_identity::dm::*;
-    let n = "group_ratchet";
-    let v = vec_(n);
-    let ck: [u8; 32] = arr(&s(v, "chain_key"));
-    let it = self::n(v, "iteration") as u32;
-    expect(n, "message_key", &group_msg_key(&ck, it));
-    expect(n, "next_chain_key", &group_next_chain_key(&ck, it));
-    let (ct, nonce, _) = group_message_seal(&ck, it, s(v, "plaintext").as_bytes()).unwrap();
-    expect(n, "nonce", &nonce);
-    expect(n, "ciphertext", &ct);
-    assert_eq!(
-        group_message_open(&ck, it, it, &nonce, &ct).unwrap(),
-        s(v, "plaintext").as_bytes()
-    );
-    // A holder one iteration behind advances to the message; a later holder cannot read it.
-    let (ct3, nonce3, _) =
-        group_message_seal(&group_next_chain_key(&ck, it), it + 1, b"x").unwrap();
-    assert_eq!(
-        group_message_open(&ck, it, it + 1, &nonce3, &ct3).unwrap(),
-        b"x"
-    );
-    assert!(group_message_open(&group_next_chain_key(&ck, it), it + 1, it, &nonce, &ct).is_err());
-}
-
-#[test]
-fn group_key_wrap_vector() {
-    use wavvon_identity::dm::{group_key_unwrap, group_key_wrap};
-    let n = "group_key_wrap";
-    let v = vec_(n);
-    let (a_sec, a_pub) = dh_pair("sender_seed", v);
-    let (b_sec, b_pub) = dh_pair("recipient_seed", v);
-    let conv = s(v, "conversation_id");
-    let nonce: [u8; 12] = arr(&s(v, "nonce"));
-    let ck: [u8; 32] = arr(&s(v, "chain_key"));
-    let it = self::n(v, "iteration") as u32;
-    let wrapped = group_key_wrap(&a_sec, &b_pub, &conv, &ck, it, &nonce).unwrap();
-    expect(n, "ciphertext", &wrapped);
-    assert_eq!(
-        group_key_unwrap(&b_sec, &a_pub, &conv, &nonce, &wrapped).unwrap(),
-        (ck, it)
     );
 }

@@ -488,23 +488,7 @@ pub fn create_router_full(
             "/conversations/{conversation_id}/messages",
             get(routes::dms::list_dm_messages),
         )
-        .route(
-            "/conversations/{conversation_id}/sender-keys",
-            get(routes::dms::get_sender_keys).put(routes::dms::push_sender_keys),
-        )
-        .route(
-            "/conversations/{conversation_id}/members",
-            post(routes::dms::add_conversation_member),
-        )
-        .route(
-            "/conversations/{conversation_id}/members/{pubkey}",
-            delete(routes::dms::remove_conversation_member),
-        )
         .route("/federation/dm", post(routes::dms::receive_federated_dm))
-        .route(
-            "/federation/dm-member-change",
-            post(routes::dms::receive_member_change),
-        )
         .route(
             "/federation/badge-revocations",
             get(routes::badges::federation_badge_revocations),
