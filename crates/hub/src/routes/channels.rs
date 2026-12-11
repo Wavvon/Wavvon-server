@@ -215,9 +215,16 @@ pub async fn create_channel(
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
+    // A category is never left to inherit: it is what its channels inherit.
+    let default_shown = if req.is_category {
+        Some(req.default_shown.unwrap_or(true))
+    } else {
+        req.default_shown
+    };
+
     sqlx::query(
-        "INSERT INTO channels (id, name, created_by, parent_id, is_category, display_order, description, channel_type, created_at, banner_url, banner_file_id, spawner_name_template, nsfw)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+        "INSERT INTO channels (id, name, created_by, parent_id, is_category, display_order, description, channel_type, created_at, banner_url, banner_file_id, spawner_name_template, nsfw, default_shown)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
     )
     .bind(&id)
     .bind(&req.name)
@@ -232,6 +239,7 @@ pub async fn create_channel(
     .bind(&req.banner_file_id)
     .bind(&req.spawner_name_template)
     .bind(req.nsfw)
+    .bind(default_shown)
     .execute(&state.db)
     .await
     .map_err(|e| {
@@ -249,9 +257,12 @@ pub async fn create_channel(
         .await
         .map(|p| p.has(permissions::VOICE_MOVE_MEMBERS))
         .unwrap_or(false);
+    let shown = crate::routes::channel_visibility::is_shown(&state.db, &user.public_key, &id).await;
 
     let resp = ChannelResponse {
         can_move_members,
+        default_shown,
+        shown,
         id: id.clone(),
         name: req.name.clone(),
         created_by: user.public_key.clone(),
@@ -324,6 +335,7 @@ pub async fn update_channel(
         existing_row.ok_or_else(|| (StatusCode::NOT_FOUND, "Channel not found".to_string()))?;
 
     let changing_structure = req.name.is_some()
+        || req.default_shown.is_some()
         || req.description.is_some()
         || req.parent_id.is_some()
         || req.banner_url.is_some()
@@ -364,6 +376,7 @@ pub async fn update_channel(
     let owner_rename_only = is_temporary
         && owner_pubkey.as_deref() == Some(user.public_key.as_str())
         && req.name.is_some()
+        && req.default_shown.is_none()
         && req.description.is_none()
         && req.parent_id.is_none()
         && req.banner_url.is_none()
@@ -445,6 +458,21 @@ pub async fn update_channel(
         }
     }
 
+    if req.default_shown == Some(None) {
+        let is_category: bool =
+            sqlx::query_scalar("SELECT is_category FROM channels WHERE id = $1")
+                .bind(&channel_id)
+                .fetch_one(&state.db)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        if is_category {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "A category has no category to inherit default_shown from".to_string(),
+            ));
+        }
+    }
+
     // Banner field validation
     if req.banner_url.is_some() || req.banner_file_id.is_some() {
         if existing_type != "banner" {
@@ -499,7 +527,8 @@ pub async fn update_channel(
         || req.forum_require_tag.is_some()
         || req.nsfw.is_some()
         || req.slowmode_secs.is_some()
-        || req.channel_type.is_some();
+        || req.channel_type.is_some()
+        || req.default_shown.is_some();
 
     if needs_update {
         let mut qb = sqlx::QueryBuilder::new("UPDATE channels SET ");
@@ -562,6 +591,10 @@ pub async fn update_channel(
             sep.push("channel_type = ");
             sep.push_bind_unseparated(ct);
         }
+        if let Some(default_shown) = req.default_shown {
+            sep.push("default_shown = ");
+            sep.push_bind_unseparated(default_shown);
+        }
         qb.push(" WHERE id = ");
         qb.push_bind(&channel_id);
         qb.build()
@@ -616,7 +649,7 @@ pub async fn list_channels(
     user: AuthUser,
 ) -> Result<Json<Vec<ChannelResponse>>, (StatusCode, String)> {
     let rows = sqlx::query_as::<_, ChannelRow>(
-        "SELECT id, name, created_by, parent_id, is_category, display_order, description, icon, color, custom_icon_svg, created_at, channel_type, banner_url, banner_file_id, is_temporary, owner_pubkey, spawner_name_template, event_id, forum_require_tag, nsfw, slowmode_secs
+        "SELECT id, name, created_by, parent_id, is_category, display_order, description, icon, color, custom_icon_svg, created_at, channel_type, banner_url, banner_file_id, is_temporary, owner_pubkey, spawner_name_template, event_id, forum_require_tag, nsfw, slowmode_secs, default_shown
          FROM channels
          ORDER BY display_order, created_at",
     )
@@ -656,11 +689,18 @@ pub async fn list_channels(
     )
     .await?;
 
+    let visibility =
+        crate::routes::channel_visibility::Visibility::load(&state.db, &user.public_key)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
     let channels = rows
         .into_iter()
         .filter(|r| readable.contains(&r.id) || joinable.contains(&r.id))
         .map(|r| ChannelResponse {
             can_move_members: movable.contains(&r.id),
+            shown: visibility.shown(&r.id),
+            default_shown: r.default_shown,
             id: r.id,
             name: r.name,
             created_by: r.created_by,
@@ -854,6 +894,7 @@ struct ChannelRow {
     forum_require_tag: bool,
     nsfw: bool,
     slowmode_secs: i32,
+    default_shown: Option<bool>,
 }
 
 /// Returns the code-depth a new item would sit at if placed under `parent_id`
@@ -1047,18 +1088,36 @@ pub struct UnreadCount {
     pub unread_count: i64,
     /// Of those, the ones addressed to this member: mentions and replies.
     pub mention_count: i64,
+    /// Whether the member shows the channel (channel-browse.md). A hidden
+    /// channel is still reported, so Browse channels can mark new activity,
+    /// but it adds nothing to the hub's total.
+    pub shown: bool,
 }
 
 /// GET /channels/unread — returns [{channel_id, unread_count}] for every
-/// non-category channel the authenticated user can see.
+/// non-category channel the authenticated user can read.
 pub async fn get_unread_counts(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
 ) -> Result<Json<Vec<UnreadCount>>, (StatusCode, String)> {
-    // All non-category channels (no per-channel ACL in the base model)
+    // A channel the caller cannot read is not reported at all: its id and
+    // its activity are the hub's to keep.
+    let readable = permissions::channels_with_permission(
+        &state.db,
+        &user.public_key,
+        permissions::MESSAGES_READ,
+    )
+    .await?;
     let channel_ids: Vec<String> =
         sqlx::query_scalar("SELECT id FROM channels WHERE is_category = false")
             .fetch_all(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
+            .into_iter()
+            .filter(|id| readable.contains(id))
+            .collect();
+    let visibility =
+        crate::routes::channel_visibility::Visibility::load(&state.db, &user.public_key)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
@@ -1089,6 +1148,7 @@ pub async fn get_unread_counts(
 
         let mention_count = mentions.get(&channel_id).copied().unwrap_or(0);
         result.push(UnreadCount {
+            shown: visibility.shown(&channel_id),
             channel_id,
             unread_count,
             mention_count,

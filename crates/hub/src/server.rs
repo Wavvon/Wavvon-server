@@ -576,6 +576,11 @@ pub fn create_router_full(
                 .delete(routes::push::delete_subscription),
         )
         .route(
+            "/channels/{channel_id}/visibility",
+            put(routes::channel_visibility::set_visibility)
+                .delete(routes::channel_visibility::reset_visibility),
+        )
+        .route(
             "/channels/{channel_id}/read",
             post(routes::channels::mark_channel_read),
         )

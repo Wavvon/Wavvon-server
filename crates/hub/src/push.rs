@@ -155,6 +155,15 @@ pub fn notify_channel_message(state: Arc<AppState>, msg: StoredMessage) {
             if !readable {
                 continue;
             }
+            // A role or @everyone mention in a channel the member hid does not
+            // reach them: they said they do not follow it. A mention by name
+            // or a reply still does (channel-browse.md).
+            let broad = kind == "role" || kind == "everyone";
+            if broad
+                && !crate::routes::channel_visibility::is_shown(&state.db, &pk, &channel_id).await
+            {
+                continue;
+            }
             crate::routes::notifications::record(
                 &state.db,
                 &pk,

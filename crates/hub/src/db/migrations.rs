@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 45;
+pub const SCHEMA_VERSION: i32 = 46;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -984,6 +984,36 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                 "ALTER TABLE dm_messages DROP COLUMN IF EXISTS is_group_encrypted",
                 "DROP TABLE IF EXISTS group_sender_key_distributions,
                      dm_member_change_outbox, conversation_member_changes",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
+        }
+        // Channel browse (channel-browse.md): which channels a newcomer sees,
+        // each member's exceptions to that, and the survey's part in both.
+        // A channel's `default_shown` is null to inherit its category's; a
+        // category's is never null.
+        46 => {
+            for sql in [
+                "ALTER TABLE channels ADD COLUMN IF NOT EXISTS default_shown BOOLEAN",
+                "UPDATE channels SET default_shown = TRUE WHERE is_category",
+                "CREATE TABLE IF NOT EXISTS channel_visibility (
+                     user_public_key TEXT NOT NULL,
+                     channel_id      TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                     shown           BOOLEAN NOT NULL,
+                     set_at          BIGINT NOT NULL,
+                     source          TEXT NOT NULL CHECK (source IN ('member', 'survey')),
+                     PRIMARY KEY (user_public_key, channel_id)
+                 )",
+                "CREATE TABLE IF NOT EXISTS survey_choice_channels (
+                     choice_id  TEXT NOT NULL REFERENCES survey_choices(id) ON DELETE CASCADE,
+                     channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                     PRIMARY KEY (choice_id, channel_id)
+                 )",
+                "CREATE TABLE IF NOT EXISTS survey_granted_roles (
+                     user_public_key TEXT NOT NULL,
+                     role_id         TEXT NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+                     PRIMARY KEY (user_public_key, role_id)
+                 )",
             ] {
                 sqlx::query(sql).execute(&mut *conn).await?;
             }

@@ -114,6 +114,13 @@ pub const CAPABILITIES: &[&str] = &[
     // `hidden_badges` (badge ids, full replacement); the owner's reads carry
     // the list and flag those badges `hidden`, everyone else's omit them.
     "badges.hide",
+    // Channel browse (channel-browse.md): `GET /channels` carries
+    // `default_shown` and the caller's resolved `shown`, `PUT`/`DELETE
+    // /channels/{id}/visibility` set and clear the caller's own choice,
+    // `GET /channels/unread` flags `shown`, and survey choices map to
+    // `channel_ids`. A client hides nothing and offers no Browse button
+    // without it.
+    "channels.browse",
     // `POST /channels/{id}/read` takes an optional `message_id` and moves the
     // caller's read marker back to just before that message ("mark unread").
     // An older hub ignores the body and marks the channel read, the opposite
