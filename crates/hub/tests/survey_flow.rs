@@ -228,44 +228,6 @@ async fn survey_submit_required_question_missing_returns_error() {
 }
 
 #[tokio::test]
-async fn survey_cannot_be_submitted_twice() {
-    let server = common::setup().await;
-    let owner = Identity::generate();
-    let owner_token = common::authenticate(&server, &owner).await;
-
-    let survey_id = "survey-dedup-1";
-    server
-        .put("/admin/survey")
-        .authorization_bearer(&owner_token)
-        .json(&sample_survey(survey_id, true))
-        .await
-        .assert_status_ok();
-
-    let user = Identity::generate();
-    let user_token = common::authenticate(&server, &user).await;
-
-    let answers = json!({
-        "survey_id": survey_id,
-        "answers": [{ "question_id": "q1", "choice_id": "c1" }]
-    });
-
-    server
-        .post("/survey/submit")
-        .authorization_bearer(&user_token)
-        .json(&answers)
-        .await
-        .assert_status_ok();
-
-    // Second attempt should fail
-    let resp = server
-        .post("/survey/submit")
-        .authorization_bearer(&user_token)
-        .json(&answers)
-        .await;
-    assert!(!resp.status_code().is_success());
-}
-
-#[tokio::test]
 async fn admin_can_list_survey_responses() {
     let server = common::setup().await;
     let owner = Identity::generate();

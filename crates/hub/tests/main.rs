@@ -23,6 +23,7 @@ mod capabilities_flow;
 mod certs_flow;
 mod challenge_flow;
 mod channel_ban_flow;
+mod channel_browse_flow;
 mod channel_depth_flow;
 mod channel_nsfw_flow;
 mod channel_permissions_flow;

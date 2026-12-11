@@ -75,6 +75,8 @@ pub async fn end_membership_records(
     for sql in [
         "DELETE FROM admission_rejections WHERE pubkey = $1",
         "DELETE FROM user_roles WHERE user_public_key = $1",
+        "DELETE FROM survey_granted_roles WHERE user_public_key = $1",
+        "DELETE FROM channel_visibility WHERE user_public_key = $1",
         "DELETE FROM alliance_role_holders WHERE user_public_key = $1",
         "DELETE FROM sessions WHERE public_key = $1",
         "DELETE FROM push_subscriptions WHERE user_pubkey = $1",

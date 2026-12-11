@@ -25,6 +25,10 @@ pub struct CreateChannelRequest {
     /// `nsfw` flag surfaced on `/info`). Defaults to false.
     #[serde(default)]
     pub nsfw: bool,
+    /// Shown on arrival (channel-browse.md). On a channel, absent or null
+    /// inherits its category's; a category takes true when absent.
+    #[serde(default)]
+    pub default_shown: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -82,6 +86,19 @@ pub struct ChannelResponse {
     /// client must not read its absence as "no destinations".
     #[serde(default)]
     pub can_move_members: bool,
+    /// Shown on arrival as set on this row (channel-browse.md): null on a
+    /// channel that inherits its category's. Advertised as `channels.browse`.
+    #[serde(default)]
+    pub default_shown: Option<bool>,
+    /// Whether the caller shows this channel in the sidebar: their own choice,
+    /// else the resolved default. Every readable channel is still listed;
+    /// hiding is the client's rendering.
+    #[serde(default = "shown_by_default")]
+    pub shown: bool,
+}
+
+fn shown_by_default() -> bool {
+    true
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -127,6 +144,10 @@ pub struct UpdateChannelRequest {
     /// Switch a channel between `text` and `voice`; both keep their chat.
     #[serde(default)]
     pub channel_type: Option<String>,
+    /// Shown on arrival. Tri-state on a channel: absent = unchanged,
+    /// `Some(None)` = inherit the category's. A category takes only a bool.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub default_shown: Option<Option<bool>>,
 }
 
 /// Lets us distinguish "field missing" from "field explicitly null" in JSON.

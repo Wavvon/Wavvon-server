@@ -10,6 +10,7 @@ pub mod banlist;
 pub mod certs;
 pub mod challenge;
 pub mod channel_permissions;
+pub mod channel_visibility;
 pub mod channels;
 pub mod chat_models;
 pub mod crest;

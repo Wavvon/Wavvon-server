@@ -433,6 +433,30 @@ async fn step_45_deletes_group_conversations_and_keeps_direct_ones() {
 }
 
 #[tokio::test]
+async fn step_46_shows_every_category_and_leaves_channels_inheriting() {
+    let (pool, _guard) = common::create_test_db().await;
+    for sql in [
+        "INSERT INTO users (public_key, first_seen_at, last_seen_at) VALUES ('a', 0, 0)",
+        "INSERT INTO channels (id, name, created_by, is_category, created_at)
+         VALUES ('cat', 'cat', 'a', TRUE, 0), ('chan', 'chan', 'a', FALSE, 0)",
+        "UPDATE schema_version SET version = 45",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+
+    let rows: Vec<(String, Option<bool>)> =
+        sqlx::query_as("SELECT id, default_shown FROM channels ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        vec![("cat".to_string(), Some(true)), ("chan".to_string(), None)]
+    );
+}
+
+#[tokio::test]
 async fn step_9_turns_inline_and_forum_attachments_into_expired_rows() {
     let (pool, _guard) = common::create_test_db().await;
     // Put the database back where a hub of the previous release leaves it.

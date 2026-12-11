@@ -80,6 +80,10 @@ pub struct SurveyChoiceAdmin {
     pub display_order: i64,
     #[serde(default)]
     pub role_ids: Vec<String>,
+    /// Channels this choice shows to whoever picks it (channel-browse.md).
+    /// Showing grants nothing, so it applies at once, review or not.
+    #[serde(default)]
+    pub channel_ids: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -351,11 +355,19 @@ async fn load_survey_admin(
                 .fetch_all(db)
                 .await
                 .map_err(db_err)?;
+                let channel_ids: Vec<String> = sqlx::query_scalar(
+                    "SELECT channel_id FROM survey_choice_channels WHERE choice_id = $1",
+                )
+                .bind(&c.id)
+                .fetch_all(db)
+                .await
+                .map_err(db_err)?;
                 cout.push(SurveyChoiceAdmin {
                     id: c.id,
                     label: c.label,
                     display_order: c.display_order,
                     role_ids,
+                    channel_ids,
                 });
             }
             Some(cout)
@@ -530,7 +542,25 @@ pub async fn submit_survey(
     let now = crate::auth::handlers::unix_timestamp();
     let response_id = Uuid::new_v4().to_string();
 
-    // UNIQUE(pubkey, survey_id): a second submission is refused, not merged.
+    // Answering again (channel-browse.md, "Answering again") replaces the
+    // previous answers. What they granted is reconciled below.
+    let previous: Option<String> =
+        sqlx::query_scalar("SELECT id FROM survey_responses WHERE pubkey = $1 AND survey_id = $2")
+            .bind(&user.public_key)
+            .bind(&req.survey_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(db_err)?;
+    let answering_again = previous.is_some();
+    if let Some(previous) = previous {
+        sqlx::query("DELETE FROM survey_responses WHERE id = $1")
+            .bind(&previous)
+            .execute(&state.db)
+            .await
+            .map_err(db_err)?;
+    }
+
+    // UNIQUE(pubkey, survey_id): two submissions racing, one is refused.
     let result = sqlx::query(
         "INSERT INTO survey_responses (id, pubkey, survey_id, submitted_at) VALUES ($1, $2, $3, $4)",
     )
@@ -560,38 +590,107 @@ pub async fn submit_survey(
             .unwrap_or(false)
     });
 
+    let chosen = req
+        .answers
+        .iter()
+        .flat_map(|a| a.choice_id.iter().chain(a.choice_ids.iter().flatten()))
+        .cloned()
+        .collect::<Vec<String>>();
+
+    // Showing grants nothing, so it applies even when free text sends the
+    // answers to review.
+    let channels: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT channel_id FROM survey_choice_channels WHERE choice_id = ANY($1)",
+    )
+    .bind(&chosen)
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err)?;
+    {
+        let mut conn = state.db.acquire().await.map_err(db_err)?;
+        crate::routes::channel_visibility::apply_survey_channels(
+            &mut conn,
+            &user.public_key,
+            &channels,
+            now,
+        )
+        .await
+        .map_err(db_err)?;
+    }
+
     let mut applied_roles: Vec<String> = Vec::new();
     if !has_text {
-        let chosen = req
-            .answers
-            .iter()
-            .flat_map(|a| a.choice_id.iter().chain(a.choice_ids.iter().flatten()))
-            .cloned()
-            .collect::<Vec<String>>();
-        for choice_id in &chosen {
-            let role_ids: Vec<String> =
-                sqlx::query_scalar("SELECT role_id FROM survey_choice_roles WHERE choice_id = $1")
-                    .bind(choice_id)
-                    .fetch_all(&state.db)
-                    .await
-                    .map_err(db_err)?;
-            for role_id in role_ids {
+        let role_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT role_id FROM survey_choice_roles WHERE choice_id = ANY($1)",
+        )
+        .bind(&chosen)
+        .fetch_all(&state.db)
+        .await
+        .map_err(db_err)?;
+        // Roles earlier answers granted and these do not are taken back. Only
+        // those: a role given by hand was never recorded here, so it stays
+        // even when an answer also maps to it.
+        sqlx::query(
+            "DELETE FROM user_roles ur USING survey_granted_roles g
+             WHERE g.user_public_key = $1 AND ur.user_public_key = $1
+               AND ur.role_id = g.role_id AND NOT (g.role_id = ANY($2))",
+        )
+        .bind(&user.public_key)
+        .bind(&role_ids)
+        .execute(&state.db)
+        .await
+        .map_err(db_err)?;
+        sqlx::query(
+            "DELETE FROM survey_granted_roles
+             WHERE user_public_key = $1 AND NOT (role_id = ANY($2))",
+        )
+        .bind(&user.public_key)
+        .bind(&role_ids)
+        .execute(&state.db)
+        .await
+        .map_err(db_err)?;
+        for role_id in role_ids {
+            let granted = sqlx::query(
+                "INSERT INTO user_roles (user_public_key, role_id, assigned_at) VALUES ($1, $2, $3)
+                 ON CONFLICT (user_public_key, role_id) DO NOTHING",
+            )
+            .bind(&user.public_key)
+            .bind(&role_id)
+            .bind(now)
+            .execute(&state.db)
+            .await
+            .map_err(db_err)?
+            .rows_affected()
+                > 0;
+            if granted {
                 sqlx::query(
-                    "INSERT INTO user_roles (user_public_key, role_id, assigned_at) VALUES ($1, $2, $3)
-                     ON CONFLICT (user_public_key, role_id) DO NOTHING",
+                    "INSERT INTO survey_granted_roles (user_public_key, role_id) VALUES ($1, $2)
+                     ON CONFLICT DO NOTHING",
                 )
                 .bind(&user.public_key)
                 .bind(&role_id)
-                .bind(now)
                 .execute(&state.db)
                 .await
                 .map_err(db_err)?;
-                applied_roles.push(role_id);
             }
+            applied_roles.push(role_id);
         }
     }
 
-    let next_state = if has_text {
+    let approved: bool =
+        sqlx::query_scalar("SELECT approval_status = 'approved' FROM users WHERE public_key = $1")
+            .bind(&user.public_key)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(db_err)?
+            .unwrap_or(false);
+
+    let next_state = if has_text && answering_again && approved {
+        // A member already in the hub who answers again with free text stays
+        // in: the hub cannot decide what the text earns, so their roles stay
+        // as they are until a moderator changes them.
+        "approved".to_string()
+    } else if has_text {
         sqlx::query("UPDATE users SET approval_status = 'pending' WHERE public_key = $1")
             .bind(&user.public_key)
             .execute(&state.db)
@@ -704,6 +803,39 @@ async fn validate_role_mappings(
     Ok(())
 }
 
+/// Every mapped channel must exist and be a channel, not a category. A
+/// channel the editor cannot read is allowed: the choice may pair it with the
+/// role that opens it.
+async fn validate_channel_mappings(
+    db: &sqlx::PgPool,
+    req: &SurveyAdmin,
+) -> Result<(), (StatusCode, String)> {
+    let ids: std::collections::HashSet<&str> = req
+        .questions
+        .iter()
+        .flat_map(|q| q.choices.iter().flatten())
+        .flat_map(|c| c.channel_ids.iter().map(String::as_str))
+        .collect();
+    for id in ids {
+        let is_category: Option<bool> =
+            sqlx::query_scalar("SELECT is_category FROM channels WHERE id = $1")
+                .bind(id)
+                .fetch_optional(db)
+                .await
+                .map_err(db_err)?;
+        match is_category {
+            None => return Err(unprocessable(format!("Channel '{id}' does not exist"))),
+            Some(true) => {
+                return Err(unprocessable(format!(
+                    "'{id}' is a category: map the channels it holds"
+                )))
+            }
+            Some(false) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Replace the form with this purpose. An application cannot map choices to
 /// roles: they would go to someone nobody has approved yet.
 pub(crate) async fn admin_put_form(
@@ -728,15 +860,16 @@ pub(crate) async fn admin_put_form(
             .questions
             .iter()
             .flat_map(|q| q.choices.iter().flatten())
-            .any(|c| !c.role_ids.is_empty());
+            .any(|c| !c.role_ids.is_empty() || !c.channel_ids.is_empty());
         if maps_roles {
             return Err(unprocessable(
-                "An application cannot grant roles: nobody has approved the applicant yet"
+                "An application cannot grant roles or show channels: nobody has approved the applicant yet"
                     .to_string(),
             ));
         }
     } else {
         validate_role_mappings(&state.db, perms, req).await?;
+        validate_channel_mappings(&state.db, req).await?;
     }
 
     let now = crate::auth::handlers::unix_timestamp();
@@ -803,6 +936,17 @@ pub(crate) async fn admin_put_form(
                 )
                 .bind(&c.id)
                 .bind(role_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+            }
+            for channel_id in &c.channel_ids {
+                sqlx::query(
+                    "INSERT INTO survey_choice_channels (choice_id, channel_id) VALUES ($1, $2)
+                     ON CONFLICT (choice_id, channel_id) DO NOTHING",
+                )
+                .bind(&c.id)
+                .bind(channel_id)
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
