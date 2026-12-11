@@ -1053,12 +1053,13 @@ pub async fn list_members(
         String,
         i64,
         bool,
+        bool,
         i64,
         Option<String>,
         Option<String>,
         Option<String>,
     )> = sqlx::query_as(
-        "SELECT ur.user_public_key, r.id, r.name, r.priority, r.display_separately, r.created_at,
+        "SELECT ur.user_public_key, r.id, r.name, r.priority, r.display_separately, r.mentionable, r.created_at,
                 r.color, r.icon, r.category_id
          FROM member_roles ur
          INNER JOIN roles r ON r.id = ur.role_id
@@ -1100,6 +1101,7 @@ pub async fn list_members(
         role_name,
         priority,
         display_separately,
+        mentionable,
         created_at,
         color,
         icon,
@@ -1115,6 +1117,7 @@ pub async fn list_members(
                 name: role_name,
                 priority,
                 display_separately,
+                mentionable,
                 created_at,
                 permissions,
                 color,

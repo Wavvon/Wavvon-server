@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 43;
+pub const SCHEMA_VERSION: i32 = 44;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -954,6 +954,16 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             sqlx::query(
                 "CREATE INDEX IF NOT EXISTS idx_notifications_recipient
                  ON notifications (recipient, id DESC)",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        // A role members may mention by name (`@Role`), notifying its holders.
+        // Off by default: an admin opts each role in, or any member could ping
+        // a whole team.
+        44 => {
+            sqlx::query(
+                "ALTER TABLE roles ADD COLUMN IF NOT EXISTS mentionable BOOLEAN NOT NULL DEFAULT FALSE",
             )
             .execute(&mut *conn)
             .await?;

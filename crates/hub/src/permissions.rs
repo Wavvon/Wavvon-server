@@ -69,6 +69,10 @@ permission_catalogue! {
     MESSAGES_MASQUERADE => "messages.masquerade", HubAndChannel,
     /// Post as often as the hub-wide limit allows in a channel with slowmode.
     MESSAGES_SLOWMODE_BYPASS => "messages.slowmode.bypass", HubAndChannel,
+    /// Mention `@everyone` and any role, mentionable or not, notifying every
+    /// member who can read the channel. Without it `@everyone` is plain text
+    /// and only roles an admin marked mentionable notify.
+    MESSAGES_MENTION_EVERYONE => "messages.mention_everyone", HubAndChannel,
 
     // ── Forum ───────────────────────────────────────────────────────────
     FORUM_POSTS_CREATE => "forum.posts.create", HubAndChannel,

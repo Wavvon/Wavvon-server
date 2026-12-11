@@ -17,7 +17,7 @@ pub async fn list_roles(
     _user: AuthUser,
 ) -> Result<Json<Vec<RoleResponse>>, (StatusCode, String)> {
     let roles = sqlx::query_as::<_, RoleRow>(
-        "SELECT id, name, priority, display_separately, created_at, color, icon, category_id
+        "SELECT id, name, priority, display_separately, mentionable, created_at, color, icon, category_id
          FROM roles ORDER BY priority DESC",
     )
     .fetch_all(&state.db)
@@ -33,6 +33,7 @@ pub async fn list_roles(
             permissions: perms,
             priority: role.priority,
             display_separately: role.display_separately,
+            mentionable: role.mentionable,
             created_at: role.created_at,
             color: role.color,
             icon: role.icon,
@@ -116,8 +117,8 @@ pub async fn create_role(
     let now = crate::auth::handlers::unix_timestamp();
 
     sqlx::query(
-        "INSERT INTO roles (id, name, priority, display_separately, created_at, color, icon, category_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO roles (id, name, priority, display_separately, created_at, color, icon, category_id, mentionable)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
         .bind(&id)
         .bind(&req.name)
@@ -127,6 +128,7 @@ pub async fn create_role(
         .bind(&req.color)
         .bind(&req.icon)
         .bind(&req.category_id)
+        .bind(req.mentionable)
         .execute(&state.db)
         .await
         .map_err(|e| {
@@ -154,6 +156,7 @@ pub async fn create_role(
             permissions: req.permissions,
             priority: req.priority,
             display_separately: req.display_separately,
+            mentionable: req.mentionable,
             created_at: now,
             color: req.color,
             icon: req.icon,
@@ -174,6 +177,7 @@ pub async fn update_role(
         let only_permissions = req.name.is_none()
             && req.priority.is_none()
             && req.display_separately.is_none()
+            && req.mentionable.is_none()
             && req.color.is_none()
             && req.icon.is_none()
             && req.category_id.is_none();
@@ -264,6 +268,15 @@ pub async fn update_role(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     }
 
+    if let Some(flag) = req.mentionable {
+        sqlx::query("UPDATE roles SET mentionable = $1 WHERE id = $2")
+            .bind(flag)
+            .bind(&role_id)
+            .execute(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    }
+
     if let Some(color) = req.color {
         sqlx::query("UPDATE roles SET color = $1 WHERE id = $2")
             .bind(&color)
@@ -325,6 +338,7 @@ pub async fn update_role(
         permissions: role_perms,
         priority: updated.priority,
         display_separately: updated.display_separately,
+        mentionable: updated.mentionable,
         created_at: updated.created_at,
         color: updated.color,
         icon: updated.icon,
@@ -637,7 +651,7 @@ fn require_not_builtin(role_id: &str) -> Result<(), (StatusCode, String)> {
 
 async fn get_role(db: &sqlx::PgPool, role_id: &str) -> Result<RoleRow, (StatusCode, String)> {
     sqlx::query_as::<_, RoleRow>(
-        "SELECT id, name, priority, display_separately, created_at, color, icon, category_id
+        "SELECT id, name, priority, display_separately, mentionable, created_at, color, icon, category_id
          FROM roles WHERE id = $1",
     )
     .bind(role_id)
@@ -663,7 +677,7 @@ async fn fetch_user_roles_response(
     public_key: &str,
 ) -> Result<Vec<RoleResponse>, (StatusCode, String)> {
     let roles = sqlx::query_as::<_, RoleRow>(
-        "SELECT r.id, r.name, r.priority, r.display_separately, r.created_at,
+        "SELECT r.id, r.name, r.priority, r.display_separately, r.mentionable, r.created_at,
                 r.color, r.icon, r.category_id
          FROM roles r
          INNER JOIN member_roles ur ON r.id = ur.role_id
@@ -684,6 +698,7 @@ async fn fetch_user_roles_response(
             permissions: perms,
             priority: role.priority,
             display_separately: role.display_separately,
+            mentionable: role.mentionable,
             created_at: role.created_at,
             color: role.color,
             icon: role.icon,
@@ -699,6 +714,7 @@ struct RoleRow {
     name: String,
     priority: i64,
     display_separately: bool,
+    mentionable: bool,
     created_at: i64,
     color: Option<String>,
     icon: Option<String>,

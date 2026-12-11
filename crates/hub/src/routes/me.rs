@@ -538,7 +538,7 @@ async fn fetch_user_roles(
     public_key: &str,
 ) -> Result<Vec<RoleResponse>, (StatusCode, String)> {
     let roles = sqlx::query_as::<_, RoleRow>(
-        "SELECT r.id, r.name, r.priority, r.display_separately, r.created_at,
+        "SELECT r.id, r.name, r.priority, r.display_separately, r.mentionable, r.created_at,
                 r.color, r.icon, r.category_id
          FROM roles r
          INNER JOIN member_roles ur ON r.id = ur.role_id
@@ -565,6 +565,7 @@ async fn fetch_user_roles(
             permissions: perms,
             priority: role.priority,
             display_separately: role.display_separately,
+            mentionable: role.mentionable,
             created_at: role.created_at,
             color: role.color,
             icon: role.icon,
@@ -674,6 +675,7 @@ struct RoleRow {
     name: String,
     priority: i64,
     display_separately: bool,
+    mentionable: bool,
     created_at: i64,
     color: Option<String>,
     icon: Option<String>,
