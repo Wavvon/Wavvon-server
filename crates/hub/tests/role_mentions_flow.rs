@@ -163,6 +163,9 @@ async fn a_role_notifies_its_holders_only_once_it_is_mentionable() {
             ),
         ],
     );
+    let role_names: Vec<&Value> = list.iter().map(|n| &n["role_name"]).collect();
+    assert!(role_names.contains(&&json!("Tournament Staff")), "{list:?}");
+    assert!(role_names.contains(&&Value::Null), "{list:?}");
     // Bob holds no role and was named by nobody.
     let bob: Vec<Value> = t
         .server
