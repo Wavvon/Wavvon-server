@@ -73,6 +73,9 @@ pub struct Notification {
     pub sender_name: Option<String>,
     /// The start of the message, as plain text.
     pub excerpt: String,
+    /// The start of the message it answers, when it is a reply whose parent
+    /// still exists.
+    pub reply_excerpt: Option<String>,
     /// Unix milliseconds, as messages carry.
     pub created_at: i64,
     pub read: bool,
@@ -87,6 +90,7 @@ type NotificationRow = (
     String,
     Option<String>,
     String,
+    Option<String>,
     i64,
     bool,
 );
@@ -113,11 +117,12 @@ pub async fn list_notifications(
 
     let rows: Vec<NotificationRow> = sqlx::query_as(
         "SELECT n.id, n.kind, n.channel_id, c.name, n.message_id, n.sender, u.display_name,
-                m.content, n.created_at,
+                m.content, p.content, n.created_at,
                 n.created_at <= COALESCE(r.last_read_at, 0) AS read
          FROM notifications n
          JOIN channels c ON c.id = n.channel_id
          JOIN messages m ON m.id = n.message_id
+         LEFT JOIN messages p ON p.id = m.reply_to
          LEFT JOIN users u ON u.public_key = n.sender
          LEFT JOIN channel_last_read r
            ON r.user_pubkey = n.recipient AND r.channel_id = n.channel_id
@@ -149,6 +154,7 @@ pub async fn list_notifications(
                     sender,
                     sender_name,
                     content,
+                    parent,
                     created_at,
                     read,
                 )| {
@@ -161,6 +167,7 @@ pub async fn list_notifications(
                         sender,
                         sender_name,
                         excerpt: content.chars().take(EXCERPT_CHARS).collect(),
+                        reply_excerpt: parent.map(|p| p.chars().take(EXCERPT_CHARS).collect()),
                         created_at,
                         read,
                     }
