@@ -112,22 +112,30 @@ async fn inbox(t: &Three, token: &str, want: usize) -> Vec<Value> {
     panic!("expected {want} notifications");
 }
 
+/// Sorted: each message fans out in its own task, so the inbox order of two
+/// messages sent back to back is not the order they were sent in.
 fn excerpts(list: &[Value]) -> Vec<(String, String)> {
-    list.iter()
+    let mut out: Vec<(String, String)> = list
+        .iter()
         .map(|n| {
             (
                 n["kind"].as_str().unwrap_or_default().to_string(),
                 n["excerpt"].as_str().unwrap_or_default().to_string(),
             )
         })
-        .collect()
+        .collect();
+    out.sort();
+    out
 }
 
 #[tokio::test]
 async fn a_role_notifies_its_holders_only_once_it_is_mentionable() {
     let t = three_members().await;
 
-    send(&t, &t.bob, "@Tournament Staff not yet").await;
+    // Alice is named too, so her notification shows this message's fan-out
+    // has run before the role changes under it.
+    send(&t, &t.bob, "@Tournament Staff not yet, @alice").await;
+    inbox(&t, &t.alice, 1).await;
     assert_eq!(
         set_mentionable(&t, &t.alice, &t.role, true).await,
         StatusCode::OK
