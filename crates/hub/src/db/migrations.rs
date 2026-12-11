@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 44;
+pub const SCHEMA_VERSION: i32 = 45;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -202,7 +202,7 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
         7 => {
             sqlx::query(
                 "UPDATE dm_messages SET attachments = NULL
-                 WHERE (is_encrypted OR is_group_encrypted) AND attachments IS NOT NULL",
+                 WHERE is_encrypted AND attachments IS NOT NULL",
             )
             .execute(conn)
             .await?;
@@ -967,6 +967,26 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             )
             .execute(&mut *conn)
             .await?;
+        }
+        // Direct messages are 1:1 only (decisions.md, "Direct messages are
+        // 1:1 only"): group conversations and everything kept for them go.
+        45 => {
+            for sql in [
+                "DELETE FROM dm_outbox WHERE message_id IN (
+                     SELECT m.id FROM dm_messages m
+                     JOIN conversations c ON c.id = m.conversation_id
+                     WHERE c.conv_type <> 'dm')",
+                "DELETE FROM dm_messages WHERE conversation_id IN (
+                     SELECT id FROM conversations WHERE conv_type <> 'dm')",
+                "DELETE FROM conversation_members WHERE conversation_id IN (
+                     SELECT id FROM conversations WHERE conv_type <> 'dm')",
+                "DELETE FROM conversations WHERE conv_type <> 'dm'",
+                "ALTER TABLE dm_messages DROP COLUMN IF EXISTS is_group_encrypted",
+                "DROP TABLE IF EXISTS group_sender_key_distributions,
+                     dm_member_change_outbox, conversation_member_changes",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
         }
         _ => unreachable!("no schema step {version}"),
     }
@@ -2098,8 +2118,7 @@ async fn baseline(pool: &PgPool) -> Result<()> {
             created_at          BIGINT NOT NULL,
             attachments         TEXT,
             is_encrypted        BOOLEAN NOT NULL DEFAULT FALSE,
-            ciphertext_json     TEXT,
-            is_group_encrypted  BOOLEAN NOT NULL DEFAULT FALSE
+            ciphertext_json     TEXT
         )",
     )
     .execute(pool)
@@ -2143,23 +2162,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
             dh_pubkey_hex TEXT NOT NULL,
             signature_hex TEXT NOT NULL,
             published_at  BIGINT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS group_sender_key_distributions (
-            id                 TEXT PRIMARY KEY,
-            conv_id            TEXT NOT NULL,
-            sender_pubkey      TEXT NOT NULL,
-            recipient_pubkey   TEXT NOT NULL,
-            sender_key_version BIGINT NOT NULL,
-            iteration          BIGINT NOT NULL,
-            wrapped_key_hex    TEXT NOT NULL,
-            wrap_nonce_hex     TEXT NOT NULL,
-            created_at         BIGINT NOT NULL,
-            UNIQUE(conv_id, sender_pubkey, recipient_pubkey, sender_key_version)
         )",
     )
     .execute(pool)
@@ -2996,34 +2998,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
         .execute(pool)
         .await?;
     }
-
-    // A group's membership changes travel to the other members' hubs as a
-    // change the actor signed (Wavvon-server#119). The outbox carries them
-    // whole; the ledger keeps the newest change applied per member, so a
-    // replayed older one can never undo it.
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS dm_member_change_outbox (
-            id BIGSERIAL PRIMARY KEY,
-            recipient_hub_url TEXT NOT NULL,
-            payload TEXT NOT NULL,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            next_attempt_at BIGINT NOT NULL,
-            last_error TEXT,
-            bounced_at BIGINT
-        )",
-    )
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS conversation_member_changes (
-            conversation_id TEXT NOT NULL,
-            public_key TEXT NOT NULL,
-            issued_at BIGINT NOT NULL,
-            PRIMARY KEY (conversation_id, public_key)
-        )",
-    )
-    .execute(pool)
-    .await?;
 
     Ok(())
 }

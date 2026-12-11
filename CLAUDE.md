@@ -317,7 +317,7 @@ the welcome screen", check for 429s before anything else.
 **Leaving, a hub kick and a ban end membership the same way.** All three go
 through `routes/moderation/exit.rs`: the name and what the person wrote stay,
 and so do badges kept for good. Everything else the hub held for them goes:
-profile, sessions, push subscriptions, DH key, group DM seats, RSVPs,
+profile, sessions, push subscriptions, DH key, RSVPs,
 programs, webhooks, home-hub services, the membership certificate and
 conditional badges. Only the event (`member.left`, `member.kicked`,
 `member.banned`) and the ban row differ. Something new that a member owns on

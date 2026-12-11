@@ -135,11 +135,6 @@ pub const CAPABILITIES: &[&str] = &[
     // pack managers. Gated so a client offers the edit only where re-creating,
     // which would change the id, is not the hub's only answer.
     "content.edit",
-    // Adding a member to a group DM, or leaving one, takes the actor's
-    // signature (`signed`), and the hub carries the change to the other
-    // members' hubs. Gated so a client signs only where the change will be
-    // carried; an older hub keeps every change to itself.
-    "dms.group.signedmembers",
     // A plaintext DM may carry `plaintext_signer_cert`, so a paired device can
     // sign it with its subkey. Gated because an older hub verifies the
     // signature against the canonical key alone and refuses the send.

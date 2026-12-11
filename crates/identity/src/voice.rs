@@ -8,9 +8,7 @@
 //!   per-channel symmetric key (`sender_key[32] || nonce_salt[4]`, plus a
 //!   `key_id` generation counter) is wrapped for one recipient at a time
 //!   using static-static X25519 between the sender's and recipient's
-//!   identity-derived DH keys — the same construction as the group-DM
-//!   `wrap_chain_key` (`dm.rs:558` in the desktop client), with a distinct
-//!   HKDF info tag so the two constructions can never be confused.
+//!   identity-derived DH keys, under its own HKDF info tag.
 //! - **Packet seal** (`voice_packet_seal`/`voice_packet_open`): the sealed
 //!   uplink datagram — a cleartext 16-byte header (`key_id`, `ctr`, `ts`)
 //!   used as AES-256-GCM AAD, followed by the ciphertext+tag of the Opus
@@ -34,7 +32,7 @@ use rand::RngCore;
 use sha2::Sha256;
 
 /// HKDF info tag for the key-wrap construction. No NUL terminator — HKDF
-/// info convention, matching `wavvon/group-key-dist/v1`.
+/// info convention.
 const VOICE_KEY_INFO: &[u8] = b"wavvon/voice-key/v1";
 
 /// Wrapped-key plaintext layout: `sender_key[32] || nonce_salt[4] || key_id_be[4]`.

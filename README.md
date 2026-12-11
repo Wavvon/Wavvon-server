@@ -38,8 +38,8 @@ crate.
 - **Voice & video** — Opus-over-UDP relay (codec handled client-side),
   WebRTC video and multi-sharer screen share with the hub acting as
   signaler.
-- **E2E-encrypted DMs** — 1:1 and group DMs encrypted client-side
-  (X25519 derived from Ed25519, AES-256-GCM, group sender keys). The
+- **E2E-encrypted DMs** — 1:1 DMs encrypted client-side (X25519
+  derived from Ed25519, Double Ratchet, AES-256-GCM). The
   hub relays ciphertext only, with a federated outbox for cross-hub
   delivery.
 - **Federation & alliances** — hubs authenticate to each other with

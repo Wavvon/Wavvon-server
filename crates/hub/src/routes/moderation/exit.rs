@@ -122,7 +122,7 @@ pub async fn end_membership_records(
 }
 
 /// Ends `target`'s membership on a running hub: the records above, the
-/// standing-revoked certificate for pull-path verifiers, group DM seats, and
+/// standing-revoked certificate for pull-path verifiers, and
 /// every open socket (voice, screen share and stage go with it). The caller
 /// publishes its own event (`member.left`, `member.kicked`, `member.banned`).
 pub async fn end_membership(
@@ -137,7 +137,6 @@ pub async fn end_membership(
         .await
         .map_err(db_err)?;
     crate::routes::certs::revoke_cert_for(state, target).await?;
-    crate::routes::dms::drop_group_seats(state, target).await;
     state.close_sessions_of(target).await;
 
     // MemberOffline prompts clients to drop the row now; the next /users

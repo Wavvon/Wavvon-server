@@ -77,8 +77,10 @@ async fn dm_conversation_dedup() {
     );
 }
 
+/// Direct messages are 1:1 only: a conversation with two other people is
+/// refused, not created as a group.
 #[tokio::test]
-async fn create_group_dm() {
+async fn a_conversation_with_two_others_is_refused() {
     let server = common::setup().await;
     let alice = Identity::generate();
     let alice_token = common::authenticate(&server, &alice).await;
@@ -92,10 +94,7 @@ async fn create_group_dm() {
         .authorization_bearer(&alice_token)
         .json(&json!({ "members": [bob.public_key_hex(), charlie.public_key_hex()] }))
         .await;
-    resp.assert_status(axum::http::StatusCode::CREATED);
-    let conv: ConversationResponse = resp.json();
-    assert_eq!(conv.conv_type, "group");
-    assert_eq!(conv.members.len(), 3);
+    resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -278,12 +277,6 @@ async fn flush_dm_outbox(state: &AppState) {
         .execute(&state.db)
         .await
         .expect("reset the outbox backoff");
-    sqlx::query(
-        "UPDATE dm_member_change_outbox SET next_attempt_at = 0, attempts = 0, bounced_at = NULL",
-    )
-    .execute(&state.db)
-    .await
-    .expect("reset the member change outbox backoff");
     wavvon_hub::dm_worker::tick(state)
         .await
         .expect("drive one outbox pass");
@@ -868,388 +861,6 @@ async fn send_dm_falls_back_to_hub_url_when_no_designation() {
 // ---------------------------------------------------------------------------
 
 /// Helper: build a deterministic (fake) group envelope signed by the given identity.
-fn make_group_envelope(
-    sender: &Identity,
-    conv_id: &str,
-    version: u32,
-    iteration: u32,
-) -> serde_json::Value {
-    let ciphertext_hex = "deadbeef".to_string();
-    let nonce_hex = "cafebabe000000000000000000000000".to_string();
-
-    // Canonical signing bytes (mirrors group_envelope_signing_bytes in dms.rs)
-    let mut signing_msg = b"wavvon/group-dm-ciphertext/v1\0".to_vec();
-    for s in [
-        conv_id,
-        &version.to_string(),
-        &iteration.to_string(),
-        &ciphertext_hex,
-        &nonce_hex,
-    ] {
-        let b = s.as_bytes();
-        signing_msg.extend_from_slice(&(b.len() as u32).to_le_bytes());
-        signing_msg.extend_from_slice(b);
-    }
-    let sig = sender.sign(&signing_msg);
-
-    json!({
-        "sender_pubkey": sender.public_key_hex(),
-        "conv_id": conv_id,
-        "sender_key_version": version,
-        "iteration": iteration,
-        "ciphertext_hex": ciphertext_hex,
-        "nonce_hex": nonce_hex,
-        "signature_hex": hex::encode(sig.to_bytes()),
-    })
-}
-
-/// Helper: build a signed sender-key distribution request.
-fn make_push_sender_key_request(
-    sender: &Identity,
-    conv_id: &str,
-    version: u32,
-    recipients: &[(&Identity, &str, &str)], // (identity, wrapped_key_hex, wrap_nonce_hex)
-) -> serde_json::Value {
-    let recipient_blobs: Vec<serde_json::Value> = recipients
-        .iter()
-        .map(|(id, wk, wn)| {
-            json!({
-                "recipient_pubkey": id.public_key_hex(),
-                "wrapped_key_hex": wk,
-                "wrap_nonce_hex": wn,
-                "iteration": 0u32,
-            })
-        })
-        .collect();
-
-    // Build canonical signing bytes (mirrors sender_key_dist_signing_bytes in dms.rs)
-    let mut sorted: Vec<(&Identity, &str, &str)> = recipients.to_vec();
-    sorted.sort_by_key(|a| a.0.public_key_hex());
-
-    let mut signing_msg = b"wavvon/group-key-dist/v1\0".to_vec();
-    for s in [conv_id, &version.to_string()] {
-        let b = s.as_bytes();
-        signing_msg.extend_from_slice(&(b.len() as u32).to_le_bytes());
-        signing_msg.extend_from_slice(b);
-    }
-    for (id, wk, _wn) in &sorted {
-        for s in [&id.public_key_hex(), &wk.to_string()] {
-            let b = s.as_bytes();
-            signing_msg.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            signing_msg.extend_from_slice(b);
-        }
-    }
-    let sig = sender.sign(&signing_msg);
-
-    json!({
-        "sender_key_version": version,
-        "recipients": recipient_blobs,
-        "signature_hex": hex::encode(sig.to_bytes()),
-    })
-}
-
-#[tokio::test]
-async fn push_and_get_sender_keys_happy_path() {
-    let server = common::setup().await;
-    let alice = Identity::generate();
-    let bob = Identity::generate();
-    let charlie = Identity::generate();
-    let alice_token = common::authenticate(&server, &alice).await;
-    common::authenticate(&server, &bob).await;
-    common::authenticate(&server, &charlie).await;
-
-    // Create a group conversation
-    let resp = server
-        .post("/conversations")
-        .authorization_bearer(&alice_token)
-        .json(&json!({ "members": [bob.public_key_hex(), charlie.public_key_hex()] }))
-        .await;
-    resp.assert_status(axum::http::StatusCode::CREATED);
-    let conv: ConversationResponse = resp.json();
-
-    // Alice pushes sender keys for Bob and Charlie
-    let req = make_push_sender_key_request(
-        &alice,
-        &conv.id,
-        1,
-        &[
-            (&bob, "aabbccdd", "112233445566778899aabbccddeeff00"),
-            (&charlie, "eeff0011", "aabbccddeeff00112233445566778899"),
-        ],
-    );
-    let resp = server
-        .put(&format!("/conversations/{}/sender-keys", conv.id))
-        .authorization_bearer(&alice_token)
-        .json(&req)
-        .await;
-    resp.assert_status(axum::http::StatusCode::NO_CONTENT);
-
-    // Bob retrieves his sender-key entry from Alice
-    let bob_token = common::authenticate(&server, &bob).await;
-    let resp = server
-        .get(&format!("/conversations/{}/sender-keys", conv.id))
-        .authorization_bearer(&bob_token)
-        .await;
-    resp.assert_status_ok();
-    let entries: serde_json::Value = resp.json();
-    let arr = entries.as_array().unwrap();
-    assert_eq!(
-        arr.len(),
-        1,
-        "Bob should see exactly one sender-key entry (from Alice)"
-    );
-    assert_eq!(arr[0]["sender_pubkey"], alice.public_key_hex());
-    assert_eq!(arr[0]["sender_key_version"], 1);
-    assert_eq!(arr[0]["wrapped_key_hex"], "aabbccdd");
-}
-
-#[tokio::test]
-async fn push_sender_keys_rejected_for_non_member() {
-    let server = common::setup().await;
-    let alice = Identity::generate();
-    let bob = Identity::generate();
-    let eve = Identity::generate();
-    let alice_token = common::authenticate(&server, &alice).await;
-    common::authenticate(&server, &bob).await;
-    let eve_token = common::authenticate(&server, &eve).await;
-
-    // Alice creates a group with Bob
-    let resp = server
-        .post("/conversations")
-        .authorization_bearer(&alice_token)
-        .json(&json!({ "members": [bob.public_key_hex()] }))
-        .await;
-    resp.assert_status(axum::http::StatusCode::CREATED);
-    let conv: ConversationResponse = resp.json();
-
-    // Eve (not a member) tries to push sender keys
-    let req = make_push_sender_key_request(
-        &eve,
-        &conv.id,
-        1,
-        &[(&bob, "aabbccdd", "112233445566778899aabbccddeeff00")],
-    );
-    let resp = server
-        .put(&format!("/conversations/{}/sender-keys", conv.id))
-        .authorization_bearer(&eve_token)
-        .json(&req)
-        .await;
-    resp.assert_status(axum::http::StatusCode::FORBIDDEN);
-}
-
-#[tokio::test]
-async fn push_sender_keys_rejected_for_dm_conversation() {
-    let server = common::setup().await;
-    let alice = Identity::generate();
-    let bob = Identity::generate();
-    let alice_token = common::authenticate(&server, &alice).await;
-    common::authenticate(&server, &bob).await;
-
-    // Create a 1:1 DM
-    let resp = server
-        .post("/conversations")
-        .authorization_bearer(&alice_token)
-        .json(&json!({ "members": [bob.public_key_hex()] }))
-        .await;
-    resp.assert_status(axum::http::StatusCode::CREATED);
-    let conv: ConversationResponse = resp.json();
-    assert_eq!(conv.conv_type, "dm");
-
-    // Sender-key distribution must be rejected for 1:1 DMs
-    let req = make_push_sender_key_request(
-        &alice,
-        &conv.id,
-        1,
-        &[(&bob, "aabbccdd", "112233445566778899aabbccddeeff00")],
-    );
-    let resp = server
-        .put(&format!("/conversations/{}/sender-keys", conv.id))
-        .authorization_bearer(&alice_token)
-        .json(&req)
-        .await;
-    resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn send_group_encrypted_dm_happy_path() {
-    let server = common::setup().await;
-    let alice = Identity::generate();
-    let bob = Identity::generate();
-    let charlie = Identity::generate();
-    let alice_token = common::authenticate(&server, &alice).await;
-    common::authenticate(&server, &bob).await;
-    common::authenticate(&server, &charlie).await;
-
-    // Create a group conversation
-    let resp = server
-        .post("/conversations")
-        .authorization_bearer(&alice_token)
-        .json(&json!({ "members": [bob.public_key_hex(), charlie.public_key_hex()] }))
-        .await;
-    resp.assert_status(axum::http::StatusCode::CREATED);
-    let conv: ConversationResponse = resp.json();
-
-    // Alice sends a group-encrypted message
-    let envelope = make_group_envelope(&alice, &conv.id, 1, 0);
-    let resp = server
-        .post(&format!("/conversations/{}/messages", conv.id))
-        .authorization_bearer(&alice_token)
-        .json(&json!({ "group_encrypted_envelope": envelope }))
-        .await;
-    resp.assert_status(axum::http::StatusCode::CREATED);
-    let msg: serde_json::Value = resp.json();
-    assert!(
-        msg["group_encrypted_envelope"].is_object(),
-        "response should include group envelope"
-    );
-    assert!(
-        msg["encrypted_envelope"].is_null(),
-        "1:1 envelope must be absent"
-    );
-
-    // Bob reads the conversation
-    let bob_token = common::authenticate(&server, &bob).await;
-    let resp = server
-        .get(&format!("/conversations/{}/messages", conv.id))
-        .authorization_bearer(&bob_token)
-        .await;
-    resp.assert_status_ok();
-    let messages: serde_json::Value = resp.json();
-    let arr = messages.as_array().unwrap();
-    assert_eq!(arr.len(), 1);
-    assert!(arr[0]["group_encrypted_envelope"].is_object());
-    assert_eq!(arr[0]["group_encrypted_envelope"]["sender_key_version"], 1);
-    assert_eq!(arr[0]["group_encrypted_envelope"]["iteration"], 0);
-}
-
-#[tokio::test]
-async fn group_encrypted_dm_rejected_for_dm_conversation() {
-    let server = common::setup().await;
-    let alice = Identity::generate();
-    let bob = Identity::generate();
-    let alice_token = common::authenticate(&server, &alice).await;
-    common::authenticate(&server, &bob).await;
-
-    // 1:1 DM
-    let resp = server
-        .post("/conversations")
-        .authorization_bearer(&alice_token)
-        .json(&json!({ "members": [bob.public_key_hex()] }))
-        .await;
-    resp.assert_status(axum::http::StatusCode::CREATED);
-    let conv: ConversationResponse = resp.json();
-
-    // Sending a group-encrypted envelope to a 1:1 DM must be rejected
-    let envelope = make_group_envelope(&alice, &conv.id, 1, 0);
-    let resp = server
-        .post(&format!("/conversations/{}/messages", conv.id))
-        .authorization_bearer(&alice_token)
-        .json(&json!({ "group_encrypted_envelope": envelope }))
-        .await;
-    resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn group_encrypted_dm_rejected_for_invalid_signature() {
-    let server = common::setup().await;
-    let alice = Identity::generate();
-    let bob = Identity::generate();
-    let charlie = Identity::generate();
-    let alice_token = common::authenticate(&server, &alice).await;
-    common::authenticate(&server, &bob).await;
-    common::authenticate(&server, &charlie).await;
-
-    // Create a group conversation
-    let resp = server
-        .post("/conversations")
-        .authorization_bearer(&alice_token)
-        .json(&json!({ "members": [bob.public_key_hex(), charlie.public_key_hex()] }))
-        .await;
-    resp.assert_status(axum::http::StatusCode::CREATED);
-    let conv: ConversationResponse = resp.json();
-
-    // Build an envelope then corrupt the signature
-    let mut envelope = make_group_envelope(&alice, &conv.id, 1, 0);
-    envelope["signature_hex"] = json!("0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
-
-    let resp = server
-        .post(&format!("/conversations/{}/messages", conv.id))
-        .authorization_bearer(&alice_token)
-        .json(&json!({ "group_encrypted_envelope": envelope }))
-        .await;
-    resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn sender_key_upsert_replaces_old_entry() {
-    let server = common::setup().await;
-    let alice = Identity::generate();
-    let bob = Identity::generate();
-    let charlie = Identity::generate();
-    let alice_token = common::authenticate(&server, &alice).await;
-    common::authenticate(&server, &bob).await;
-    common::authenticate(&server, &charlie).await;
-
-    // Create a group conversation
-    let resp = server
-        .post("/conversations")
-        .authorization_bearer(&alice_token)
-        .json(&json!({ "members": [bob.public_key_hex(), charlie.public_key_hex()] }))
-        .await;
-    resp.assert_status(axum::http::StatusCode::CREATED);
-    let conv: ConversationResponse = resp.json();
-
-    // Push version 1
-    let req1 = make_push_sender_key_request(
-        &alice,
-        &conv.id,
-        1,
-        &[(&bob, "aabbccdd", "112233445566778899aabbccddeeff00")],
-    );
-    server
-        .put(&format!("/conversations/{}/sender-keys", conv.id))
-        .authorization_bearer(&alice_token)
-        .json(&req1)
-        .await
-        .assert_status(axum::http::StatusCode::NO_CONTENT);
-
-    // Push version 1 again with different wrapped key (upsert)
-    let req2 = make_push_sender_key_request(
-        &alice,
-        &conv.id,
-        1,
-        &[(&bob, "11223344", "112233445566778899aabbccddeeff00")],
-    );
-    server
-        .put(&format!("/conversations/{}/sender-keys", conv.id))
-        .authorization_bearer(&alice_token)
-        .json(&req2)
-        .await
-        .assert_status(axum::http::StatusCode::NO_CONTENT);
-
-    // Bob should see the updated wrapped_key_hex, not the old one
-    let bob_token = common::authenticate(&server, &bob).await;
-    let resp = server
-        .get(&format!("/conversations/{}/sender-keys", conv.id))
-        .authorization_bearer(&bob_token)
-        .await;
-    resp.assert_status_ok();
-    let entries: serde_json::Value = resp.json();
-    let arr = entries.as_array().unwrap();
-    assert_eq!(arr.len(), 1);
-    assert_eq!(
-        arr[0]["wrapped_key_hex"], "11223344",
-        "upsert should replace old wrapped_key_hex"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// H4 hardened security: /federation/dm requires a valid sender signature
-// ---------------------------------------------------------------------------
-
-/// A normal locally-authenticated user MUST NOT be able to POST to
-/// `/federation/dm`.  The `PeerHub` extractor rejects requests whose token
-/// doesn't belong to a key in the `peers` table.
 #[tokio::test]
 async fn federated_dm_rejects_normal_user() {
     let (hub, _state, _guard) = start_real_hub("hub-h4-reject").await;
@@ -2058,43 +1669,11 @@ async fn peer_session(client: &reqwest::Client, hub: &str) -> String {
     verify.token
 }
 
-fn member_change(
-    signer: &Identity,
-    conversation_id: &str,
-    actor: &str,
-    added: &[String],
-    removed: &[String],
-    issued_at: u64,
-) -> serde_json::Value {
-    let bytes = wavvon_identity::dm_member_change_signing_bytes(
-        conversation_id,
-        actor,
-        added,
-        removed,
-        issued_at,
-    );
-    json!({
-        "conversation_id": conversation_id,
-        "actor": actor,
-        "added": added,
-        "removed": removed,
-        "issued_at": issued_at,
-        "signature": hex::encode(signer.sign(&bytes).to_bytes()),
-    })
-}
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-}
-
-/// Wavvon-server#119: a hub that already holds a group's roster believes it,
-/// not the member list a peer sends, and changes it only on a change signed
-/// by someone already on it.
+/// Wavvon-server#119: a hub that already holds a conversation's roster
+/// believes it, not the member list a peer sends. And a group from an older
+/// hub is refused outright: direct messages are 1:1 only.
 #[tokio::test]
-async fn federated_group_roster_changes_only_on_a_signed_change() {
+async fn federated_dm_roster_is_the_one_this_hub_holds() {
     let (hub, state, _guard) = start_real_hub("hub-roster").await;
     let client = reqwest::Client::new();
     let token = peer_session(&client, &hub).await;
@@ -2107,282 +1686,69 @@ async fn federated_group_roster_changes_only_on_a_signed_change() {
     );
     let (xk, yk, zk) = (x.public_key_hex(), y.public_key_hex(), z.public_key_hex());
 
-    let deliver = |n: u8, sender: &Identity, members: Vec<String>| {
-        let message_id = format!("bbbb000011112222333344445555{n:04}");
-        let body = common::signed_fed_dm(
-            |b| sender.sign(b).to_bytes(),
-            json!({
-                "message_id": message_id,
-                "conversation_id": conv_id,
-                "conv_type": "group",
-                "sender": sender.public_key_hex(),
-                "members": members,
-                "content": message_id,
-                "attachments": [],
-                "created_at": wavvon_hub::auth::handlers::unix_timestamp(),
-            }),
-        );
-        let (client, hub, token) = (client.clone(), hub.clone(), token.clone());
-        async move {
-            client
-                .post(format!("{hub}/federation/dm"))
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await
-                .unwrap()
-                .status()
-        }
-    };
-    let change = |body: serde_json::Value| {
-        let (client, hub, token) = (client.clone(), hub.clone(), token.clone());
-        async move {
-            client
-                .post(format!("{hub}/federation/dm-member-change"))
-                .bearer_auth(&token)
-                .json(&body)
-                .send()
-                .await
-                .unwrap()
-                .status()
-        }
-    };
+    let deliver =
+        |n: u8, conv_id: &str, conv_type: &str, sender: &Identity, members: Vec<String>| {
+            let message_id = format!("bbbb000011112222333344445555{n:04}");
+            let body = common::signed_fed_dm(
+                |b| sender.sign(b).to_bytes(),
+                json!({
+                    "message_id": message_id,
+                    "conversation_id": conv_id,
+                    "conv_type": conv_type,
+                    "sender": sender.public_key_hex(),
+                    "members": members,
+                    "content": message_id,
+                    "attachments": [],
+                    "created_at": wavvon_hub::auth::handlers::unix_timestamp(),
+                }),
+            );
+            let (client, hub, token) = (client.clone(), hub.clone(), token.clone());
+            async move {
+                client
+                    .post(format!("{hub}/federation/dm"))
+                    .bearer_auth(&token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
 
-    assert!(deliver(1, &x, vec![xk.clone(), yk.clone()])
+    assert!(deliver(1, conv_id, "dm", &x, vec![xk.clone(), yk.clone()])
         .await
         .is_success());
 
     // A stranger naming itself in the member list is still a stranger.
-    let status = deliver(2, &z, vec![xk.clone(), yk.clone(), zk.clone()]).await;
+    let status = deliver(2, conv_id, "dm", &z, vec![xk.clone(), zk.clone()]).await;
     assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
 
-    // Nor can it sign a change in somebody else's name...
-    let t = now_secs();
-    let forged = member_change(&z, conv_id, &xk, std::slice::from_ref(&zk), &[], t);
-    assert_eq!(change(forged).await, reqwest::StatusCode::UNAUTHORIZED);
-    // ...or add itself as itself.
-    let own = member_change(&z, conv_id, &zk, std::slice::from_ref(&zk), &[], t);
-    assert_eq!(change(own).await, reqwest::StatusCode::FORBIDDEN);
-
-    let add = member_change(&x, conv_id, &xk, std::slice::from_ref(&zk), &[], t);
-    assert!(change(add.clone()).await.is_success());
-    assert!(deliver(3, &z, vec![]).await.is_success());
-
-    let leave = member_change(&z, conv_id, &zk, &[], std::slice::from_ref(&zk), t + 1);
-    assert!(change(leave).await.is_success());
-    // The add, replayed after the leave, must not undo it.
-    assert!(change(add).await.is_success());
-    let mut roster: Vec<String> = sqlx::query_scalar(
-        "SELECT public_key FROM conversation_members WHERE conversation_id = $1",
+    // A group, new to this hub, is never created.
+    let group = "cccc0000111122223333444455556666";
+    let status = deliver(
+        3,
+        group,
+        "group",
+        &x,
+        vec![xk.clone(), yk.clone(), zk.clone()],
     )
-    .bind(conv_id)
-    .fetch_all(&state.db)
-    .await
-    .unwrap();
-    roster.sort();
-    let mut expected = vec![xk.clone(), yk.clone()];
-    expected.sort();
-    assert_eq!(roster, expected);
-    assert_eq!(deliver(4, &z, vec![]).await, reqwest::StatusCode::FORBIDDEN);
+    .await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+    let created: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversations WHERE id = $1)")
+            .bind(group)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert!(!created);
 
-    let mut stored: Vec<String> =
+    let stored: Vec<String> =
         sqlx::query_scalar("SELECT sender FROM dm_messages WHERE conversation_id = $1")
             .bind(conv_id)
             .fetch_all(&state.db)
             .await
             .unwrap();
-    stored.sort();
-    let mut expected = vec![xk, zk];
-    expected.sort();
-    assert_eq!(stored, expected);
-}
-
-/// The origin half: a member added on one hub is carried to the other
-/// members' hubs, so what they then send is accepted there.
-/// Send a plaintext DM signed over the member set as it stands now, read back
-/// from the hub first, as a client does: the signature covers the members.
-async fn send_signed(
-    client: &reqwest::Client,
-    hub: &str,
-    conv_id: &str,
-    who: &Identity,
-    token: &str,
-    content: &str,
-) -> reqwest::StatusCode {
-    let current: ConversationResponse = client
-        .get(format!("{hub}/conversations/{conv_id}"))
-        .bearer_auth(token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let body = common::signed_dm_body(who, conv_id, "group", content, &current.members);
-    client
-        .post(format!("{hub}/conversations/{conv_id}/messages"))
-        .bearer_auth(token)
-        .json(&body)
-        .send()
-        .await
-        .unwrap()
-        .status()
-}
-
-#[tokio::test]
-async fn a_signed_add_reaches_the_other_members_hubs() {
-    let (hub_a, hub_a_state, _ga) = start_real_hub("hub-a-group").await;
-    let (hub_b, hub_b_state, _gb) = start_real_hub("hub-b-group").await;
-    let client = reqwest::Client::new();
-
-    let (alice, bob, carol, dave) = (
-        Identity::generate(),
-        Identity::generate(),
-        Identity::generate(),
-        Identity::generate(),
-    );
-    let alice_token = authenticate_http(&hub_a, &alice).await;
-    let dave_token = authenticate_http(&hub_a, &dave).await;
-    let bob_token = authenticate_http(&hub_b, &bob).await;
-
-    let mut member_hubs = HashMap::new();
-    member_hubs.insert(bob.public_key_hex(), hub_b.clone());
-    let conv: ConversationResponse = client
-        .post(format!("{hub_a}/conversations"))
-        .bearer_auth(&alice_token)
-        .json(&json!({
-            "members": [bob.public_key_hex(), carol.public_key_hex()],
-            "member_hubs": member_hubs,
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(conv.conv_type, "group");
-
-    assert_eq!(
-        send_signed(&client, &hub_a, &conv.id, &alice, &alice_token, "hello").await,
-        reqwest::StatusCode::CREATED
-    );
-    wait_for_federated_dms(&client, &hub_a_state, &hub_b, &bob_token, &conv.id, 1).await;
-
-    let added = [dave.public_key_hex()];
-    let issued_at = now_secs();
-    let sig = alice.sign(&wavvon_identity::dm_member_change_signing_bytes(
-        &conv.id,
-        &alice.public_key_hex(),
-        &added,
-        &[],
-        issued_at,
-    ));
-    let resp = client
-        .post(format!("{hub_a}/conversations/{}/members", conv.id))
-        .bearer_auth(&alice_token)
-        .json(&json!({
-            "public_key": dave.public_key_hex(),
-            "signed": { "issued_at": issued_at, "signature": hex::encode(sig.to_bytes()) },
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
-    // Polled: under load the first attempt can fail and wait out a backoff.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        flush_dm_outbox(&hub_a_state).await;
-        let on_b: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM conversation_members WHERE conversation_id = $1 AND public_key = $2)",
-        )
-        .bind(&conv.id)
-        .bind(dave.public_key_hex())
-        .fetch_one(&hub_b_state.db)
-        .await
-        .unwrap();
-        if on_b {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the add must reach the hub of the other members"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-
-    assert_eq!(
-        send_signed(
-            &client,
-            &hub_a,
-            &conv.id,
-            &dave,
-            &dave_token,
-            "hi, new here"
-        )
-        .await,
-        reqwest::StatusCode::CREATED
-    );
-    let messages =
-        wait_for_federated_dms(&client, &hub_a_state, &hub_b, &bob_token, &conv.id, 2).await;
-    // Both land in the same second, so their order is not the assertion.
-    assert!(messages
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|m| m["sender"] == dave.public_key_hex()));
-}
-
-/// A change signed by the wrong key is refused at its origin, before it
-/// touches the roster or travels anywhere.
-#[tokio::test]
-async fn an_add_with_a_bad_signature_is_refused() {
-    let (hub, state, _guard) = start_real_hub("hub-bad-add").await;
-    let client = reqwest::Client::new();
-    let (alice, bob, carol, mallory) = (
-        Identity::generate(),
-        Identity::generate(),
-        Identity::generate(),
-        Identity::generate(),
-    );
-    let alice_token = authenticate_http(&hub, &alice).await;
-    let conv: ConversationResponse = client
-        .post(format!("{hub}/conversations"))
-        .bearer_auth(&alice_token)
-        .json(&json!({ "members": [bob.public_key_hex(), carol.public_key_hex()] }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-
-    let issued_at = now_secs();
-    let added = [mallory.public_key_hex()];
-    let sig = mallory.sign(&wavvon_identity::dm_member_change_signing_bytes(
-        &conv.id,
-        &alice.public_key_hex(),
-        &added,
-        &[],
-        issued_at,
-    ));
-    let resp = client
-        .post(format!("{hub}/conversations/{}/members", conv.id))
-        .bearer_auth(&alice_token)
-        .json(&json!({
-            "public_key": mallory.public_key_hex(),
-            "signed": { "issued_at": issued_at, "signature": hex::encode(sig.to_bytes()) },
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
-    let members: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM conversation_members WHERE conversation_id = $1")
-            .bind(&conv.id)
-            .fetch_one(&state.db)
-            .await
-            .unwrap();
-    assert_eq!(members, 3);
+    assert_eq!(stored, vec![xk]);
 }
 
 #[tokio::test]
@@ -2390,25 +1756,31 @@ async fn encrypted_dm_refuses_attachments_outside_the_ciphertext() {
     let server = common::setup().await;
     let alice = Identity::generate();
     let bob = Identity::generate();
-    let charlie = Identity::generate();
     let alice_token = common::authenticate(&server, &alice).await;
     common::authenticate(&server, &bob).await;
-    common::authenticate(&server, &charlie).await;
 
     let resp = server
         .post("/conversations")
         .authorization_bearer(&alice_token)
-        .json(&json!({ "members": [bob.public_key_hex(), charlie.public_key_hex()] }))
+        .json(&json!({ "members": [bob.public_key_hex()] }))
         .await;
     resp.assert_status(axum::http::StatusCode::CREATED);
     let conv: ConversationResponse = resp.json();
 
-    let envelope = make_group_envelope(&alice, &conv.id, 1, 0);
+    // Refused before the signature is looked at, so any envelope will do.
+    let envelope = json!({
+        "sender_pubkey": alice.public_key_hex(),
+        "conv_id": conv.id,
+        "ciphertext_hex": "00",
+        "nonce_hex": "00".repeat(12),
+        "dh_pubkey_hex": "aa".repeat(32),
+        "signature_hex": "00".repeat(64),
+    });
     let resp = server
         .post(&format!("/conversations/{}/messages", conv.id))
         .authorization_bearer(&alice_token)
         .json(&json!({
-            "group_encrypted_envelope": envelope,
+            "encrypted_envelope": envelope,
             "attachments": [{ "name": "a.png", "mime": "image/png", "data_b64": "iVBORw0K" }],
         }))
         .await;
