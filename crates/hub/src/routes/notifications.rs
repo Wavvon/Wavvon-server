@@ -73,6 +73,12 @@ pub struct Notification {
     pub sender_name: Option<String>,
     /// The start of the message, as plain text.
     pub excerpt: String,
+    /// The start of the message it answers, when it is a reply whose parent
+    /// still exists.
+    pub reply_excerpt: Option<String>,
+    /// For a `role` notification, the name of the member's role the message
+    /// mentions, while they still hold it.
+    pub role_name: Option<String>,
     /// Unix milliseconds, as messages carry.
     pub created_at: i64,
     pub read: bool,
@@ -87,6 +93,7 @@ type NotificationRow = (
     String,
     Option<String>,
     String,
+    Option<String>,
     i64,
     bool,
 );
@@ -113,11 +120,12 @@ pub async fn list_notifications(
 
     let rows: Vec<NotificationRow> = sqlx::query_as(
         "SELECT n.id, n.kind, n.channel_id, c.name, n.message_id, n.sender, u.display_name,
-                m.content, n.created_at,
+                m.content, p.content, n.created_at,
                 n.created_at <= COALESCE(r.last_read_at, 0) AS read
          FROM notifications n
          JOIN channels c ON c.id = n.channel_id
          JOIN messages m ON m.id = n.message_id
+         LEFT JOIN messages p ON p.id = m.reply_to
          LEFT JOIN users u ON u.public_key = n.sender
          LEFT JOIN channel_last_read r
            ON r.user_pubkey = n.recipient AND r.channel_id = n.channel_id
@@ -137,6 +145,31 @@ pub async fn list_notifications(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
+    // Which of the member's roles a `role` row named is read off the message
+    // again rather than stored: the roles they hold now are the ones it can be.
+    let held: Vec<(String, String)> = if rows.iter().any(|r| r.1 == "role") {
+        sqlx::query_as(
+            "SELECT r.id, r.name FROM roles r
+             JOIN member_roles mr ON mr.role_id = r.id
+             WHERE mr.user_public_key = $1 AND r.id <> 'builtin-everyone'",
+        )
+        .bind(&user.public_key)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
+    } else {
+        Vec::new()
+    };
+    let role_name = |kind: &str, content: &str| -> Option<String> {
+        if kind != "role" {
+            return None;
+        }
+        let id = crate::push::mentioned_roles(content, &held)
+            .into_iter()
+            .next()?;
+        held.iter().find(|(r, _)| *r == id).map(|(_, n)| n.clone())
+    };
+
     Ok(Json(
         rows.into_iter()
             .map(
@@ -149,10 +182,12 @@ pub async fn list_notifications(
                     sender,
                     sender_name,
                     content,
+                    parent,
                     created_at,
                     read,
                 )| {
                     Notification {
+                        role_name: role_name(&kind, &content),
                         id: id.to_string(),
                         kind,
                         channel_id,
@@ -161,6 +196,7 @@ pub async fn list_notifications(
                         sender,
                         sender_name,
                         excerpt: content.chars().take(EXCERPT_CHARS).collect(),
+                        reply_excerpt: parent.map(|p| p.chars().take(EXCERPT_CHARS).collect()),
                         created_at,
                         read,
                     }

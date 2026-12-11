@@ -103,6 +103,8 @@ async fn mentions_and_replies_are_kept_listed_counted_and_read_by_the_marker() {
     assert_eq!(list.len(), 2, "{list:?}");
     assert_eq!(list[0]["kind"], "reply");
     assert_eq!(list[0]["excerpt"], "yes, me");
+    assert_eq!(list[0]["reply_excerpt"], "anyone around?");
+    assert_eq!(list[1]["reply_excerpt"], Value::Null);
     assert_eq!(list[0]["sender_name"], "Alice");
     assert_eq!(list[0]["channel_name"], "general");
     assert_eq!(list[1]["kind"], "mention");

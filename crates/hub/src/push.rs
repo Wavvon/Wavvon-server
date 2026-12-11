@@ -258,7 +258,7 @@ async fn notification_targets(
 /// (spaces included) and case-insensitively, so `@Tournament Staff` reads as
 /// written. Where two names fit, the longer wins, and a name must end where a
 /// word does: `@Staffing` is not `@Staff`.
-fn mentioned_roles(content: &str, roles: &[(String, String)]) -> Vec<String> {
+pub(crate) fn mentioned_roles(content: &str, roles: &[(String, String)]) -> Vec<String> {
     // `.` and `-` continue a word only before another word character, so
     // `@Staff.` ends a sentence while `@Staff-room` names something else.
     let continues = |after: &str| {
