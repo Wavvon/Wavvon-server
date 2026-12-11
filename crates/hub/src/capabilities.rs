@@ -252,6 +252,14 @@ pub const CAPABILITIES: &[&str] = &[
     // may kick or ban). On an older hub a kicked or banned member's profile
     // was served whole, so a client shows "former member" only here.
     "members.former",
+    // A role carries `mentionable`, set with `roles.manage`. `@Role Name`
+    // (the whole name, case-insensitive) notifies its holders who can read
+    // the channel when the role is mentionable, and any role from a sender
+    // holding `messages.mention_everyone`, which also makes `@everyone`
+    // notify every member who can read it. Inbox kinds `role` and
+    // `everyone`. Without it a client offers no role in the mention picker
+    // and no mentionable switch.
+    "mentions.roles",
     // A message may carry `masquerade { name, avatar_url }`, shown instead
     // of the sender's own, with the real sender beside it (bridges, webhooks).
     "messages.masquerade",

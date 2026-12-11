@@ -97,6 +97,7 @@ mod push_flow;
 mod rate_limit_flow;
 mod recovery_flow;
 mod role_categories_flow;
+mod role_mentions_flow;
 mod role_order_flow;
 mod roles_flow;
 mod screen_share_flow;

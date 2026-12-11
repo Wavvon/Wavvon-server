@@ -8,6 +8,9 @@ pub struct RoleResponse {
     pub priority: i64,
     #[serde(default)]
     pub display_separately: bool,
+    /// Members may mention it as `@Name`, notifying its holders.
+    #[serde(default)]
+    pub mentionable: bool,
     pub created_at: i64,
     #[serde(default)]
     pub color: Option<String>,
@@ -24,6 +27,9 @@ pub struct CreateRoleRequest {
     pub priority: i64,
     #[serde(default)]
     pub display_separately: bool,
+    /// Members may mention it as `@Name`, notifying its holders.
+    #[serde(default)]
+    pub mentionable: bool,
     #[serde(default)]
     pub color: Option<String>,
     #[serde(default)]
@@ -38,6 +44,7 @@ pub struct UpdateRoleRequest {
     pub permissions: Option<Vec<String>>,
     pub priority: Option<i64>,
     pub display_separately: Option<bool>,
+    pub mentionable: Option<bool>,
     /// Tri-state: absent = don't touch, `Some(Some(v))` = set, `Some(None)` = clear.
     #[serde(default, deserialize_with = "deserialize_some")]
     pub color: Option<Option<String>>,
