@@ -259,10 +259,10 @@ async fn admin_can_list_survey_responses() {
         .await
         .assert_status_ok();
 
+    // No status: the default lists every answer, as the web client asks (#582).
     let resp = server
         .get("/admin/survey/responses")
         .authorization_bearer(&owner_token)
-        .add_query_param("status", "all")
         .await;
     resp.assert_status_ok();
     let responses: Value = resp.json();

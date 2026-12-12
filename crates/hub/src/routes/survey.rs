@@ -186,8 +186,10 @@ pub struct ResponsesQuery {
     pub cursor: Option<String>,
 }
 
+// "all" since the survey stopped touching admission (#582): a pending
+// session cannot submit it, so "pending" alone would list nothing.
 fn default_status() -> String {
-    "pending".to_string()
+    "all".to_string()
 }
 
 fn default_limit() -> i64 {
