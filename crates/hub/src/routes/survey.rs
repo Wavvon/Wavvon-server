@@ -542,6 +542,11 @@ pub async fn submit_survey(
     let now = crate::auth::handlers::unix_timestamp();
     let response_id = Uuid::new_v4().to_string();
 
+    // The survey runs after joining: whoever reaches it is a member (a
+    // pending session cannot call it), so it decides nothing about
+    // admission. That is the application's job (decisions.md, "One form
+    // engine, two forms").
+    //
     // Answering again (channel-browse.md, "Answering again") replaces the
     // previous answers. What they granted is reconciled below.
     let previous: Option<String> =
@@ -551,7 +556,6 @@ pub async fn submit_survey(
             .fetch_optional(&state.db)
             .await
             .map_err(db_err)?;
-    let answering_again = previous.is_some();
     if let Some(previous) = previous {
         sqlx::query("DELETE FROM survey_responses WHERE id = $1")
             .bind(&previous)
@@ -579,17 +583,6 @@ pub async fn submit_survey(
 
     store_answers(&state.db, &response_id, &req.answers).await?;
 
-    // Free-text always routes to manual review (lobby-survey.md Feature 3:
-    // "the hub cannot mechanically decide if a free-text answer earns
-    // roles"). Mapped roles are applied only when no answered question is
-    // free-text; otherwise admins assign roles when they review.
-    let has_text = req.answers.iter().any(|a| {
-        a.text_answer
-            .as_deref()
-            .map(|s| !s.is_empty())
-            .unwrap_or(false)
-    });
-
     let chosen = req
         .answers
         .iter()
@@ -597,8 +590,8 @@ pub async fn submit_survey(
         .cloned()
         .collect::<Vec<String>>();
 
-    // Showing grants nothing, so it applies even when free text sends the
-    // answers to review.
+    // Free text is stored for moderators to read and earns nothing; only the
+    // choices show channels and give roles.
     let channels: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT channel_id FROM survey_choice_channels WHERE choice_id = ANY($1)",
     )
@@ -619,98 +612,65 @@ pub async fn submit_survey(
     }
 
     let mut applied_roles: Vec<String> = Vec::new();
-    if !has_text {
-        let role_ids: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT role_id FROM survey_choice_roles WHERE choice_id = ANY($1)",
-        )
-        .bind(&chosen)
-        .fetch_all(&state.db)
-        .await
-        .map_err(db_err)?;
-        // Roles earlier answers granted and these do not are taken back. Only
-        // those: a role given by hand was never recorded here, so it stays
-        // even when an answer also maps to it.
-        sqlx::query(
-            "DELETE FROM user_roles ur USING survey_granted_roles g
-             WHERE g.user_public_key = $1 AND ur.user_public_key = $1
-               AND ur.role_id = g.role_id AND NOT (g.role_id = ANY($2))",
+    let role_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT role_id FROM survey_choice_roles WHERE choice_id = ANY($1)",
+    )
+    .bind(&chosen)
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err)?;
+    // Roles earlier answers granted and these do not are taken back. Only
+    // those: a role given by hand was never recorded here, so it stays
+    // even when an answer also maps to it.
+    sqlx::query(
+        "DELETE FROM user_roles ur USING survey_granted_roles g
+         WHERE g.user_public_key = $1 AND ur.user_public_key = $1
+           AND ur.role_id = g.role_id AND NOT (g.role_id = ANY($2))",
+    )
+    .bind(&user.public_key)
+    .bind(&role_ids)
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?;
+    sqlx::query(
+        "DELETE FROM survey_granted_roles
+         WHERE user_public_key = $1 AND NOT (role_id = ANY($2))",
+    )
+    .bind(&user.public_key)
+    .bind(&role_ids)
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?;
+    for role_id in role_ids {
+        let granted = sqlx::query(
+            "INSERT INTO user_roles (user_public_key, role_id, assigned_at) VALUES ($1, $2, $3)
+             ON CONFLICT (user_public_key, role_id) DO NOTHING",
         )
         .bind(&user.public_key)
-        .bind(&role_ids)
+        .bind(&role_id)
+        .bind(now)
         .execute(&state.db)
         .await
-        .map_err(db_err)?;
-        sqlx::query(
-            "DELETE FROM survey_granted_roles
-             WHERE user_public_key = $1 AND NOT (role_id = ANY($2))",
-        )
-        .bind(&user.public_key)
-        .bind(&role_ids)
-        .execute(&state.db)
-        .await
-        .map_err(db_err)?;
-        for role_id in role_ids {
-            let granted = sqlx::query(
-                "INSERT INTO user_roles (user_public_key, role_id, assigned_at) VALUES ($1, $2, $3)
-                 ON CONFLICT (user_public_key, role_id) DO NOTHING",
+        .map_err(db_err)?
+        .rows_affected()
+            > 0;
+        if granted {
+            sqlx::query(
+                "INSERT INTO survey_granted_roles (user_public_key, role_id) VALUES ($1, $2)
+                 ON CONFLICT DO NOTHING",
             )
             .bind(&user.public_key)
             .bind(&role_id)
-            .bind(now)
-            .execute(&state.db)
-            .await
-            .map_err(db_err)?
-            .rows_affected()
-                > 0;
-            if granted {
-                sqlx::query(
-                    "INSERT INTO survey_granted_roles (user_public_key, role_id) VALUES ($1, $2)
-                     ON CONFLICT DO NOTHING",
-                )
-                .bind(&user.public_key)
-                .bind(&role_id)
-                .execute(&state.db)
-                .await
-                .map_err(db_err)?;
-            }
-            applied_roles.push(role_id);
-        }
-    }
-
-    let approved: bool =
-        sqlx::query_scalar("SELECT approval_status = 'approved' FROM users WHERE public_key = $1")
-            .bind(&user.public_key)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(db_err)?
-            .unwrap_or(false);
-
-    let next_state = if has_text && answering_again && approved {
-        // A member already in the hub who answers again with free text stays
-        // in: the hub cannot decide what the text earns, so their roles stay
-        // as they are until a moderator changes them.
-        "approved".to_string()
-    } else if has_text {
-        sqlx::query("UPDATE users SET approval_status = 'pending' WHERE public_key = $1")
-            .bind(&user.public_key)
             .execute(&state.db)
             .await
             .map_err(db_err)?;
-        "pending".to_string()
-    } else {
-        sqlx::query(
-            "UPDATE users SET approval_status = 'approved' WHERE public_key = $1
-             AND NOT EXISTS (SELECT 1 FROM admission_flags WHERE public_key = $1)",
-        )
-        .bind(&user.public_key)
-        .execute(&state.db)
-        .await
-        .map_err(db_err)?;
-        "approved".to_string()
-    };
+        }
+        applied_roles.push(role_id);
+    }
 
     Ok(Json(SubmitSurveyResponse {
-        next_state,
+        // Kept for clients that branch on it; the survey never changes it.
+        next_state: "approved".to_string(),
         applied_roles,
     }))
 }

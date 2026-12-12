@@ -337,7 +337,8 @@ async fn the_survey_shows_channels_and_answering_again_reconciles() {
     );
     assert!(held.contains(&ra.id));
 
-    // Free text: channels follow at once, roles wait, and the member stays in.
+    // Free text earns nothing and decides nothing: the choice still shows
+    // its channels and gives its roles, and the member stays in.
     let text = submit(
         &server,
         &member,
@@ -348,10 +349,12 @@ async fn the_survey_shows_channels_and_answering_again_reconciles() {
     .await;
     assert_eq!(text["next_state"], "approved");
     assert_eq!(shown(&server, &member, &a.id).await, Some(false));
+    let held = role_ids(&server, &member).await;
     assert!(
-        role_ids(&server, &member).await.contains(&ra.id),
-        "roles stay until a moderator acts"
+        !held.contains(&ra.id),
+        "roles follow the choice even beside free text"
     );
+    assert!(held.contains(&rb.id));
     server
         .get("/channels")
         .authorization_bearer(&member)
