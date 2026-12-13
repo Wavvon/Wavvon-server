@@ -10,6 +10,7 @@ use bytes::Bytes;
 use crate::routes::ws::conn_state::{ConnState, DispatchResult};
 
 use super::{send_error, WsTx};
+use crate::stream_rtc::{within_bitrate, BITRATE_BURST_SECS};
 
 pub(in crate::routes::ws) async fn handle_subscribe(
     cs: &mut ConnState,
@@ -110,31 +111,6 @@ pub(in crate::routes::ws) fn handle_screen_share_chunk_header(
     };
     cs.pending_chunk = Some((channel_id, stream_id, seq, is_init));
     DispatchResult::Continue
-}
-
-/// How many seconds of the cap a stream may send at once: a keyframe is far
-/// larger than the frames around it.
-const BITRATE_BURST_SECS: f64 = 4.0;
-
-/// Token bucket over relayed bytes. The cap a stream declared used to be
-/// checked only as a number at start, so a modified client could then send at
-/// any rate; past the allowance a chunk is dropped instead of relayed.
-fn within_bitrate(
-    allowance: &mut (f64, std::time::Instant),
-    kbps: u32,
-    len: usize,
-    now: std::time::Instant,
-) -> bool {
-    let bytes_per_sec = f64::from(kbps) * 125.0;
-    let (tokens, last) = allowance;
-    let elapsed = now.saturating_duration_since(*last).as_secs_f64();
-    *tokens = (*tokens + elapsed * bytes_per_sec).min(bytes_per_sec * BITRATE_BURST_SECS);
-    *last = now;
-    if *tokens < len as f64 {
-        return false;
-    }
-    *tokens -= len as f64;
-    true
 }
 
 /// What a viewer joining a stream already under way is sent first: the header
@@ -569,28 +545,4 @@ pub(in crate::routes::ws) async fn handle_stream_unsubscribe(
         active.cross_channel_subscribers.remove(&cs.public_key);
     }
     DispatchResult::Continue
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn the_relay_holds_a_stream_to_its_bitrate() {
-        let start = Instant::now();
-        // 8 kbps = 1000 bytes a second, 4000 of burst.
-        let mut allowance = (4000.0, start);
-        assert!(within_bitrate(&mut allowance, 8, 4000, start));
-        assert!(!within_bitrate(&mut allowance, 8, 1, start), "burst spent");
-        let later = start + Duration::from_secs(1);
-        assert!(within_bitrate(&mut allowance, 8, 1000, later));
-        assert!(!within_bitrate(&mut allowance, 8, 1, later));
-        let much_later = start + Duration::from_secs(60);
-        assert!(within_bitrate(&mut allowance, 8, 4000, much_later));
-        assert!(
-            !within_bitrate(&mut allowance, 8, 1, much_later),
-            "refill stops at the burst"
-        );
-    }
 }
