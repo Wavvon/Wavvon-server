@@ -33,6 +33,8 @@ pub const VOUCH_ROLES_HEADER: &str = "x-wavvon-alliance-roles";
 /// The alliance a relayed call is made in, for the federation routes whose path
 /// does not carry it.
 pub const VOUCH_ALLIANCE_HEADER: &str = "x-wavvon-alliance";
+/// The member a relaying hub speaks for (their public key).
+pub const VOUCH_MEMBER_HEADER: &str = "x-wavvon-alliance-member";
 
 const MAX_VOUCHED: usize = 64;
 const MAX_ROLES_PER_ALLIANCE: i64 = 100;
@@ -124,6 +126,16 @@ pub fn vouched_roles(headers: &HeaderMap) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The member a relaying hub speaks for, when it names one.
+pub fn vouched_member(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(VOUCH_MEMBER_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
 }
 
 pub fn vouched_alliance(headers: &HeaderMap) -> Option<String> {

@@ -1263,6 +1263,43 @@ async fn alliance_forum_visitor_reactions_round_trip_on_owning_hub() {
         "{d}"
     );
 
+    // Read back through the proxy, they are the visitor's own (#589): the
+    // owning hub answers `me` for the member hub A names, not for hub A.
+    let seen: Value = s
+        .client
+        .get(&proxy)
+        .bearer_auth(&s.token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(seen["reactions"][0]["me"].as_bool(), Some(true), "{seen}");
+    assert_eq!(
+        seen["replies"][0]["reactions"][0]["me"].as_bool(),
+        Some(true),
+        "{seen}"
+    );
+    let listed: Value = s
+        .client
+        .get(format!(
+            "{}/alliances/{}/channels/{}/posts",
+            s.hub_a_url, s.alliance_id, s.channel_id
+        ))
+        .bearer_auth(&s.token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        listed[0]["reactions"][0]["me"].as_bool(),
+        Some(true),
+        "{listed}"
+    );
+
     // A hub outside the alliance cannot take them back.
     let visitor = reply["author_pubkey"].as_str().unwrap().to_string();
     let stranger = FederationClient::new();
@@ -1277,6 +1314,7 @@ async fn alliance_forum_visitor_reactions_round_trip_on_owning_hub() {
             &wavvon_hub::federation::client::Vouch {
                 alliance_id: &s.alliance_id,
                 roles: &[],
+                member: &visitor,
             },
             &s.channel_id,
             &s.post_id,
@@ -1732,6 +1770,7 @@ async fn a_peer_cannot_react_as_a_member_of_the_owning_hub() {
             &wavvon_hub::federation::client::Vouch {
                 alliance_id: &s.alliance_id,
                 roles: &[],
+                member: &local_member,
             },
             &s.channel_id,
             &s.post_id,

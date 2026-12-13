@@ -44,10 +44,12 @@ pub struct FederationClient {
 /// What a hub says about the member it speaks for when it relays a call into an
 /// allied hub: the alliance, and the alliance roles the member holds here. The
 /// owning hub computes the visitor's permissions from it and from nothing the
-/// member sent.
+/// member sent. `member` is who the call is for: the owning hub answers `me`
+/// on reactions for them, not for the relaying hub.
 pub struct Vouch<'a> {
     pub alliance_id: &'a str,
     pub roles: &'a [String],
+    pub member: &'a str,
 }
 
 impl Vouch<'_> {
@@ -60,6 +62,7 @@ impl Vouch<'_> {
             crate::routes::alliances::VOUCH_ROLES_HEADER,
             self.roles.join(","),
         )
+        .header(crate::routes::alliances::VOUCH_MEMBER_HEADER, self.member)
     }
 }
 
