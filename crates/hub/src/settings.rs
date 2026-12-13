@@ -368,10 +368,6 @@ pub struct Settings {
     ///
     /// Env: WAVVON_METRICS
     pub metrics: bool,
-    /// Operator kill-switch for `can_inject_video` bot video streams.
-    /// Max concurrent video streams started over HTTP, hub-wide.
-    /// Env: WAVVON_HTTP_VIDEO_STREAM_BUDGET
-    pub http_video_stream_budget: u32,
     /// Public HTTPS URL of this hub.
     /// Env: WAVVON_PUBLIC_URL
     pub public_url: Option<String>,
@@ -436,7 +432,6 @@ pub fn load() -> Result<Settings> {
         .set_default("apps_allow_camera", false)?
         .set_default("allow_private_webhooks", false)?
         .set_default("metrics", false)?
-        .set_default("http_video_stream_budget", 2u32)?
         .set_default("db_max_connections", 5u32)?
         .set_default("lan_mode", false)?
         .set_default("lan_tls_mode", "self")?

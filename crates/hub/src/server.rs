@@ -417,16 +417,8 @@ pub fn create_router_full(
         )
         // ---- Event polling transport, for a client with no WebSocket ----
         .route("/me/events", get(routes::apps::poll_events))
-        // ---- Voice and screenshare over HTTP, same reason ----
+        // ---- Voice over HTTP, same reason ----
         .route("/voice/leave", delete(routes::apps::voice::voice_leave))
-        .route(
-            "/screenshare/start",
-            post(routes::apps::screenshare::screenshare_start),
-        )
-        .route(
-            "/screenshare/stop",
-            delete(routes::apps::screenshare::screenshare_stop),
-        )
         // ---- Incoming webhooks ----
         .route(
             "/admin/webhooks",

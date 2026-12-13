@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use bytes::Bytes;
 use sqlx::PgPool;
 use tokio::sync::{broadcast, mpsc, RwLock};
 use wavvon_identity::Identity;
@@ -68,29 +67,16 @@ pub struct ScreenStreamMeta {
     pub mime: String,
     pub has_audio: bool,
     pub sharer_pubkey: String,
-    /// Whether the sharer is a bot (`can_inject_video` gate,
-    /// apps.md §3/§6 Phase 2). Used to scope the per-hub
-    /// concurrent bot-video-stream budget to bot streams only -- human
-    /// screen shares never count against it.
-    pub via_http: bool,
     /// Unique WS session id of the connection that started this stream.
     /// Used to discriminate cleanup: on disconnect only streams from the
     /// disconnecting session are removed, leaving streams from other
     /// concurrent sessions intact.
     pub session_id: String,
-    /// Cached WebM init segment for late joiners. Set on the first chunk
-    /// where `is_init == true`.
-    pub init_chunk: Option<Bytes>,
-    /// The header and the bytes since the newest keyframe, which is what a
-    /// viewer joining mid-stream can decode.
-    pub replay: crate::webm_replay::WebmReplay,
-    /// Chunks relayed so far; each carries its position as `hub_seq`.
-    pub relayed: u64,
     /// Wall time when this stream was registered. Used to distinguish
     /// "share started before I subscribed" (push needed) from
     /// "share started after I subscribed" (broadcast delivers it).
     pub started_at: Instant,
-    /// The bitrate the relay holds this stream to: what the sharer declared,
+    /// The bitrate the hub holds this stream's publisher to: what the sharer declared,
     /// or the hub's cap when it declared nothing. None when neither exists.
     pub max_kbps: Option<u32>,
     /// Shown and sent only to the members in the sharer's voice room, not
@@ -124,23 +110,6 @@ pub async fn may_see_stream(
 pub struct ActiveShare {
     /// stream_id → metadata
     pub streams: HashMap<String, ScreenStreamMeta>,
-    /// Pubkeys that subscribed to this share from a *different* channel via
-    /// StreamSubscribe — they receive chunks without being in the source channel.
-    pub cross_channel_subscribers: HashSet<String>,
-}
-
-/// A screen-share chunk broadcast to all WS connections.
-#[derive(Clone)]
-pub struct ScreenChunkEvent {
-    pub channel_id: String,
-    pub stream_id: String,
-    pub sharer_pubkey: String,
-    pub seq: u32,
-    pub is_init: bool,
-    pub data: Bytes,
-    /// Position in the relay order of its stream, so a viewer handed a join
-    /// replay can skip the chunks it already holds.
-    pub hub_seq: u64,
 }
 
 /// Attenuation parameters for a voice zone.
@@ -344,8 +313,6 @@ pub struct AppState {
     /// the row holding that column, so a binding a federation peer could
     /// supply must never land there.
     pub federated_masters: RwLock<HashMap<String, String>>,
-    /// Broadcast channel carrying binary chunk events to all WS connections.
-    pub screen_share_tx: broadcast::Sender<ScreenChunkEvent>,
     /// Active bot WS sessions: app_pubkey → { session_id → mpsc sender }.
     ///
     /// A bot pubkey can have multiple concurrent WS sessions (e.g. reconnect
@@ -538,19 +505,6 @@ pub struct AppState {
     pub accept_unbound_auth: bool,
     /// Mirror of `Settings::metrics`: whether `GET /metrics` answers.
     pub metrics_enabled: bool,
-
-    /// Mirror of `Settings::http_video_stream_budget`. Max concurrent video
-    /// streams started over `POST /screenshare/start` across the whole hub;
-    /// frames aren't buffered past this, the start is simply rejected.
-    ///
-    /// It counts the HTTP route rather than a kind of account, because that
-    /// is the honest discriminator: a person clicking Share holds a socket,
-    /// an unattended pusher usually does not. A program that does hold one
-    /// is bounded by the same channel permission as everyone else.
-    ///
-    /// Coarse hub-wide counter, not per-channel. Upgrade to a
-    /// finer-grained budget if one cap proves too blunt.
-    pub http_video_stream_budget: usize,
 
     /// Mirror of `Settings::lan_mode` (`WAVVON_LAN_MODE`). See `crate::lan`
     /// for the private-address guard and self-signed cert helpers this gates.

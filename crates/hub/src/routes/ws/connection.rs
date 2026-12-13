@@ -26,7 +26,6 @@ pub(super) async fn handle_socket(
     public_key: String,
     mini_app_channel_id: Option<String>,
     alliance_voice_channel: Option<String>,
-    streams_on_request: bool,
 ) {
     // ── Connection setup ─────────────────────────────────────────────────────
 
@@ -121,7 +120,6 @@ pub(super) async fn handle_socket(
         }
     }
     let mut voice_rx = state.voice_event_tx.subscribe();
-    let mut screen_share_rx = state.screen_share_tx.subscribe();
 
     // A mini-app session (mini-apps.md "Scoped session token") is bound
     // to exactly one channel and never sees DMs — it's a game/interactive
@@ -205,7 +203,6 @@ pub(super) async fn handle_socket(
         subscribed,
         my_conversations,
     );
-    cs.streams_on_request = streams_on_request;
 
     // Push in-progress screen shares to this client.
     {
@@ -233,20 +230,6 @@ pub(super) async fn handle_socket(
                 let _ = ws_tx.send(Message::Text(json.into())).await;
                 cs.notified_streams
                     .insert((ch_id.clone(), stream_id.clone()));
-                if cs.streams_on_request {
-                    continue;
-                }
-                let (parts, cutoff) = screen::join_replay(meta);
-                cs.replay_cutoff
-                    .insert((ch_id.clone(), stream_id.clone()), cutoff);
-                let _ = screen::send_join_replay(
-                    &mut ws_tx,
-                    ch_id,
-                    stream_id,
-                    &meta.sharer_pubkey,
-                    parts,
-                )
-                .await;
             }
         }
     }
@@ -318,12 +301,6 @@ pub(super) async fn handle_socket(
                                     if vtp != &cs.public_key { continue; }
                                 }
                             }
-                            // StreamSubscriptionEnded: targeted.
-                            if let crate::routes::chat_models::ChatEvent::StreamSubscriptionEnded {
-                                to_pubkey, ..
-                            } = &event {
-                                if to_pubkey != &cs.public_key { continue; }
-                            }
                             // Video offer/answer/ice: targeted when to_pubkey present.
                             if let crate::routes::chat_models::ChatEvent::Video { .. } = &event {
                                 let val: serde_json::Value =
@@ -341,8 +318,8 @@ pub(super) async fn handle_socket(
                                 if !to_pubkeys.contains(&cs.public_key) { continue; }
                             }
 
-                            // If the screen_share_rx arm already sent screen_share_started
-                            // proactively (race-guard), suppress the duplicate here.
+                            // Already announced (at connect or at subscribe):
+                            // suppress the duplicate.
                             if let crate::routes::chat_models::ChatEvent::ScreenShareStarted {
                                 channel_id, stream_id, ..
                             } = &event {
@@ -463,13 +440,6 @@ pub(super) async fn handle_socket(
                             }
                         }
                     }
-                    Some(Ok(Message::Binary(data))) => {
-                        let bytes = bytes::Bytes::from(data.to_vec());
-                        let result = screen::handle_binary_chunk(&mut cs, &state, bytes).await;
-                        if matches!(result, DispatchResult::Break) {
-                            break;
-                        }
-                    }
                     Some(Ok(Message::Close(_))) | None => break,
                     _ => {}
                 }
@@ -579,90 +549,6 @@ pub(super) async fn handle_socket(
                 }
             }
 
-            // ── Screen-share chunk relay ──────────────────────────────────
-            chunk_result = screen_share_rx.recv() => {
-                match chunk_result {
-                    Ok(ev) => {
-                        let in_channel =
-                            ev.sharer_pubkey != cs.public_key
-                            && cs.subscribed.contains(&ev.channel_id);
-                        let (is_cross_subscriber, stream_meta, full_meta) = {
-                            let shares = state.screen_shares.read().await;
-                            let active = shares.get(&(ev.channel_id.clone(), ev.sharer_pubkey.clone()));
-                            let cross = active
-                                .map(|a| a.cross_channel_subscribers.contains(&cs.public_key))
-                                .unwrap_or(false);
-                            let meta = active
-                                .and_then(|a| a.streams.get(&ev.stream_id))
-                                .map(|m| (m.sharer_pubkey.clone(), m.kind.clone(), m.mime.clone(), m.has_audio));
-                            let full = active.and_then(|a| a.streams.get(&ev.stream_id)).cloned();
-                            (cross, meta, full)
-                        };
-                        let allowed = match &full_meta {
-                            Some(m) => crate::state::may_see_stream(&state, &ev.channel_id, m, &cs.public_key).await,
-                            None => true,
-                        };
-                        // On request, only what this connection opened; otherwise
-                        // every stream of its channels, as before (#276).
-                        let deliver = if cs.streams_on_request {
-                            ev.sharer_pubkey != cs.public_key
-                                && cs.opened_streams.contains(&(ev.channel_id.clone(), ev.stream_id.clone()))
-                        } else {
-                            in_channel || is_cross_subscriber
-                        };
-                        // Already in the join replay this connection was sent.
-                        let replayed = cs
-                            .replay_cutoff
-                            .get(&(ev.channel_id.clone(), ev.stream_id.clone()))
-                            .is_some_and(|&cut| ev.hub_seq <= cut);
-                        if deliver && allowed && !replayed {
-                            // Guarantee screen_share_started arrives before the
-                            // first chunk for this stream, regardless of the order
-                            // the hub processes the sharer's messages.
-                            let stream_key = (ev.channel_id.clone(), ev.stream_id.clone());
-                            if !cs.notified_streams.contains(&stream_key) {
-                                if let Some((sharer_pubkey, kind, mime, has_audio)) = stream_meta {
-                                    let started = WsServerMessage::ScreenShareStarted {
-                                        channel_id: ev.channel_id.clone(),
-                                        stream_id: ev.stream_id.clone(),
-                                        sharer_pubkey,
-                                        kind,
-                                        mime,
-                                        has_audio,
-                                    };
-                                    let json = serde_json::to_string(&started).unwrap();
-                                    if ws_tx.send(Message::Text(json.into())).await.is_err() {
-                                        break;
-                                    }
-                                    cs.notified_streams.insert(stream_key);
-                                }
-                            }
-                            let envelope = WsServerMessage::ScreenShareChunkOut {
-                                channel_id: ev.channel_id,
-                                stream_id: ev.stream_id,
-                                sharer_pubkey: ev.sharer_pubkey,
-                                seq: ev.seq,
-                                is_init: ev.is_init,
-                            };
-                            let json = serde_json::to_string(&envelope).unwrap();
-                            if ws_tx.send(Message::Text(json.into())).await.is_err() {
-                                break;
-                            }
-                            if ws_tx
-                                .send(Message::Binary(ev.data.to_vec().into()))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!("Screen-share client lagged, missed {n} chunks");
-                    }
-                    Err(_) => break,
-                }
-            }
         }
     }
 
@@ -688,97 +574,28 @@ pub(super) async fn handle_socket(
         rtc.close_session(cs.session_id.clone());
     }
 
+    // End this session's streams and say so: viewers would otherwise keep a
+    // tile for a stream nobody sends. Streams another session of the same
+    // pubkey started stay.
     {
+        let mut ended: Vec<(String, String)> = Vec::new();
         let mut shares = state.screen_shares.write().await;
-
-        // Collect (ch_id, stream_id, subscribers) for streams that belong
-        // to THIS session — these are the ones we end. Streams started by
-        // other concurrent sessions of the same pubkey are left intact.
-        let ended_streams: Vec<(String, String, Vec<String>)> = shares
-            .iter()
-            .filter(|((_, sharer), _)| sharer.as_str() == public_key.as_str())
-            .flat_map(|((ch_id, _), active)| {
-                active
-                    .streams
-                    .iter()
-                    .filter(|(_, meta)| meta.session_id == session_id)
-                    .map(move |(sid, active_meta)| {
-                        (
-                            ch_id.clone(),
-                            sid.clone(),
-                            active_meta
-                                .init_chunk
-                                .as_ref()
-                                .map(|_| {
-                                    // We just need the subscribers list from
-                                    // the ActiveShare — borrow it separately.
-                                    vec![]
-                                })
-                                .unwrap_or_default(),
-                        )
-                    })
-            })
-            .collect();
-
-        // Collect cross_channel_subscribers for this session's streams
-        // (can't borrow inside the closure above due to the outer iter borrow).
-        let ended_with_subs: Vec<(String, String, Vec<String>)> = shares
-            .iter()
-            .filter(|((_, sharer), _)| sharer.as_str() == public_key.as_str())
-            .flat_map(|((ch_id, _), active)| {
-                active
-                    .streams
-                    .iter()
-                    .filter(|(_, meta)| meta.session_id == session_id)
-                    .map(move |(sid, _)| {
-                        (
-                            ch_id.clone(),
-                            sid.clone(),
-                            active
-                                .cross_channel_subscribers
-                                .iter()
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-            })
-            .collect();
-        let _ = ended_streams; // superseded by ended_with_subs
-
-        // Remove only this session's streams from each ActiveShare entry.
-        // Drop the entire ActiveShare entry if streams becomes empty.
-        shares.retain(|(_, sharer), active| {
-            if sharer == &public_key {
-                active
-                    .streams
-                    .retain(|_, meta| meta.session_id != session_id);
-                !active.streams.is_empty()
-            } else {
-                true
+        shares.retain(|(ch_id, sharer), active| {
+            if sharer != &public_key {
+                return true;
             }
+            active.streams.retain(|sid, meta| {
+                let mine = meta.session_id == session_id;
+                if mine {
+                    ended.push((ch_id.clone(), sid.clone()));
+                }
+                !mine
+            });
+            !active.streams.is_empty()
         });
-
-        // Remove the disconnecting user as a cross-channel subscriber from all
-        // remaining shares (they may have been watching someone else's share).
-        for active in shares.values_mut() {
-            active.cross_channel_subscribers.remove(&public_key);
-        }
-
-        for (ch_id, stream_id, subscribers) in ended_with_subs {
-            for subscriber_pubkey in subscribers {
-                let ev = crate::routes::chat_models::ChatEvent::StreamSubscriptionEnded {
-                    to_pubkey: subscriber_pubkey.clone(),
-                    source_channel_id: ch_id.clone(),
-                    stream_id: stream_id.clone(),
-                };
-                let ws_msg = WsServerMessage::StreamSubscriptionEnded {
-                    source_channel_id: ch_id.clone(),
-                    stream_id: stream_id.clone(),
-                };
-                let json: std::sync::Arc<str> =
-                    std::sync::Arc::from(serde_json::to_string(&ws_msg).unwrap().as_str());
-                let _ = state.chat_tx.send((ev, json));
-            }
+        drop(shares);
+        for (channel_id, stream_id) in ended {
+            screen::announce_stopped(&state, channel_id, stream_id, public_key.clone());
         }
     }
 
@@ -1007,19 +824,10 @@ async fn dispatch_client_msg(
         WsClientMessage::ScreenShareStart { .. } => {
             screen::handle_screen_share_start(cs, state, ws_tx, msg).await
         }
-        WsClientMessage::ScreenShareChunk { .. } => {
-            screen::handle_screen_share_chunk_header(cs, msg)
-        }
         WsClientMessage::ScreenShareStop { .. } => {
             screen::handle_screen_share_stop(cs, state, msg).await
         }
         WsClientMessage::StreamList => screen::handle_stream_list(cs, state, ws_tx).await,
-        WsClientMessage::StreamSubscribe { .. } => {
-            screen::handle_stream_subscribe(cs, state, ws_tx, msg).await
-        }
-        WsClientMessage::StreamUnsubscribe { .. } => {
-            screen::handle_stream_unsubscribe(cs, state, msg).await
-        }
 
         // ── Bot mini-apps ──────────────────────────────────────────────────
         WsClientMessage::AppAnnounce { .. } => mini_app::handle_app_announce(cs, state, msg).await,

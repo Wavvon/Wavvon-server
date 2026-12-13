@@ -3,7 +3,6 @@ mod event_api;
 mod models;
 pub mod needs;
 mod registration;
-pub mod screenshare;
 pub mod voice;
 
 pub use audit::admin_audit_log;

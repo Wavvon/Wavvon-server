@@ -37,29 +37,12 @@ pub(super) struct ConnState {
     /// `set_status` changes this connection may still make, and when that
     /// was last topped up.
     pub status_allowance: Option<(f64, Instant)>,
-    /// Pending screen-share chunk header waiting for the binary frame.
-    /// Fields: (channel_id, stream_id, seq, is_init).
-    pub pending_chunk: Option<(String, String, u32, bool)>,
-    /// Per stream id: bytes this connection may still relay, and when the
-    /// allowance was last topped up. See `screen::within_bitrate`.
-    pub chunk_allowance: HashMap<String, (f64, Instant)>,
     /// Channels whose events this connection currently receives.
     pub subscribed: HashSet<String>,
     /// Streams for which `screen_share_started` has already been sent to this
-    /// client.  Keyed by (channel_id, stream_id).  Ensures the chunk relay arm
-    /// never delivers a chunk before the client knows the stream exists.
+    /// client.  Keyed by (channel_id, stream_id), so an announcement that
+    /// reaches it twice (at connect and from the broadcast) is sent once.
     pub notified_streams: HashSet<(String, String)>,
-    /// Set by `?streams=on_request` on the socket URL: this client opens each
-    /// stream it wants with `stream_subscribe`, and stream bytes reach it only
-    /// for those, its own channel included. Without it, every stream of the
-    /// channels it is subscribed to is pushed (#276).
-    pub streams_on_request: bool,
-    /// The streams this connection opened, by (channel_id, stream_id). Read
-    /// only when `streams_on_request` is set.
-    pub opened_streams: HashSet<(String, String)>,
-    /// (channel_id, stream_id) to the last relayed chunk a join replay
-    /// already covered; chunks up to it are not delivered again.
-    pub replay_cutoff: HashMap<(String, String), u64>,
     /// Rate-limit map for component interactions.
     /// Key: (user_pubkey, custom_id).  Value: last interaction instant.
     pub component_rate_limit: HashMap<(String, String), Instant>,
@@ -91,13 +74,8 @@ impl ConnState {
             watched_voice_channel: None,
             last_position_update: None,
             status_allowance: None,
-            pending_chunk: None,
-            chunk_allowance: HashMap::new(),
             subscribed,
             notified_streams: HashSet::new(),
-            streams_on_request: false,
-            opened_streams: HashSet::new(),
-            replay_cutoff: HashMap::new(),
             component_rate_limit: HashMap::new(),
             my_conversations,
             replay_buffer: Vec::new(),

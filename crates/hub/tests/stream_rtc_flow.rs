@@ -417,3 +417,75 @@ async fn ending_a_stream_stops_what_its_viewer_receives() {
     }
     assert_eq!(after.frames, 0, "the viewer still receives an ended stream");
 }
+
+async fn revoke_from_everyone(state: &AppState, perm: &str) {
+    sqlx::query(
+        "DELETE FROM role_permissions WHERE role_id = 'builtin-everyone' AND permission = $1",
+    )
+    .bind(perm)
+    .execute(&state.db)
+    .await
+    .unwrap();
+}
+
+/// Watching needs the access the channel gives to the room itself (reading
+/// it or joining its voice), and a room-only stream is for the room: anyone
+/// else is answered as if the stream were not there.
+#[tokio::test]
+async fn a_viewer_needs_the_channel_and_for_a_room_only_stream_the_room() {
+    let (base, state, _guard) = start_hub().await;
+    let sharer = Identity::generate();
+    let token_sharer = authenticate_http(&base, &sharer).await;
+    let ch = create_voice_channel(&base, &token_sharer, "sfu-access").await;
+    let mut ws_sharer = connect_ws(&base, &token_sharer).await;
+    join_voice(&mut ws_sharer, &ch.id).await;
+
+    let room_only = uuid::Uuid::new_v4().to_string();
+    send(
+        &mut ws_sharer,
+        json!({
+            "type": "screen_share_start",
+            "channel_id": ch.id,
+            "stream_id": room_only,
+            "kind": "screen",
+            "mime": "video/vp8",
+            "has_audio": false,
+            "audience": "room",
+        }),
+    )
+    .await;
+    let hub_wide = uuid::Uuid::new_v4().to_string();
+    start_stream(&mut ws_sharer, &ch.id, &hub_wide).await;
+    // Ordered behind both starts on the sharer's socket.
+    let (_own, sdp) = MediaPeer::new(Direction::SendOnly).await;
+    let own = offer(&mut ws_sharer, "stream_publish_offer", &hub_wide, &sdp).await;
+    assert_eq!(own["type"], "stream_publish_answer", "{own}");
+
+    // In the channel but not in the room: the hub-wide stream opens, the
+    // room-only one does not.
+    let outsider = Identity::generate();
+    let mut ws_outsider = connect_ws(&base, &authenticate_http(&base, &outsider).await).await;
+    let (_peer, sdp) = MediaPeer::new(Direction::RecvOnly).await;
+    let open = offer(&mut ws_outsider, "stream_view_offer", &hub_wide, &sdp).await;
+    assert_eq!(open["type"], "stream_view_answer", "{open}");
+    let (_peer, sdp) = MediaPeer::new(Direction::RecvOnly).await;
+    let refused = offer(&mut ws_outsider, "stream_view_offer", &room_only, &sdp).await;
+    assert_eq!(refused["type"], "stream_rtc_error", "{refused}");
+
+    // In the room: the room-only stream opens.
+    let member = Identity::generate();
+    let mut ws_member = connect_ws(&base, &authenticate_http(&base, &member).await).await;
+    join_voice(&mut ws_member, &ch.id).await;
+    let (_peer, sdp) = MediaPeer::new(Direction::RecvOnly).await;
+    let open = offer(&mut ws_member, "stream_view_offer", &room_only, &sdp).await;
+    assert_eq!(open["type"], "stream_view_answer", "{open}");
+
+    // Neither reading the channel nor joining its voice: nothing opens.
+    revoke_from_everyone(&state, "messages.read").await;
+    revoke_from_everyone(&state, "voice.join").await;
+    let stranger = Identity::generate();
+    let mut ws_stranger = connect_ws(&base, &authenticate_http(&base, &stranger).await).await;
+    let (_peer, sdp) = MediaPeer::new(Direction::RecvOnly).await;
+    let refused = offer(&mut ws_stranger, "stream_view_offer", &hub_wide, &sdp).await;
+    assert_eq!(refused["type"], "stream_rtc_error", "{refused}");
+}
