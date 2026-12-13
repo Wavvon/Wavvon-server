@@ -164,7 +164,7 @@ pub async fn list_notifications(
         if kind != "role" {
             return None;
         }
-        let id = crate::push::mentioned_roles(content, &held)
+        let id = crate::push::mentioned_names(content, &held)
             .into_iter()
             .next()?;
         held.iter().find(|(r, _)| *r == id).map(|(_, n)| n.clone())
