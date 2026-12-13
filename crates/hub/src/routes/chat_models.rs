@@ -376,13 +376,6 @@ pub enum ChatEvent {
         stream_id: String,
         sharer_pubkey: String,
     },
-    /// Notify a specific cross-channel subscriber that their subscribed stream ended.
-    /// `to_pubkey` is the subscriber; this is delivered only to their connection.
-    StreamSubscriptionEnded {
-        to_pubkey: String,
-        source_channel_id: String,
-        stream_id: String,
-    },
     /// A forum post/reply event (post_created, post_updated, post_deleted,
     /// reply_created, reply_updated, reply_deleted). The payload is the
     /// fully-serialised JSON value carried in the WS envelope.
@@ -472,12 +465,6 @@ impl ChatEvent {
             | ChatEvent::WhisperSignal { channel_id, .. }
             | ChatEvent::AppModal { channel_id }
             | ChatEvent::Soundboard { channel_id } => channel_id,
-            // StreamSubscriptionEnded is targeted by pubkey, not by channel subscription.
-            // Return an empty string so the WS dispatcher's channel filter never matches it
-            // (delivery is handled via the dedicated to_pubkey check below).
-            ChatEvent::StreamSubscriptionEnded {
-                source_channel_id, ..
-            } => source_channel_id,
             // ChannelsUpdated, HubUpdated, MemberOnline, MemberOffline,
             // WebhookDisabled are hub-wide; "" is never in any subscription
             // set — handled as special broadcast-to-all cases.
@@ -516,11 +503,6 @@ pub struct WsParams {
     /// A single-use, short-lived ticket from `POST /ws/ticket`, so the
     /// session token never appears in a URL.
     pub ticket: Option<String>,
-    /// `on_request`: this connection receives a stream's bytes only after
-    /// opening it with `stream_subscribe`, in its own channels too (#276).
-    /// A query parameter rather than a message because the hub replays
-    /// in-progress shares before it reads anything from the socket.
-    pub streams: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -610,13 +592,6 @@ pub enum WsClientMessage {
         #[serde(default)]
         audience: Option<String>,
     },
-    #[serde(rename = "screen_share_chunk")]
-    ScreenShareChunk {
-        channel_id: String,
-        stream_id: String,
-        seq: u32,
-        is_init: bool,
-    },
     #[serde(rename = "screen_share_stop")]
     ScreenShareStop {
         channel_id: String,
@@ -626,20 +601,6 @@ pub enum WsClientMessage {
     /// Hub replies with `HubStreams`.
     #[serde(rename = "stream_list")]
     StreamList,
-    /// Subscribe to an active stream from a channel the user isn't in voice on.
-    /// Authorization: user must have view access to `source_channel_id`.
-    /// Hub replays the init chunk and forwards subsequent chunks to this subscriber.
-    #[serde(rename = "stream_subscribe")]
-    StreamSubscribe {
-        source_channel_id: String,
-        stream_id: String,
-    },
-    /// Unsubscribe from a previously subscribed cross-channel stream.
-    #[serde(rename = "stream_unsubscribe")]
-    StreamUnsubscribe {
-        source_channel_id: String,
-        stream_id: String,
-    },
 
     // ---- Video signaling: client → hub ----
     #[serde(rename = "video_enable")]
@@ -955,14 +916,6 @@ pub enum WsServerMessage {
         mime: String,
         has_audio: bool,
     },
-    #[serde(rename = "screen_share_chunk")]
-    ScreenShareChunkOut {
-        channel_id: String,
-        stream_id: String,
-        sharer_pubkey: String,
-        seq: u32,
-        is_init: bool,
-    },
     #[serde(rename = "screen_share_stopped")]
     ScreenShareStopped {
         channel_id: String,
@@ -1014,24 +967,6 @@ pub enum WsServerMessage {
         candidate: String,
     },
 
-    /// Acknowledgement sent to a subscriber after StreamSubscribe succeeds.
-    /// The hub will now forward chunks for this stream to the subscriber.
-    /// If the stream has an init chunk cached, it is sent immediately after this message.
-    #[serde(rename = "stream_subscribed")]
-    StreamSubscribed {
-        source_channel_id: String,
-        stream_id: String,
-        sharer_pubkey: String,
-        kind: String,
-        mime: String,
-        has_audio: bool,
-    },
-    /// Sent when a subscribed stream stops (sharer stopped or disconnected).
-    #[serde(rename = "stream_subscription_ended")]
-    StreamSubscriptionEnded {
-        source_channel_id: String,
-        stream_id: String,
-    },
     /// Snapshot of all currently active streams across all channels visible to
     /// this user. Sent in response to a `stream_list` client message.
     #[serde(rename = "hub_streams")]

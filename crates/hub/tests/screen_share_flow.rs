@@ -139,28 +139,13 @@ async fn next_text(
     }
 }
 
-/// Read the next raw WS message, returning text or binary.
-async fn next_raw(
-    rx: &mut futures_util::stream::SplitStream<
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-    >,
-) -> TsMessage {
-    tokio::time::timeout(std::time::Duration::from_secs(15), rx.next())
-        .await
-        .expect("timed out waiting for WS message")
-        .unwrap()
-        .unwrap()
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
-/// Happy path: sharer sends start + chunk + stop; viewer receives them all.
+/// Happy path: sharer sends start + stop; viewer is told of both.
 #[tokio::test]
-async fn screen_share_start_chunk_stop_fan_out() {
+async fn screen_share_start_stop_fan_out() {
     let (base, _state, _guard) = start_hub().await;
 
     let sharer_id = Identity::generate();
@@ -208,36 +193,6 @@ async fn screen_share_start_chunk_stop_fan_out() {
     assert_eq!(started["kind"], "screen");
     assert_eq!(started["has_audio"], true);
 
-    // Sharer sends a chunk envelope then binary data
-    send_text(
-        &mut sharer_tx,
-        json!({
-            "type": "screen_share_chunk",
-            "channel_id": ch.id,
-            "stream_id": "stream-1",
-            "seq": 0,
-            "is_init": true,
-        }),
-    )
-    .await;
-
-    sharer_tx
-        .send(TsMessage::Binary(b"INIT_SEGMENT_BYTES".to_vec()))
-        .await
-        .unwrap();
-
-    // Viewer should receive the chunk envelope then the binary
-    let chunk_env = next_text(&mut viewer_rx).await;
-    assert_eq!(chunk_env["type"], "screen_share_chunk");
-    assert_eq!(chunk_env["seq"], 0);
-    assert_eq!(chunk_env["is_init"], true);
-
-    let binary_msg = next_raw(&mut viewer_rx).await;
-    assert!(matches!(binary_msg, TsMessage::Binary(_)));
-    if let TsMessage::Binary(data) = binary_msg {
-        assert_eq!(&data[..], b"INIT_SEGMENT_BYTES");
-    }
-
     // Sharer sends stop
     send_text(
         &mut sharer_tx,
@@ -252,208 +207,6 @@ async fn screen_share_start_chunk_stop_fan_out() {
     let stopped = next_text(&mut viewer_rx).await;
     assert_eq!(stopped["type"], "screen_share_stopped");
     assert_eq!(stopped["stream_id"], "stream-1");
-}
-
-/// Late joiner: viewer connects after the init chunk is cached and receives it on subscribe.
-#[tokio::test]
-async fn late_joiner_receives_init_chunk() {
-    let (base, _state, _guard) = start_hub().await;
-
-    let sharer_id = Identity::generate();
-    let viewer_id = Identity::generate();
-
-    let sharer_token = authenticate_http(&base, &sharer_id).await;
-    let viewer_token = authenticate_http(&base, &viewer_id).await;
-
-    let ch = create_channel(&base, &sharer_token, "video").await;
-
-    let (mut sharer_tx, _sharer_rx) = connect_ws(&base, &sharer_token).await;
-
-    // Sharer starts, sends init chunk
-    send_text(
-        &mut sharer_tx,
-        json!({ "type": "subscribe", "channel_id": ch.id }),
-    )
-    .await;
-    send_text(
-        &mut sharer_tx,
-        json!({
-            "type": "screen_share_start",
-            "channel_id": ch.id,
-            "stream_id": "str-abc",
-            "kind": "screen",
-            "mime": "video/webm;codecs=vp8",
-            "has_audio": false,
-        }),
-    )
-    .await;
-
-    send_text(
-        &mut sharer_tx,
-        json!({
-            "type": "screen_share_chunk",
-            "channel_id": ch.id,
-            "stream_id": "str-abc",
-            "seq": 0,
-            "is_init": true,
-        }),
-    )
-    .await;
-    sharer_tx
-        .send(TsMessage::Binary(b"WEBM_INIT".to_vec()))
-        .await
-        .unwrap();
-
-    // Give the hub a moment to process the chunk and cache it
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-    // Late viewer now connects and subscribes
-    let (mut viewer_tx, mut viewer_rx) = connect_ws(&base, &viewer_token).await;
-    send_text(
-        &mut viewer_tx,
-        json!({ "type": "subscribe", "channel_id": ch.id }),
-    )
-    .await;
-
-    // Should receive screen_share_started
-    let started = next_text(&mut viewer_rx).await;
-    assert_eq!(started["type"], "screen_share_started");
-    assert_eq!(started["stream_id"], "str-abc");
-
-    // Then a synthetic init chunk envelope
-    let chunk_env = next_text(&mut viewer_rx).await;
-    assert_eq!(chunk_env["type"], "screen_share_chunk");
-    assert_eq!(chunk_env["is_init"], true);
-
-    // Then the binary init segment
-    let binary = next_raw(&mut viewer_rx).await;
-    assert!(matches!(binary, TsMessage::Binary(_)));
-    if let TsMessage::Binary(data) = binary {
-        assert_eq!(&data[..], b"WEBM_INIT");
-    }
-}
-
-type WsSink = futures_util::stream::SplitSink<
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-    TsMessage,
->;
-
-fn webm_el(id: &[u8], body: &[u8]) -> Vec<u8> {
-    let mut v = id.to_vec();
-    v.extend_from_slice(&[0x40 | (body.len() >> 8) as u8, body.len() as u8]);
-    v.extend_from_slice(body);
-    v
-}
-
-/// A WebM cluster of unknown size holding one video block on track 1.
-fn webm_cluster(key: bool, payload: &[u8]) -> Vec<u8> {
-    let mut v = vec![
-        0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    ];
-    let mut block = vec![0x81, 0, 0, if key { 0x80 } else { 0 }];
-    block.extend_from_slice(payload);
-    v.extend(webm_el(&[0xA3], &block));
-    v
-}
-
-fn webm_header() -> Vec<u8> {
-    let mut v = webm_el(&[0x1A, 0x45, 0xDF, 0xA3], &[0x42, 0x86, 0x81, 0x01]);
-    v.extend_from_slice(&[
-        0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-    ]);
-    let entry = webm_el(
-        &[0xAE],
-        &[webm_el(&[0xD7], &[1]), webm_el(&[0x83], &[1])].concat(),
-    );
-    v.extend(webm_el(&[0x16, 0x54, 0xAE, 0x6B], &entry));
-    v
-}
-
-async fn send_late_chunk(
-    tx: &mut WsSink,
-    channel_id: &str,
-    seq: u32,
-    is_init: bool,
-    bytes: Vec<u8>,
-) {
-    send_text(
-        tx,
-        json!({ "type": "screen_share_chunk", "channel_id": channel_id, "stream_id": "str-late", "seq": seq, "is_init": is_init }),
-    )
-    .await;
-    tx.send(TsMessage::Binary(bytes)).await.unwrap();
-}
-
-/// A viewer joining mid-stream gets the header and the bytes since the newest
-/// keyframe, then live chunks from there on and none of those twice
-/// (Wavvon-clients#486). The first chunk alone left it decoding slices from
-/// the middle of the stream.
-#[tokio::test]
-async fn late_joiner_receives_header_and_newest_keyframe_group() {
-    let (base, _state, _guard) = start_hub().await;
-    let sharer_id = Identity::generate();
-    let viewer_id = Identity::generate();
-    let sharer_token = authenticate_http(&base, &sharer_id).await;
-    let viewer_token = authenticate_http(&base, &viewer_id).await;
-    let ch = create_channel(&base, &sharer_token, "late").await;
-
-    let (mut sharer_tx, _sharer_rx) = connect_ws(&base, &sharer_token).await;
-    send_text(
-        &mut sharer_tx,
-        json!({ "type": "subscribe", "channel_id": ch.id }),
-    )
-    .await;
-    send_text(
-        &mut sharer_tx,
-        json!({ "type": "screen_share_start", "channel_id": ch.id, "stream_id": "str-late", "kind": "screen", "mime": "video/webm;codecs=vp8", "has_audio": false }),
-    )
-    .await;
-
-    let header = webm_header();
-    let newest = webm_cluster(true, b"key-2");
-    send_late_chunk(
-        &mut sharer_tx,
-        &ch.id,
-        0,
-        true,
-        [header.clone(), webm_cluster(true, b"key-1")].concat(),
-    )
-    .await;
-    send_late_chunk(
-        &mut sharer_tx,
-        &ch.id,
-        1,
-        false,
-        webm_cluster(false, b"delta"),
-    )
-    .await;
-    send_late_chunk(&mut sharer_tx, &ch.id, 2, false, newest.clone()).await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-    let (mut viewer_tx, mut viewer_rx) = connect_ws(&base, &viewer_token).await;
-    send_text(
-        &mut viewer_tx,
-        json!({ "type": "subscribe", "channel_id": ch.id }),
-    )
-    .await;
-    assert_eq!(
-        next_text(&mut viewer_rx).await["type"],
-        "screen_share_started"
-    );
-
-    let mut received = Vec::new();
-    send_late_chunk(&mut sharer_tx, &ch.id, 3, false, b"live-tail".to_vec()).await;
-    for _ in 0..3 {
-        let env = next_text(&mut viewer_rx).await;
-        assert_eq!(env["type"], "screen_share_chunk");
-        let TsMessage::Binary(data) = next_raw(&mut viewer_rx).await else {
-            panic!("expected a binary frame after the envelope");
-        };
-        received.push((env["is_init"].as_bool().unwrap(), data.to_vec()));
-    }
-    assert_eq!(received[0], (true, header));
-    assert_eq!(received[1], (false, newest));
-    assert_eq!(received[2], (false, b"live-tail".to_vec()));
 }
 
 /// Co-op multi-stream: multiple users can share simultaneously in the same channel.
@@ -532,28 +285,6 @@ async fn multiple_concurrent_sharers_allowed() {
         "Bob should be allowed to share alongside Alice"
     );
     assert_eq!(bob_start["stream_id"], "bob-stream");
-
-    // Bob's own WS should NOT have received an error
-    // (send a benign chunk to provoke a response and check it isn't an error)
-    send_text(
-        &mut bob_tx,
-        json!({
-            "type": "screen_share_chunk",
-            "channel_id": ch.id,
-            "stream_id": "bob-stream",
-            "seq": 0,
-            "is_init": true,
-        }),
-    )
-    .await;
-    bob_tx
-        .send(TsMessage::Binary(b"BOB_INIT".to_vec()))
-        .await
-        .unwrap();
-
-    let chunk_env = next_text(&mut viewer_rx).await;
-    assert_eq!(chunk_env["type"], "screen_share_chunk");
-    assert_ne!(chunk_env["type"], "error", "No error from Bob's share");
 }
 
 /// Wait for a text frame of the given `type`, skipping everything else.
@@ -653,208 +384,6 @@ async fn camera_needs_its_own_permission() {
         .await
         .get(&room.id)
         .is_none_or(|set| set.is_empty()));
-}
-
-/// Ping and return the first text frame, so a test can tell whether anything
-/// was queued for this connection before the pong.
-async fn first_after_ping(
-    tx: &mut futures_util::stream::SplitSink<
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-        TsMessage,
-    >,
-    rx: &mut futures_util::stream::SplitStream<
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-    >,
-) -> Value {
-    send_text(tx, json!({ "type": "ping", "nonce": 7 })).await;
-    next_text(rx).await
-}
-
-async fn send_chunk(
-    tx: &mut futures_util::stream::SplitSink<
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-        TsMessage,
-    >,
-    channel_id: &str,
-    seq: u64,
-    bytes: &[u8],
-) {
-    send_text(
-        tx,
-        json!({
-            "type": "screen_share_chunk",
-            "channel_id": channel_id,
-            "stream_id": "s-req",
-            "seq": seq,
-            "is_init": seq == 0,
-        }),
-    )
-    .await;
-    tx.send(TsMessage::Binary(bytes.to_vec())).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-}
-
-/// #276: a connection that was opened with `?streams=on_request` hears that a stream
-/// started, but gets its bytes only between `stream_subscribe` and
-/// `stream_unsubscribe` -- in its own channel too.
-#[tokio::test]
-async fn streams_on_request_flow_only_once_opened() {
-    let (base, _state, _guard) = start_hub().await;
-    let sharer_token = authenticate_http(&base, &Identity::generate()).await;
-    let viewer_token = authenticate_http(&base, &Identity::generate()).await;
-    let ch = create_channel(&base, &sharer_token, "general").await;
-
-    let (mut viewer_tx, mut viewer_rx) =
-        connect_ws(&base, &format!("{viewer_token}&streams=on_request")).await;
-    send_text(
-        &mut viewer_tx,
-        json!({ "type": "subscribe", "channel_id": ch.id }),
-    )
-    .await;
-
-    let (mut sharer_tx, _sharer_rx) = connect_ws(&base, &sharer_token).await;
-    send_text(
-        &mut sharer_tx,
-        json!({ "type": "subscribe", "channel_id": ch.id }),
-    )
-    .await;
-    send_text(
-        &mut sharer_tx,
-        json!({
-            "type": "screen_share_start",
-            "channel_id": ch.id,
-            "stream_id": "s-req",
-            "kind": "screen",
-            "mime": "video/webm",
-            "has_audio": false,
-        }),
-    )
-    .await;
-    let started = next_text(&mut viewer_rx).await;
-    assert_eq!(started["type"], "screen_share_started");
-
-    send_chunk(&mut sharer_tx, &ch.id, 0, b"INIT").await;
-    send_chunk(&mut sharer_tx, &ch.id, 1, b"ONE").await;
-    assert_eq!(
-        first_after_ping(&mut viewer_tx, &mut viewer_rx).await["type"],
-        "pong",
-        "nothing flows before the stream is opened"
-    );
-
-    send_text(
-        &mut viewer_tx,
-        json!({ "type": "stream_subscribe", "source_channel_id": ch.id, "stream_id": "s-req" }),
-    )
-    .await;
-    assert_eq!(next_text(&mut viewer_rx).await["type"], "stream_subscribed");
-    assert_eq!(next_text(&mut viewer_rx).await["is_init"], true);
-    assert!(matches!(next_raw(&mut viewer_rx).await, TsMessage::Binary(b) if &b[..] == b"INIT"));
-
-    send_chunk(&mut sharer_tx, &ch.id, 2, b"TWO").await;
-    assert_eq!(next_text(&mut viewer_rx).await["seq"], 2);
-    assert!(matches!(next_raw(&mut viewer_rx).await, TsMessage::Binary(b) if &b[..] == b"TWO"));
-
-    send_text(
-        &mut viewer_tx,
-        json!({ "type": "stream_unsubscribe", "source_channel_id": ch.id, "stream_id": "s-req" }),
-    )
-    .await;
-    send_chunk(&mut sharer_tx, &ch.id, 3, b"THREE").await;
-    assert_eq!(
-        first_after_ping(&mut viewer_tx, &mut viewer_rx).await["type"],
-        "pong",
-        "nothing flows after the stream is closed"
-    );
-}
-
-/// #276: a late joiner on request is told about the stream but is not handed
-/// its init segment until it opens it.
-#[tokio::test]
-async fn streams_on_request_late_joiner_gets_no_init() {
-    let (base, _state, _guard) = start_hub().await;
-    let sharer_token = authenticate_http(&base, &Identity::generate()).await;
-    let viewer_token = authenticate_http(&base, &Identity::generate()).await;
-    let ch = create_channel(&base, &sharer_token, "general").await;
-
-    let (mut sharer_tx, _sharer_rx) = connect_ws(&base, &sharer_token).await;
-    send_text(
-        &mut sharer_tx,
-        json!({ "type": "subscribe", "channel_id": ch.id }),
-    )
-    .await;
-    send_text(
-        &mut sharer_tx,
-        json!({
-            "type": "screen_share_start",
-            "channel_id": ch.id,
-            "stream_id": "s-req",
-            "kind": "screen",
-            "mime": "video/webm",
-            "has_audio": false,
-        }),
-    )
-    .await;
-    send_chunk(&mut sharer_tx, &ch.id, 0, b"INIT").await;
-
-    let (mut viewer_tx, mut viewer_rx) =
-        connect_ws(&base, &format!("{viewer_token}&streams=on_request")).await;
-    send_text(
-        &mut viewer_tx,
-        json!({ "type": "subscribe", "channel_id": ch.id }),
-    )
-    .await;
-    assert_eq!(
-        next_text(&mut viewer_rx).await["type"],
-        "screen_share_started"
-    );
-    assert_eq!(
-        first_after_ping(&mut viewer_tx, &mut viewer_rx).await["type"],
-        "pong"
-    );
-}
-
-/// #282: knowing a channel id and a stream id is not access. A member who can
-/// neither read the source channel nor join its voice is refused the stream.
-#[tokio::test]
-async fn stream_subscribe_needs_access_to_the_source_channel() {
-    let (base, state, _guard) = start_hub().await;
-    let owner_token = authenticate_http(&base, &Identity::generate()).await;
-    let ch = create_channel(&base, &owner_token, "private").await;
-    let viewer_token = authenticate_http(&base, &Identity::generate()).await;
-    revoke_from_everyone(&state, "messages.read").await;
-    revoke_from_everyone(&state, "voice.join").await;
-
-    let (mut owner_tx, _owner_rx) = connect_ws(&base, &owner_token).await;
-    send_text(
-        &mut owner_tx,
-        json!({
-            "type": "screen_share_start",
-            "channel_id": ch.id,
-            "stream_id": "s-private",
-            "kind": "screen",
-            "mime": "video/webm",
-            "has_audio": false,
-        }),
-    )
-    .await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert!(!state.screen_shares.read().await.is_empty());
-
-    let (mut viewer_tx, mut viewer_rx) = connect_ws(&base, &viewer_token).await;
-    send_text(
-        &mut viewer_tx,
-        json!({ "type": "stream_subscribe", "source_channel_id": ch.id, "stream_id": "s-private" }),
-    )
-    .await;
-    let reply = next_text(&mut viewer_rx).await;
-    assert_eq!(reply["type"], "error");
-    assert_eq!(reply["context"], "stream_subscribe");
 }
 
 /// #278: a hub caps the quality a share may declare. The cap is public on
@@ -980,64 +509,6 @@ async fn video_offers_need_the_call_and_a_camera() {
     assert_eq!(got["from_pubkey"], carol.public_key_hex());
 }
 
-/// #297: a chunk for a stream id the sender did not start is dropped, so
-/// nobody can inject frames into someone else's share.
-#[tokio::test]
-async fn a_chunk_for_someone_elses_stream_is_dropped() {
-    let (base, _state, _guard) = start_hub().await;
-    let alice_token = authenticate_http(&base, &Identity::generate()).await;
-    let mallory_token = authenticate_http(&base, &Identity::generate()).await;
-    let viewer_token = authenticate_http(&base, &Identity::generate()).await;
-    let ch = create_channel(&base, &alice_token, "general").await;
-
-    let (mut viewer_tx, mut viewer_rx) = connect_ws(&base, &viewer_token).await;
-    let (mut alice_tx, _alice_rx) = connect_ws(&base, &alice_token).await;
-    let (mut mallory_tx, _mallory_rx) = connect_ws(&base, &mallory_token).await;
-    for tx in [&mut viewer_tx, &mut alice_tx, &mut mallory_tx] {
-        send_text(tx, json!({ "type": "subscribe", "channel_id": ch.id })).await;
-    }
-    send_text(
-        &mut alice_tx,
-        json!({
-            "type": "screen_share_start",
-            "channel_id": ch.id,
-            "stream_id": "alice-stream",
-            "kind": "screen",
-            "mime": "video/webm",
-            "has_audio": false,
-        }),
-    )
-    .await;
-    assert_eq!(
-        next_text(&mut viewer_rx).await["type"],
-        "screen_share_started"
-    );
-
-    for is_init in [true, false] {
-        send_text(
-            &mut mallory_tx,
-            json!({
-                "type": "screen_share_chunk",
-                "channel_id": ch.id,
-                "stream_id": "alice-stream",
-                "seq": 1,
-                "is_init": is_init,
-            }),
-        )
-        .await;
-        mallory_tx
-            .send(TsMessage::Binary(b"FORGED".to_vec()))
-            .await
-            .unwrap();
-    }
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert_eq!(
-        first_after_ping(&mut viewer_tx, &mut viewer_rx).await["type"],
-        "pong",
-        "no forged chunk reaches the viewer"
-    );
-}
-
 /// A room-only share (`audience: "room"`) is announced and listed to the
 /// members of the voice room and to nobody else who can see the channel.
 #[tokio::test]
@@ -1099,7 +570,7 @@ async fn a_room_only_share_stays_in_the_room() {
 }
 
 /// Subscribing to the channel after a room-only share started announces it
-/// and replays its frames to the room's members only.
+/// to the room's members only.
 #[tokio::test]
 async fn a_late_subscriber_outside_the_room_gets_no_room_only_share() {
     let (base, state, _guard) = start_hub().await;
@@ -1134,21 +605,6 @@ async fn a_late_subscriber_outside_the_room_gets_no_room_only_share() {
         }),
     )
     .await;
-    send_text(
-        &mut sharer_tx,
-        json!({
-            "type": "screen_share_chunk",
-            "channel_id": ch.id,
-            "stream_id": "room-late-1",
-            "seq": 0,
-            "is_init": true,
-        }),
-    )
-    .await;
-    sharer_tx
-        .send(TsMessage::Binary(vec![1u8, 2, 3]))
-        .await
-        .unwrap();
     // The share is registered before the outsider subscribes.
     let mut registered = false;
     for _ in 0..100 {
@@ -1178,12 +634,57 @@ async fn a_late_subscriber_outside_the_room_gets_no_room_only_share() {
             v["type"], "screen_share_started",
             "an outsider was told: {v}"
         );
-        assert_ne!(
-            v["type"], "screen_share_chunk",
-            "an outsider got a frame: {v}"
-        );
         if v["type"] == "hub_streams" {
             break;
         }
     }
+}
+
+/// A sharer whose socket closes takes its streams with it, and the channel
+/// is told: a viewer would otherwise keep a tile for a stream nobody sends.
+#[tokio::test]
+async fn a_sharer_disconnecting_announces_its_streams_ended() {
+    let (base, state, _guard) = start_hub().await;
+    let sharer_id = Identity::generate();
+    let viewer_id = Identity::generate();
+    let sharer_token = authenticate_http(&base, &sharer_id).await;
+    let viewer_token = authenticate_http(&base, &viewer_id).await;
+    let ch = create_channel(&base, &sharer_token, "gone").await;
+
+    let (mut viewer_tx, mut viewer_rx) = connect_ws(&base, &viewer_token).await;
+    send_text(
+        &mut viewer_tx,
+        json!({ "type": "subscribe", "channel_id": ch.id }),
+    )
+    .await;
+    let (mut sharer_tx, sharer_rx) = connect_ws(&base, &sharer_token).await;
+    send_text(
+        &mut sharer_tx,
+        json!({
+            "type": "screen_share_start",
+            "channel_id": ch.id,
+            "stream_id": "gone-1",
+            "kind": "screen",
+            "mime": "video/vp8",
+            "has_audio": false,
+        }),
+    )
+    .await;
+    let started = wait_for_type(&mut viewer_rx, "screen_share_started").await;
+    assert_eq!(started["stream_id"], "gone-1");
+
+    sharer_tx.close().await.unwrap();
+    drop(sharer_rx);
+    let stopped = wait_for_type(&mut viewer_rx, "screen_share_stopped").await;
+    assert_eq!(stopped["stream_id"], "gone-1");
+    assert_eq!(stopped["sharer_pubkey"], sharer_id.public_key_hex());
+    assert!(
+        !state
+            .screen_shares
+            .read()
+            .await
+            .keys()
+            .any(|(c, _)| c == &ch.id),
+        "the stream outlived its sharer's socket"
+    );
 }

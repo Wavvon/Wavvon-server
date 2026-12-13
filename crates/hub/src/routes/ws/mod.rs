@@ -95,7 +95,6 @@ pub async fn ws_handler(
     };
     let auth = crate::auth::handlers::validate_ws_token(&state, &token).await?;
     let public_key = auth.public_key;
-    let streams_on_request = params.streams.as_deref() == Some("on_request");
 
     let open = state
         .ws_key_senders
@@ -134,8 +133,9 @@ pub async fn ws_handler(
         &public_key[..16.min(public_key.len())]
     );
 
-    // The library default is 64 MiB a message. The largest legitimate frame
-    // is a screen-share chunk, a second or so of video.
+    // The library default is 64 MiB a message. Every frame is JSON text now
+    // (screen-share media left the socket for WebRTC); this is a ceiling, not
+    // a size anything legitimate approaches.
     let ws = ws
         .max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES);
@@ -146,7 +146,6 @@ pub async fn ws_handler(
             public_key,
             auth.mini_app_channel_id,
             alliance_voice_channel,
-            streams_on_request,
         )
     }))
 }

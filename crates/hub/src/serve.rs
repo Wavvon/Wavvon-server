@@ -385,7 +385,6 @@ pub async fn run(
     )>(4096);
     let (voice_event_tx, _) = broadcast::channel(1024);
     let (dm_tx, _) = broadcast::channel(1024);
-    let (screen_share_tx, _) = broadcast::channel(1024);
 
     // Farm integration: fetch the farm pubkey from farm_url if set.
     let farm_url = settings.farm_url.clone();
@@ -472,7 +471,6 @@ pub async fn run(
         online_users: RwLock::new(HashMap::new()),
         screen_shares: RwLock::new(HashMap::new()),
         federated_masters: RwLock::new(HashMap::new()),
-        screen_share_tx,
         app_sessions: RwLock::new(HashMap::new()),
         farm_url,
         cached_farm_pubkey,
@@ -500,7 +498,6 @@ pub async fn run(
         allow_private_webhooks: settings.allow_private_webhooks,
         accept_unbound_auth: false,
         metrics_enabled: settings.metrics,
-        http_video_stream_budget: settings.http_video_stream_budget as usize,
         lan_mode: settings.lan_mode,
         lan_tls_mode: lan_tls_tier.clone(),
         lan_fingerprint: lan_fingerprint.clone(),

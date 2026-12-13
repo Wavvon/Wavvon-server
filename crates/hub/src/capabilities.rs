@@ -19,6 +19,9 @@
 //! waits for a major (decisions.md, "Wire changes are additive").
 //! The one exception was the pre-1.0 prune (Wavvon-server#198): strings
 //! every hub a 1.0 client can meet advertises, and no client tested, went.
+//! The second was `screenshare.onrequest` (Wavvon-server#591): the chunk
+//! relay it described was removed outright, and a client meeting a hub
+//! without `streams.webrtc` cannot show its streams either way.
 //!
 //! Keep it sorted; the test below enforces that so two features added in
 //! parallel conflict in the merge instead of landing twice.
@@ -326,12 +329,6 @@ pub const CAPABILITIES: &[&str] = &[
     // `screen_share_start` declaring more is refused (#278). An older hub has
     // no caps to show and ignores the declared values.
     "screenshare.limits",
-    // A WebSocket opened with `?streams=on_request` receives a stream's bytes
-    // only after opening it with `stream_subscribe`, in its own voice channel
-    // too, and `stream_unsubscribe` closes it again (#276). Gated so a client
-    // asks for it only to a hub that will honour it; an older hub pushes every
-    // stream of the channel to everyone in it.
-    "screenshare.onrequest",
     // `GET /hub/settings` carries `lobby_enabled` and `challenge_difficulty`,
     // and each `GET /admin/recovery/pending` entry its `threshold`. Gated so a
     // settings page shows the stored value only where the hub serves it; on an
