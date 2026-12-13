@@ -548,6 +548,19 @@ pub enum WsClientMessage {
     /// `voice_joined`. Answered with `voice_rtc_answer`.
     #[serde(rename = "voice_rtc_offer")]
     VoiceRtcOffer { token: String, sdp: String },
+    /// A sharer's SDP offer carrying one of its streams to the hub
+    /// (screen-share-sfu.md): send-only, one VP8 video line and, on a stream
+    /// that declared audio, one Opus audio line. Answered with
+    /// `stream_publish_answer`, or `stream_rtc_error`.
+    #[serde(rename = "stream_publish_offer")]
+    StreamPublishOffer { stream_id: String, sdp: String },
+    /// A viewer's receive-only SDP offer for a stream. Answered with
+    /// `stream_view_answer`, or `stream_rtc_error`.
+    #[serde(rename = "stream_view_offer")]
+    StreamViewOffer { stream_id: String, sdp: String },
+    /// Closes this session's viewer connection for a stream.
+    #[serde(rename = "stream_view_close")]
+    StreamViewClose { stream_id: String },
     #[serde(rename = "voice_speaking")]
     VoiceSpeaking { channel_id: String, speaking: bool },
     /// The sender0027s own mute and deafen state, for the room to show.
@@ -893,6 +906,15 @@ pub enum WsServerMessage {
     /// candidates. The voice data channel is negotiated out of band (stream 0).
     #[serde(rename = "voice_rtc_answer")]
     VoiceRtcAnswer { sdp: String },
+    /// The hub's SDP answer to `stream_publish_offer`.
+    #[serde(rename = "stream_publish_answer")]
+    StreamPublishAnswer { stream_id: String, sdp: String },
+    /// The hub's SDP answer to `stream_view_offer`.
+    #[serde(rename = "stream_view_answer")]
+    StreamViewAnswer { stream_id: String, sdp: String },
+    /// A stream offer the hub refused or could not answer; nothing opened.
+    #[serde(rename = "stream_rtc_error")]
+    StreamRtcError { stream_id: String, message: String },
     #[serde(rename = "voice_roster_update")]
     VoiceRosterUpdate {
         channel_id: String,

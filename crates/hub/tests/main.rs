@@ -108,6 +108,7 @@ mod slowmode_flow;
 mod soundboard_flow;
 mod squad_rooms_flow;
 mod stickers_flow;
+mod stream_rtc_flow;
 mod subkey_revocation_relay_flow;
 mod survey_flow;
 mod tags_badges_flow;

@@ -17,7 +17,7 @@ const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2
 /// stall, short enough that a phantom voice participant clears in a minute
 /// rather than never.
 const KEEPALIVE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(65);
-use super::handlers::{app, chat, mini_app, screen, voice};
+use super::handlers::{app, chat, mini_app, screen, stream_rtc, voice};
 use super::voice::get_voice_roster;
 
 pub(super) async fn handle_socket(
@@ -684,6 +684,9 @@ pub(super) async fn handle_socket(
     if let Some(ch_id) = cs.voice_channel {
         leave_voice(&state, &public_key, &ch_id).await;
     }
+    if let Some(rtc) = state.voice_rtc.get() {
+        rtc.close_session(cs.session_id.clone());
+    }
 
     {
         let mut shares = state.screen_shares.write().await;
@@ -879,6 +882,9 @@ fn msg_kind(msg: &WsClientMessage) -> &'static str {
     match msg {
         WsClientMessage::Subscribe { .. } => "subscribe",
         WsClientMessage::Unsubscribe { .. } => "unsubscribe",
+        WsClientMessage::StreamPublishOffer { .. } => "stream_publish_offer",
+        WsClientMessage::StreamViewOffer { .. } => "stream_view_offer",
+        WsClientMessage::StreamViewClose { .. } => "stream_view_close",
         WsClientMessage::Typing { .. } => "typing",
         WsClientMessage::SetStatus { .. } => "set_status",
         WsClientMessage::DmTyping { .. } => "dm_typing",
@@ -1031,6 +1037,11 @@ async fn dispatch_client_msg(
         }
         WsClientMessage::VoiceRtcOffer { .. } => {
             voice::handle_voice_rtc_offer(cs, state, ws_tx, msg).await
+        }
+        WsClientMessage::StreamPublishOffer { .. }
+        | WsClientMessage::StreamViewOffer { .. }
+        | WsClientMessage::StreamViewClose { .. } => {
+            stream_rtc::handle_stream_rtc(cs, state, ws_tx, msg).await
         }
 
         // ── Bots ───────────────────────────────────────────────────────────

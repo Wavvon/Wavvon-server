@@ -347,6 +347,11 @@ pub const CAPABILITIES: &[&str] = &[
     // `sticker_id` on a message (stickers.md). Gated so a client offers the
     // picker only where `POST /channels/{id}/stickers` exists.
     "stickers",
+    // Screen-share streams over WebRTC through the hub (screen-share-sfu.md):
+    // after `screen_share_start`, the sharer sends `stream_publish_offer` and
+    // a viewer `stream_view_offer`, answered with SDP. A client carries
+    // streams this way only here.
+    "streams.webrtc",
     // A member of an allied hub can join voice in a channel this hub shares
     // with that alliance: the mint route on their hub, the grant field on
     // `/auth/verify` here, and the visitor scope behind it (alliances.md).
