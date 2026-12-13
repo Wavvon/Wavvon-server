@@ -148,6 +148,7 @@ pub async fn create_role(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     }
 
+    announce_roles_updated(&state);
     Ok((
         StatusCode::CREATED,
         Json(RoleResponse {
@@ -332,6 +333,7 @@ pub async fn update_role(
         });
     }
 
+    announce_roles_updated(&state);
     Ok(Json(RoleResponse {
         id: updated.id,
         name: updated.name,
@@ -394,6 +396,7 @@ pub async fn delete_role(
     delete_role_rows(&mut tx, &role_id).await.map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
     state.recheck_access_of(holders).await;
+    announce_roles_updated(&state);
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -433,6 +436,7 @@ pub async fn assign_role(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     if inserted.rows_affected() > 0 {
+        announce_roles_updated(&state);
         crate::apps::events::publish_hub_event(
             &state,
             "role.assigned",
@@ -509,6 +513,7 @@ pub async fn remove_role(
     state.close_sessions_of(&public_key).await;
 
     if removed.rows_affected() > 0 {
+        announce_roles_updated(&state);
         crate::apps::events::publish_hub_event(
             &state,
             "role.unassigned",
@@ -619,8 +624,23 @@ pub async fn reorder_roles(
     tx.commit()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    announce_roles_updated(&state);
 
     list_roles(State(state), user).await
+}
+
+/// Tells every connected client that roles changed (the list, or who holds
+/// one), so a member's own roles and the composer's `@role` list do not wait
+/// for a reload.
+pub(crate) fn announce_roles_updated(state: &AppState) {
+    let json: Arc<str> = Arc::from(
+        serde_json::to_string(&crate::routes::chat_models::WsServerMessage::RolesUpdated)
+            .unwrap()
+            .as_str(),
+    );
+    let _ = state
+        .chat_tx
+        .send((crate::routes::chat_models::ChatEvent::RolesUpdated, json));
 }
 
 /// The priorities `roles` already hold (highest first), nudged down where two

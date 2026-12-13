@@ -101,6 +101,7 @@ mod role_categories_flow;
 mod role_mentions_flow;
 mod role_order_flow;
 mod roles_flow;
+mod roles_updated_broadcast_flow;
 mod screen_share_flow;
 mod search_flow;
 mod slowmode_flow;

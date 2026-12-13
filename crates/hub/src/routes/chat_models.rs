@@ -427,6 +427,9 @@ pub enum ChatEvent {
     /// Payload-free — clients just refetch /info. Same broadcast-to-all handling
     /// as `ChannelsUpdated`.
     HubUpdated,
+    /// Hub-wide notification that roles changed: the hub's list, or who holds
+    /// one. Payload-free; clients read their roles and the list again.
+    RolesUpdated,
     /// A user's first WS session connected; delivered hub-wide.
     MemberOnline { public_key: String },
     /// A user's last WS session disconnected; delivered hub-wide.
@@ -480,6 +483,7 @@ impl ChatEvent {
             // set — handled as special broadcast-to-all cases.
             ChatEvent::ChannelsUpdated
             | ChatEvent::HubUpdated
+            | ChatEvent::RolesUpdated
             | ChatEvent::MemberOnline { .. }
             | ChatEvent::MemberOffline { .. }
             | ChatEvent::MemberUpdated { .. }
@@ -1103,6 +1107,11 @@ pub enum WsServerMessage {
     /// Hub-wide signal that hub branding/settings changed; clients should re-fetch /info.
     #[serde(rename = "hub_updated")]
     HubUpdated,
+
+    /// Hub-wide signal that roles changed (created, edited, deleted,
+    /// reordered, assigned or removed); clients re-fetch /me and /roles.
+    #[serde(rename = "roles_updated")]
+    RolesUpdated,
 
     /// To a recovery contact: a rotation request naming them as a contact
     /// just opened. Clients refetch `GET /recovery/requests/to-attest`.
