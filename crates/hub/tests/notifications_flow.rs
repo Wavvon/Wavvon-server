@@ -190,3 +190,24 @@ async fn a_deleted_message_takes_its_notification_with_it() {
     assert!(list.is_empty(), "{list:?}");
     assert_eq!(mention_count(&t, &t.bob).await, 0);
 }
+
+#[tokio::test]
+async fn a_display_name_with_a_space_is_mentioned_whole() {
+    let t = two_members().await;
+    t.server
+        .patch("/me")
+        .authorization_bearer(&t.bob)
+        .json(&json!({ "display_name": "Bob Builder" }))
+        .await
+        .assert_status_ok();
+
+    send(
+        &t,
+        &t.alice,
+        json!({ "content": "@Bob Builder can we fix it?" }),
+    )
+    .await;
+    let list = notifications(&t, &t.bob, "", 1).await;
+    assert_eq!(list[0]["kind"], "mention");
+    assert_eq!(mention_count(&t, &t.bob).await, 1);
+}
