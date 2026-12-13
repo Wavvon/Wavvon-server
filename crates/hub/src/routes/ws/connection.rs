@@ -280,6 +280,7 @@ pub(super) async fn handle_socket(
                             event,
                             crate::routes::chat_models::ChatEvent::ChannelsUpdated
                                 | crate::routes::chat_models::ChatEvent::HubUpdated
+                                | crate::routes::chat_models::ChatEvent::RolesUpdated
                                 | crate::routes::chat_models::ChatEvent::MemberOnline { .. }
                                 | crate::routes::chat_models::ChatEvent::MemberOffline { .. }
                                 | crate::routes::chat_models::ChatEvent::MemberUpdated { .. }

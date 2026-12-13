@@ -786,6 +786,7 @@ pub async fn admin_approve(
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    crate::routes::roles::announce_roles_updated(&state);
 
     Ok(StatusCode::OK)
 }

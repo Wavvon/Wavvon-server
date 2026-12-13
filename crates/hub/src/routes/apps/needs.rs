@@ -500,5 +500,6 @@ async fn grant(
     state
         .recheck_access_of(Some(vec![pubkey.to_string()]))
         .await;
+    crate::routes::roles::announce_roles_updated(state);
     Ok(Json(admin_entry(state, pubkey).await?))
 }

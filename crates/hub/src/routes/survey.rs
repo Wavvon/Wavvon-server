@@ -670,6 +670,7 @@ pub async fn submit_survey(
         applied_roles.push(role_id);
     }
 
+    crate::routes::roles::announce_roles_updated(&state);
     Ok(Json(SubmitSurveyResponse {
         // Kept for clients that branch on it; the survey never changes it.
         next_state: "approved".to_string(),
