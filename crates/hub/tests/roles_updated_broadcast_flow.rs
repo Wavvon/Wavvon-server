@@ -108,19 +108,17 @@ async fn next_frame_of_type(
     }
 }
 
-fn drain(
+async fn drain(
     rx: &mut futures_util::stream::SplitStream<
         tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
     >,
-) -> impl std::future::Future<Output = ()> + '_ {
-    async move {
-        while tokio::time::timeout(std::time::Duration::from_millis(200), rx.next())
-            .await
-            .is_ok()
-        {}
-    }
+) {
+    while tokio::time::timeout(std::time::Duration::from_millis(200), rx.next())
+        .await
+        .is_ok()
+    {}
 }
 
 #[tokio::test]
