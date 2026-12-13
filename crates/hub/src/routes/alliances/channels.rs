@@ -514,6 +514,7 @@ pub async fn post_alliance_channel_message(
             &Vouch {
                 alliance_id: &alliance_id,
                 roles: &roles,
+                member: &user.public_key,
             },
             &channel_id,
             &prefixed,
@@ -597,6 +598,7 @@ pub async fn delete_alliance_message(
             &Vouch {
                 alliance_id: &alliance_id,
                 roles: &roles,
+                member: &user.public_key,
             },
             &channel_id,
             &message_id,
@@ -635,7 +637,9 @@ pub async fn get_alliance_forum_posts(
             &headers,
         )
         .await?;
-        return crate::routes::posts::list_posts_with(state, user, channel_id, params, perms).await;
+        let reader = reader_of(&state, user, &headers).await?;
+        return crate::routes::posts::list_posts_with(state, reader, channel_id, params, perms)
+            .await;
     }
     if models::caller_is_peer(&state, &user.public_key).await? {
         return Err((
@@ -660,6 +664,7 @@ pub async fn get_alliance_forum_posts(
             &Vouch {
                 alliance_id: &alliance_id,
                 roles: &roles,
+                member: &user.public_key,
             },
             &channel_id,
             params.cursor.as_deref(),
@@ -701,8 +706,9 @@ pub async fn get_alliance_forum_post(
             &headers,
         )
         .await?;
+        let reader = reader_of(&state, user, &headers).await?;
         return crate::routes::posts::get_post_with(
-            state, user, channel_id, post_id, params, perms,
+            state, reader, channel_id, post_id, params, perms,
         )
         .await;
     }
@@ -729,6 +735,7 @@ pub async fn get_alliance_forum_post(
             &Vouch {
                 alliance_id: &alliance_id,
                 roles: &roles,
+                member: &user.public_key,
             },
             &channel_id,
             &post_id,
@@ -790,6 +797,7 @@ pub async fn post_alliance_forum_post(
             &Vouch {
                 alliance_id: &alliance_id,
                 roles: &roles,
+                member: &user.public_key,
             },
             &channel_id,
             &user.public_key,
@@ -842,6 +850,7 @@ pub async fn post_alliance_forum_reply(
             &Vouch {
                 alliance_id: &alliance_id,
                 roles: &roles,
+                member: &user.public_key,
             },
             &channel_id,
             &post_id,
@@ -993,6 +1002,7 @@ async fn relay_forum_reaction(
             &Vouch {
                 alliance_id: &r.alliance_id,
                 roles: &roles,
+                member: &user.public_key,
             },
             &r.channel_id,
             &r.post_id,
@@ -1059,6 +1069,7 @@ pub async fn delete_alliance_forum_post(
             &Vouch {
                 alliance_id: &alliance_id,
                 roles: &roles,
+                member: &user.public_key,
             },
             &channel_id,
             &post_id,
@@ -1105,6 +1116,7 @@ pub async fn delete_alliance_forum_reply(
             &Vouch {
                 alliance_id: &alliance_id,
                 roles: &roles,
+                member: &user.public_key,
             },
             &channel_id,
             &post_id,
@@ -1215,6 +1227,25 @@ pub async fn get_alliance_upload(
 /// it unchanged, and their client has to tell "this channel is closed to you"
 /// apart from a partner that is down. Voice says the same with
 /// `voice_join_not_granted`.
+/// Who a read of a shared forum is for. A peer relaying for one of its members
+/// names the member, and `me` on reactions has to be theirs: their proxied
+/// reactions are recorded under their key, never under the peer hub's.
+/// Permissions are settled before this, against the peer and its vouch.
+async fn reader_of(
+    state: &AppState,
+    user: AuthUser,
+    headers: &HeaderMap,
+) -> Result<AuthUser, (StatusCode, String)> {
+    match super::vouched_member(headers) {
+        Some(member) if models::caller_is_peer(state, &user.public_key).await? => Ok(AuthUser {
+            public_key: member,
+            master_pubkey: None,
+            ..user
+        }),
+        _ => Ok(user),
+    }
+}
+
 async fn shared_channel_read_permissions(
     state: &AppState,
     public_key: &str,
@@ -1422,6 +1453,7 @@ pub async fn get_alliance_channel_messages(
             &Vouch {
                 alliance_id: &alliance_id,
                 roles: &roles,
+                member: &user.public_key,
             },
             &channel_id,
             limit,

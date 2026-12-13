@@ -32,8 +32,8 @@ pub use people::{get_alliance_people, set_people_visibility};
 pub use roles::{
     add_role_holder, create_alliance_role, delete_alliance_role, list_alliance_roles,
     list_role_holders, receive_alliance_roles, remove_role_holder, serve_alliance_roles,
-    update_alliance_role, vouch_roles, vouched_alliance, vouched_roles, AllianceRoleEntry,
-    VOUCH_ALLIANCE_HEADER, VOUCH_ROLES_HEADER,
+    update_alliance_role, vouch_roles, vouched_alliance, vouched_member, vouched_roles,
+    AllianceRoleEntry, VOUCH_ALLIANCE_HEADER, VOUCH_MEMBER_HEADER, VOUCH_ROLES_HEADER,
 };
 pub use voice::{
     admitted_channel, mint_voice_grant, record_visit, resolve_visitor_token, verify_grant,
