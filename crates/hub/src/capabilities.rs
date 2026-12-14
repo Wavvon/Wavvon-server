@@ -349,6 +349,10 @@ pub const CAPABILITIES: &[&str] = &[
     // a viewer `stream_view_offer`, answered with SDP. A client carries
     // streams this way only here.
     "streams.webrtc",
+    // `GET /survey/current` carries `answered`: whether the caller has
+    // answered the onboarding survey. A client prompts only when it is false;
+    // without it a client cannot tell and asks again (Wavvon-clients#745).
+    "survey.answered",
     // A member of an allied hub can join voice in a channel this hub shares
     // with that alliance: the mint route on their hub, the grant field on
     // `/auth/verify` here, and the visitor scope behind it (alliances.md).

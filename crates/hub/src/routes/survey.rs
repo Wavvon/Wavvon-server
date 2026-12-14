@@ -67,6 +67,11 @@ pub struct SurveyQuestionPublic {
 pub struct SurveyPublic {
     pub id: String,
     pub questions: Vec<SurveyQuestionPublic>,
+    /// Set by `GET /survey/current` only: whether the caller has answered
+    /// this survey (`survey.answered`), so a client prompts only those who
+    /// have not, on any device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -328,6 +333,7 @@ pub(crate) async fn load_active_public(
     Ok(Some(SurveyPublic {
         id: survey.id,
         questions: qout,
+        answered: None,
     }))
 }
 
@@ -519,9 +525,21 @@ pub(crate) async fn store_answers(
 /// GET /survey/current
 pub async fn get_current(
     State(state): State<Arc<AppState>>,
-    _user: AuthUser,
+    user: AuthUser,
 ) -> Result<Json<Option<SurveyPublic>>, (StatusCode, String)> {
-    Ok(Json(load_active_public(&state.db, ONBOARDING).await?))
+    let Some(mut survey) = load_active_public(&state.db, ONBOARDING).await? else {
+        return Ok(Json(None));
+    };
+    let answered: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM survey_responses WHERE pubkey = $1 AND survey_id = $2)",
+    )
+    .bind(&user.public_key)
+    .bind(&survey.id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err)?;
+    survey.answered = Some(answered);
+    Ok(Json(Some(survey)))
 }
 
 /// POST /survey/submit
