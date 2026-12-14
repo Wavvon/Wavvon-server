@@ -620,3 +620,52 @@ async fn a_choice_gives_its_role_beside_free_text() {
         .json();
     assert!(me.roles.iter().any(|r| r.id == role.id));
 }
+
+/// `GET /survey/current` tells the caller whether it has answered, so a
+/// client prompts only those who have not (Wavvon-clients#745).
+#[tokio::test]
+async fn the_current_survey_says_whether_the_caller_answered() {
+    let server = common::setup().await;
+    let owner = Identity::generate();
+    let owner_token = common::authenticate(&server, &owner).await;
+    let survey_id = "survey-answered-1";
+    server
+        .put("/admin/survey")
+        .authorization_bearer(&owner_token)
+        .json(&sample_survey(survey_id, true))
+        .await
+        .assert_status_ok();
+
+    let user = Identity::generate();
+    let user_token = common::authenticate(&server, &user).await;
+    let before: Value = server
+        .get("/survey/current")
+        .authorization_bearer(&user_token)
+        .await
+        .json();
+    assert_eq!(before["answered"], false, "{before}");
+
+    server
+        .post("/survey/submit")
+        .authorization_bearer(&user_token)
+        .json(&json!({
+            "survey_id": survey_id,
+            "answers": [{ "question_id": "q1", "choice_id": "c1" }]
+        }))
+        .await
+        .assert_status_ok();
+    let after: Value = server
+        .get("/survey/current")
+        .authorization_bearer(&user_token)
+        .await
+        .json();
+    assert_eq!(after["answered"], true, "{after}");
+
+    // Someone else's answer is not the owner's.
+    let owner_view: Value = server
+        .get("/survey/current")
+        .authorization_bearer(&owner_token)
+        .await
+        .json();
+    assert_eq!(owner_view["answered"], false, "{owner_view}");
+}
