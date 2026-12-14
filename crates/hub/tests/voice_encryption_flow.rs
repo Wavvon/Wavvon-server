@@ -329,8 +329,15 @@ async fn sender_id_present_in_key_received() {
     )
     .await;
 
-    // Give the hub time to process B's join before we query sender_id.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let (st, ch_id, b_pk) = (&state, &ch.id, &id_b.public_key_hex());
+    common::eventually("B has a sender_id after voice join", || async move {
+        st.voice_sender_ids
+            .read()
+            .await
+            .get(ch_id)
+            .is_some_and(|m| m.contains_key(b_pk))
+    })
+    .await;
 
     // Read B's assigned sender_id from state.
     let b_sender_id = state
@@ -382,7 +389,7 @@ async fn sender_id_present_in_key_received() {
 /// device, or the overlap of an ordinary reconnect is enough to arrange it.
 #[tokio::test]
 async fn a_closed_second_session_does_not_unregister_the_first() {
-    let (base, _state, _guard) = start_hub().await;
+    let (base, state, _guard) = start_hub().await;
 
     let id_a = Identity::generate();
     let id_b = Identity::generate();
@@ -408,7 +415,13 @@ async fn a_closed_second_session_does_not_unregister_the_first() {
     // The second session leaves. Dropping both halves closes the socket.
     drop(rx_a2);
     drop(_tx_a2);
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Until the hub has torn the second session down, the test would pass
+    // without exercising anything.
+    let (st, a_pk) = (&state, &id_a.public_key_hex());
+    common::eventually("the second session of A is torn down", || async move {
+        st.online_users.read().await.get(a_pk).copied() == Some(1)
+    })
+    .await;
 
     let (mut tx_b, _rx_b) = connect_ws(&base, &token_b).await;
     send_ws(

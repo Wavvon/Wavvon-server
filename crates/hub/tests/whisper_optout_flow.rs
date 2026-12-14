@@ -199,12 +199,11 @@ async fn whisper_optout_blocks_receiving_until_reenabled() {
         json!({ "type": "voice_whisper_optout", "enabled": true }),
     )
     .await;
-    // Give the hub a moment to process before racing the assertion below.
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    assert!(
-        state.whisper_optouts.read().await.contains(&b_pk),
-        "B should be recorded as opted out"
-    );
+    let (st, b) = (&state, &b_pk);
+    common::eventually("B recorded as opted out", || async move {
+        st.whisper_optouts.read().await.contains(b)
+    })
+    .await;
 
     // --- user-type target: whisperer targets B directly. ---
     send_ws(
@@ -266,8 +265,18 @@ async fn whisper_optout_blocks_receiving_until_reenabled() {
         json!({ "type": "voice_whisper_optout", "enabled": false }),
     )
     .await;
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    assert!(!state.whisper_optouts.read().await.contains(&b_pk));
+    // The handler re-resolves the targets after updating the opt-out set.
+    let (st, b, w) = (&state, &b_pk, &whisperer_pk);
+    common::eventually("B opted back in and re-resolved", || async move {
+        !st.whisper_optouts.read().await.contains(b)
+            && st
+                .whisper_target_pubkeys
+                .read()
+                .await
+                .get(w)
+                .is_some_and(|r| r.contains(b))
+    })
+    .await;
 
     let resolved = state
         .whisper_target_pubkeys
@@ -299,7 +308,11 @@ async fn whisper_optout_blocks_receiving_until_reenabled() {
         json!({ "type": "voice_whisper_optout", "enabled": true }),
     )
     .await;
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let (st, b) = (&state, &b_pk);
+    common::eventually("B opted out again", || async move {
+        st.whisper_optouts.read().await.contains(b)
+    })
+    .await;
     assert_eq!(
         state.whisper_optouts.read().await.len(),
         1,
