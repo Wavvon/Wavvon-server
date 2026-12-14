@@ -441,7 +441,13 @@ async fn stream_limits_are_public_and_enforced() {
 
     send_text(&mut tx, start("s-ok", json!({ "height": 1080, "fps": 60 }))).await;
     send_text(&mut tx, start("s-old", json!({}))).await;
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let st = &state;
+    common::eventually("both shares registered", || async move {
+        let shares = st.screen_shares.read().await;
+        let streams: Vec<&String> = shares.values().flat_map(|a| a.streams.keys()).collect();
+        streams.iter().any(|s| *s == "s-ok") && streams.iter().any(|s| *s == "s-old")
+    })
+    .await;
     let shares = state.screen_shares.read().await;
     let streams: Vec<&String> = shares.values().flat_map(|a| a.streams.keys()).collect();
     assert!(streams.iter().any(|s| *s == "s-ok"), "{streams:?}");
@@ -452,7 +458,7 @@ async fn stream_limits_are_public_and_enforced() {
 /// and an offer only from someone whose camera is on.
 #[tokio::test]
 async fn video_offers_need_the_call_and_a_camera() {
-    let (base, _state, _guard) = start_hub().await;
+    let (base, state, _guard) = start_hub().await;
     let owner_token = authenticate_http(&base, &Identity::generate()).await;
     let room: ChannelResponse = reqwest::Client::new()
         .post(format!("{base}/channels"))
@@ -497,7 +503,17 @@ async fn video_offers_need_the_call_and_a_camera() {
             send_text(tx, json!({ "type": "video_enable", "channel_id": room.id })).await;
         }
     }
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let (st, room_id) = (&state, &room.id);
+    let cams = [alice.public_key_hex(), carol.public_key_hex()];
+    let cams = &cams;
+    common::eventually("both cameras enabled", || async move {
+        st.video_channels
+            .read()
+            .await
+            .get(room_id)
+            .is_some_and(|set| cams.iter().all(|pk| set.contains(pk)))
+    })
+    .await;
 
     let offer = |sdp: &str| json!({ "type": "video_offer", "channel_id": room.id, "to_pubkey": alice.public_key_hex(), "sdp": sdp });
     send_text(&mut mallory_tx, offer("from-outside-the-call")).await;

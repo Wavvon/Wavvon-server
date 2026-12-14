@@ -610,3 +610,24 @@ pub fn signed_dm_body(
         "created_at": created_at,
     })
 }
+
+/// Polls `check` until it holds, for up to five seconds, then panics with
+/// `what`. For state the hub changes asynchronously (a WebSocket frame
+/// processed, a closed socket torn down): a fixed sleep before the assertion
+/// is too short on a loaded runner.
+pub async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if check().await {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("timed out waiting for: {what}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
