@@ -20,8 +20,7 @@
     "ecies_blob_key": "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef",
     "dm_v1_nonce": "1112131415161718191a1b1c",
     "dr_alice_eph_secret": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
-    "dr_bob_eph_secret": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
-    "group_chain_key": "1111111111111111111111111111111111111111111111111111111111111111"
+    "dr_bob_eph_secret": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"
   },
   "vectors": {
     "master_pubkey": {
@@ -204,39 +203,6 @@
       "signing_bytes": "776176766f6e2f646d2d636970686572746578742f76320007000000636f6e7631323307000000030000001400000036333639373036383635373237343635373837344000000034613338303764303634643037373138316363303730393839653736383931643230646361353535393534386463326337376331613530323733383832623338",
       "signature": "ec785f82324fc2929119872fd005f90836f8b05e961e4df569bb9036c600f68af3ff8492020c296a5c3fca8ddb9de584ef49e7a2bc4bdcb83b88bfb8c6ea8b0c"
     },
-    "group_dm_envelope": {
-      "description": "GroupEncryptedEnvelope, sender_key_version 1, iteration 2. ciphertext and nonce are hex strings.",
-      "inputs": {
-        "conversation_id": "conv123",
-        "ciphertext": "63697068657274657874",
-        "nonce": "0102030405060708090a0b0c",
-        "sender_key_version": 1,
-        "iteration": 2,
-        "signer_seed": "@master_seed"
-      },
-      "signing_bytes": "776176766f6e2f67726f75702d646d2d636970686572746578742f76310007000000636f6e763132330100000031010000003214000000363336393730363836353732373436353738373418000000303130323033303430353036303730383039306130623063",
-      "signature": "d2788d4211a7fae57b17eae2cb74b56bd8a587ee9a9a57fd1ff0f048d0a86e256786bbdbc486f7754a6dac4975c2b25a2f9b0a7c73c288056e4b4938d6878b07"
-    },
-    "sender_key_dist": {
-      "description": "Sender-key distribution, version 1. Recipients are given unsorted (subkey first) to exercise the canonical sort by recipient pubkey; each is [recipient_pubkey, wrapped_key_hex_string].",
-      "inputs": {
-        "conversation_id": "conv123",
-        "version": 1,
-        "recipients": [
-          [
-            "@subkey_pub",
-            "55667788"
-          ],
-          [
-            "@master_pub",
-            "11223344"
-          ]
-        ],
-        "signer_seed": "@master_seed"
-      },
-      "signing_bytes": "776176766f6e2f67726f75702d6b65792d646973742f76310007000000636f6e76313233010000003140000000373962353536326538666536353466393430373862313132653861393862613739303166383533616536393562656437653065333931306261643034393636340800000031313232333334344000000065376631363261313062656335353961666561313935653464636538346236393536386435643263623039363365623434366330363835653262313766326630080000003535363637373838",
-      "signature": "b3edd408f6a0700da3a9445be38cc6de2dcee4a927049b98e9f423e9654ee0b9c6adf9ff9ff4364f8ccd4f629d672b0c9cb517a0bb5b4e4de200f8a66f88fd04"
-    },
     "recovery_request": {
       "description": "Requester new-key proof, signed by the NEW key. Hub and old pubkeys reuse master_pub / subkey_pub as opaque strings.",
       "inputs": {
@@ -306,22 +272,6 @@
       },
       "signing_bytes": "776176766f6e2f617574682d6368616c6c656e67652f7632004000000061646331343031316638326431633536643935366161346639643733643838353833363161363036303438353235653064303863363338646337356464386337000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
       "signature": "88ef1677c81129d2181b2ab3c30f42dc25d5bf7bb20ec54e979ba39a1277c0d6f4517f6aa72ddbfd9a0212bd230acb34195b35d55bfd0525a172330e0fa19b0c"
-    },
-    "dm_member_change": {
-      "description": "What a group member signs to add members or to leave.",
-      "inputs": {
-        "conversation_id": "conv-1",
-        "actor": "actor",
-        "added": [
-          "new-a",
-          "new-b"
-        ],
-        "removed": [],
-        "timestamp": 1700000000,
-        "signer_seed": "@master_seed"
-      },
-      "signing_bytes": "776176766f6e2f646d2d6d656d6265722d6368616e67652f76310006000000636f6e762d31050000006163746f7202000000050000006e65772d61050000006e65772d620000000000f1536500000000",
-      "signature": "1a141f3f3d17e7aac9ecfb851df6d4cc4ea7d0dd46aa87658a21c4d53e2efd9290578d11f1dafcc51131325fe4e85de005e73e524bda4d2751d68b9e21b35b00"
     },
     "voice_grant": {
       "description": "What an origin hub signs over an alliance voice grant payload JSON.",
@@ -444,30 +394,6 @@
       "reply_ciphertext": "02b4235397984593ad16c180c01453b9454d189d5a379ba49105fb7b22821c9ed86aae559f68",
       "reply_step_rk": "5e04d0f8ac09fbd100d84d4021b5d5241670b1fd77f70fc5f0978a5cc72df80b",
       "reply_step_ckr": "d829c77d6e9203e664982636beec769291cfc52039551453dd5247f931dd0633"
-    },
-    "group_ratchet": {
-      "description": "Group sender-key ratchet at iteration 2. message_key = HKDF(chain_key, salt = iteration u32 BE, info wavvon/group-msg/v1); next_chain_key uses info wavvon/group-chain/v1; nonce is the iteration u32 BE in the last 4 of 12 zero bytes; AES-256-GCM, tag appended.",
-      "inputs": {
-        "chain_key": "@group_chain_key",
-        "iteration": 2,
-        "plaintext": "{\"content\":\"group msg\"}"
-      },
-      "message_key": "7de5c477aadff1d7633bce5fc6d6974b908b9d05a3897cd5aba30c6490eba427",
-      "next_chain_key": "fd8b5df061c574c9c5ecdb3d87c37f54bb6c48585a6253b7914a1144d75939dc",
-      "nonce": "000000000000000000000002",
-      "ciphertext": "ade0be0141b152e06407c63aceac1e15aec50ab013d8fcccdd1f4158a532e3aecfb83bca1f0a90"
-    },
-    "group_key_wrap": {
-      "description": "A sender's group chain key wrapped for one member: key = HKDF(X25519(sender, recipient pub), salt = conversation_id UTF-8, info wavvon/group-key-dist/v1); plaintext = chain_key || iteration u32 BE; AES-256-GCM with the given nonce, tag appended. Symmetric: the recipient unwraps with its secret and the sender's pub.",
-      "inputs": {
-        "sender_seed": "@master_seed",
-        "recipient_seed": "@subkey_seed",
-        "conversation_id": "conv123",
-        "nonce": "@voice_wrap_nonce",
-        "chain_key": "@group_chain_key",
-        "iteration": 2
-      },
-      "ciphertext": "354ebd62de34d85fbd7179d96abf4202938c5609e18bc6015926550c48ec21bd5702ae96b979f0bf45ab36a7158bc5d204e173e7"
     }
   }
 }

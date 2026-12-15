@@ -48,15 +48,65 @@ pub async fn load(db: &sqlx::PgPool) -> LockdownSettings {
     }
 }
 
+/// The most recent lockdown: when it started, and when it ended (`None`
+/// while it still holds).
+#[derive(Serialize)]
+pub struct LastLockdown {
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub struct LockdownView {
+    #[serde(flatten)]
+    pub settings: LockdownSettings,
+    pub last_lockdown: Option<LastLockdown>,
+}
+
+/// Read from the `hub.lockdown` events, which every switch of it writes, by
+/// hand or by the raid alert. The audit log needs `audit.read`; this page
+/// needs only its own permission, and answers only this one question.
+async fn last_lockdown(db: &sqlx::PgPool) -> Result<Option<LastLockdown>, (StatusCode, String)> {
+    let db_err = |e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
+    let started: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT seq, at FROM hub_audit_log
+         WHERE event_type = 'hub.lockdown' AND payload_json::jsonb ->> 'enabled' = 'true'
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    .map_err(db_err)?;
+    let Some((seq, started_at)) = started else {
+        return Ok(None);
+    };
+    let ended_at: Option<i64> = sqlx::query_scalar(
+        "SELECT at FROM hub_audit_log
+         WHERE event_type = 'hub.lockdown' AND seq > $1
+           AND payload_json::jsonb ->> 'enabled' = 'false'
+         ORDER BY seq ASC LIMIT 1",
+    )
+    .bind(seq)
+    .fetch_optional(db)
+    .await
+    .map_err(db_err)?;
+    Ok(Some(LastLockdown {
+        started_at,
+        ended_at,
+    }))
+}
+
 /// GET /admin/settings/lockdown
 pub async fn get_lockdown(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
-) -> Result<Json<LockdownSettings>, (StatusCode, String)> {
+) -> Result<Json<LockdownView>, (StatusCode, String)> {
     permissions::user_permissions(&state.db, &user.public_key)
         .await?
         .require(MODERATION_SETTINGS)?;
-    Ok(Json(load(&state.db).await))
+    Ok(Json(LockdownView {
+        settings: load(&state.db).await,
+        last_lockdown: last_lockdown(&state.db).await?,
+    }))
 }
 
 /// PUT /admin/settings/lockdown — replaces all four settings.

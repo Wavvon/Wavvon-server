@@ -44,9 +44,11 @@ POSTGRESQL_VERSION="=17.6.0" cargo build -p wavvon-hub --target-dir target-pg17
 | `permissions` | The permission model end to end: validation, the escalation ceiling on all four grant paths, the read/voice split, and the catalogue the hub serves. |
 | `pgupgrade` | The major upgrade walked the way the hub's own refusal tells an operator to walk it. |
 | `alliancesplit` | Three hubs: a partner in one alliance must not see the other. |
+| `allianceroles` | Three hubs: a role made on one is on every hub's list, a member of that hub holding it does on the owner's channel exactly what the owner granted it, an `@everyone` change does not reach visitors, and removing the role takes it everywhere. |
 | `alliancepeople` | Three hubs: browsing an ally's people through your own hub shows only members who opted in, needs both switches, and is refused to a hub outside the alliance. |
 | `alliancedelegate` | Who may act on *one* alliance: the per-alliance grant list, the channel permission sharing also needs, and the widening a delegate must not manage. |
 | `alliancestress`, `alliancechurn`, `alliancedrift` | Alliances under load, membership churn, and state drift between hubs. |
+| `linknames` | Three hubs: a pushed alliance invite names the alliance's members and counts the channels they share across hubs, `GET /alliances` names the partners, and a badge offer names its issuer. |
 | `stickers` | Two hubs: a stranger on B sends a sticker from A's pack, so B fetches it from A over the real network; 502 for a missing hash or a dead origin, 403 with export off. |
 | `attachments` | One hub: served headers (only a re-encoded image inline, everything sandboxed, `as_file` and executables download-only, a lying extension refused), the budget at its floor expiring the oldest, the migration step on a database a previous release left, and backup/restore carrying the blob files. |
 | `farm`, `crossfarm` | A farm hosting its own hubs, and an alliance across two farms. |

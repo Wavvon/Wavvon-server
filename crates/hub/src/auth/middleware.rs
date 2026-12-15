@@ -141,7 +141,18 @@ const ALLIANCE_VOICE_ALLOWED_PATHS: &[&str] = &["/info", "/identity/me/dh-key"];
 /// Prefix-matched companion to the above, for `/identity/{pubkey}/dh-key`.
 /// Kept separate from the exact list so a prefix can never be mistaken for one.
 fn alliance_voice_prefix_allowed(path: &str) -> bool {
-    path.starts_with("/identity/") && path.ends_with("/dh-key")
+    if path.starts_with("/identity/") && path.ends_with("/dh-key") {
+        return true;
+    }
+    // Moderation in the one room a visitor was admitted to, when the channel
+    // grants it to their roles. The handlers check the grant and the room.
+    let seg: Vec<&str> = path.trim_matches('/').split('/').collect();
+    matches!(
+        seg.as_slice(),
+        ["channels", _, "voice-kick", _]
+            | ["channels", _, "voice-mutes"]
+            | ["channels", _, "voice-mutes", _]
+    )
 }
 
 /// Whether a `scope: "peer"` session may reach `method path`.
@@ -160,6 +171,9 @@ fn peer_path_allowed(method: &axum::http::Method, path: &str) -> bool {
         (&Method::GET, ["alliances", id]) => *id != "pending-invites",
         (&Method::POST, ["alliances", _, "join"]) => true,
         (&Method::GET, ["alliances", _, "channels"]) => true,
+        (&Method::GET, ["alliances", _, "roles"]) => true,
+        (&Method::GET | &Method::POST, ["federation", "alliance-roles"]) => true,
+        (&Method::DELETE, ["alliances", _, "channels", _, "messages", _]) => true,
         (&Method::GET, ["alliances", _, "people"]) => true,
         (&Method::GET | &Method::POST, ["alliances", _, "channels", _, "messages"]) => true,
         (&Method::GET, ["alliances", _, "channels", _, "posts"]) => true,

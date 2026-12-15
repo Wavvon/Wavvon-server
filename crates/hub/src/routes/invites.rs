@@ -143,10 +143,27 @@ pub async fn create_invite(
         }
     }
 
-    let code = generate_invite_code();
+    let code = match req.code.as_deref() {
+        Some(chosen) => {
+            let c = normalize_code(chosen);
+            let ok_len = (3..=32).contains(&c.len());
+            let ok_chars = c
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+            if !ok_len || !ok_chars {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "code must be 3–32 of a-z, 0-9, - and _".to_string(),
+                ));
+            }
+            c
+        }
+        None => generate_invite_code(),
+    };
 
-    sqlx::query(
-        "INSERT INTO invites (code, created_by, max_uses, uses, expires_at, created_at, grant_role_id, bound_pubkey) VALUES ($1, $2, $3, 0, $4, $5, $6, $7)",
+    let inserted = sqlx::query(
+        "INSERT INTO invites (code, created_by, max_uses, uses, expires_at, created_at, grant_role_id, bound_pubkey) VALUES ($1, $2, $3, 0, $4, $5, $6, $7)
+         ON CONFLICT (code) DO NOTHING",
     )
     .bind(&code)
     .bind(&user.public_key)
@@ -158,6 +175,27 @@ pub async fn create_invite(
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if inserted.rows_affected() == 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            "That invite code is taken".to_string(),
+        ));
+    }
+
+    crate::apps::events::publish_hub_event(
+        &state,
+        "invite.created",
+        Some(&user.public_key),
+        req.bound_pubkey.as_deref(),
+        None,
+        serde_json::json!({
+            "code": code,
+            "max_uses": max_uses,
+            "expires_at": expires_at,
+            "grant_role_id": req.grant_role_id,
+        }),
+    )
+    .await;
 
     Ok((
         StatusCode::CREATED,
@@ -293,6 +331,9 @@ pub struct InviteRedemption {
     pub created_by: String,
     /// The role (if any) to assign alongside `builtin-everyone` (task #34).
     pub grant_role_id: Option<String>,
+    /// Bound to the redeeming key: the admin named this identity, which seats
+    /// it approved and lets it declare an app profile (apps.md §1).
+    pub bound: bool,
 }
 
 /// Called during auth to validate and consume an invite code, for the
@@ -309,6 +350,7 @@ pub async fn validate_and_use_invite(
     code: &str,
     candidates: &[&str],
 ) -> Result<InviteRedemption, (StatusCode, String)> {
+    let code = &normalize_code(code);
     let now = crate::auth::handlers::unix_timestamp();
 
     // First verify the code exists and hasn't expired (expiry is checked here
@@ -362,6 +404,7 @@ pub async fn validate_and_use_invite(
     Ok(InviteRedemption {
         created_by: invite.created_by,
         grant_role_id: invite.grant_role_id,
+        bound: invite.bound_pubkey.is_some(),
     })
 }
 
@@ -562,6 +605,7 @@ async fn get_join_info(
     State(state): State<Arc<AppState>>,
     Path(code): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let code = normalize_code(&code);
     let invite = sqlx::query_as::<_, InviteRow>(
         "SELECT code, created_by, max_uses, uses, expires_at, created_at, grant_role_id, bound_pubkey FROM invites WHERE code = $1",
     )
@@ -583,10 +627,7 @@ async fn get_join_info(
 
     // Note: grant_role_id is intentionally never surfaced here — a public
     // preview must not leak that an invite grants an elevated role.
-    let member_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let (member_count, online_count) = public_counts(&state).await?;
 
     let hub_name =
         sqlx::query_scalar::<_, String>("SELECT value FROM hub_settings WHERE key = 'hub_name'")
@@ -596,16 +637,6 @@ async fn get_join_info(
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| state.hub_name.clone());
 
-    // Connected members, minus the invisible ones, as the roster reports them.
-    let connected: Vec<String> = state.online_users.read().await.keys().cloned().collect();
-    let online_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM users WHERE public_key = ANY($1)
-         AND presence_status IS DISTINCT FROM 'invisible'",
-    )
-    .bind(&connected)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     let description = crate::routes::hub::read_setting(&state.db, "hub_description")
         .await
         .filter(|d| !d.is_empty());
@@ -633,6 +664,7 @@ pub async fn join_with_invite(
     user: crate::auth::middleware::AuthUser,
     Path(code): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    let code = normalize_code(&code);
     let now = crate::auth::handlers::unix_timestamp();
 
     let invite = sqlx::query_as::<_, InviteRow>(
@@ -687,13 +719,18 @@ pub async fn join_with_invite(
     // Auto-approve: an invite vouches for its holder, except where the hub
     // also asks for an application, which a moderator still reads
     // (join-forms.md: invite and application can both be required), or where
-    // the ban-evasion flag holds them for review.
+    // the ban-evasion flag holds them for review. An invite bound to this key
+    // passes the application too: the admin who named the key has decided.
+    let bound = invite.bound_pubkey.is_some();
     sqlx::query(
-        "UPDATE users SET approval_status = 'approved' WHERE public_key = $1
+        "UPDATE users SET approval_status = 'approved',
+            bound_invite_seat = bound_invite_seat OR $2
+         WHERE public_key = $1
          AND NOT EXISTS (SELECT 1 FROM admission_flags WHERE public_key = $1)
-         AND NOT EXISTS (SELECT 1 FROM surveys WHERE purpose = 'application' AND enabled = TRUE)",
+         AND ($2 OR NOT EXISTS (SELECT 1 FROM surveys WHERE purpose = 'application' AND enabled = TRUE))",
     )
     .bind(&user.public_key)
+    .bind(bound)
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -736,6 +773,13 @@ pub async fn refuse_if_invite_only(db: &sqlx::PgPool) -> Result<(), (StatusCode,
         ));
     }
     Ok(())
+}
+
+/// Codes are case-insensitive: stored lowercase (random ones are lowercase
+/// hex already) and looked up the same way, so "GameNight" and "gamenight"
+/// are one invite.
+pub fn normalize_code(code: &str) -> String {
+    code.trim().to_ascii_lowercase()
 }
 
 fn generate_invite_code() -> String {
@@ -794,4 +838,24 @@ pub async fn get_join_page_or_info(
         Ok(json) => json.into_response(),
         Err((status, message)) => (status, message).into_response(),
     }
+}
+
+/// Members, and connected members minus the invisible ones as the roster
+/// reports them: what a public face of the hub (invite preview, hub card) shows.
+pub async fn public_counts(state: &AppState) -> Result<(i64, i64), (StatusCode, String)> {
+    let db_err = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
+    let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&state.db)
+        .await
+        .map_err(db_err)?;
+    let connected: Vec<String> = state.online_users.read().await.keys().cloned().collect();
+    let online: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM users WHERE public_key = ANY($1)
+         AND presence_status IS DISTINCT FROM 'invisible'",
+    )
+    .bind(&connected)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err)?;
+    Ok((members, online))
 }

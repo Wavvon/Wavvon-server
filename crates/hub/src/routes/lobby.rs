@@ -185,6 +185,11 @@ pub async fn submit_pow(
         .execute(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        sqlx::query("UPDATE users SET pow_cleared = TRUE WHERE public_key = $1")
+            .bind(&user.public_key)
+            .execute(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     }
 
     Ok(Json(SubmitPowResponse {

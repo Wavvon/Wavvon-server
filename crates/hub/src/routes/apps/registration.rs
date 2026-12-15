@@ -6,7 +6,9 @@
 //! and the events it wants pushed. Every one of them is self-service and
 //! self-scoped — the caller writes its own rows, never another identity's —
 //! and gated on `apps.register`, because an embed or a launch card nobody
-//! vouched for is a forgery with a nice border.
+//! vouched for is a forgery with a nice border. The profile alone is also open
+//! to a member seated through an invite bound to its key: declaring grants
+//! nothing, and the admin already named that key.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -35,6 +37,28 @@ async fn require_app_registrar(
 ) -> Result<(), (StatusCode, String)> {
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(permissions::APPS_REGISTER)
+}
+
+/// `apps.register`, or a membership that began with an invite bound to this
+/// key. Lets a program the admin has just added declare its profile and needs
+/// so the admin can see and grant them (apps.md §2); `apps.register` itself
+/// is then one of those needs.
+async fn require_app_declarer(
+    state: &AppState,
+    user: &AuthUser,
+) -> Result<(), (StatusCode, String)> {
+    let bound_seat: bool = sqlx::query_scalar(
+        "SELECT bound_invite_seat AND is_member FROM users WHERE public_key = $1",
+    )
+    .bind(&user.public_key)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
+    .unwrap_or(false);
+    if bound_seat {
+        return Ok(());
+    }
+    require_app_registrar(state, user).await
 }
 
 /// GET /apps — the apps registered on this hub, for any member.
@@ -103,7 +127,7 @@ pub async fn get_my_app(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
 ) -> Result<Json<AppMeResponse>, (StatusCode, String)> {
-    require_app_registrar(&state, &user).await?;
+    require_app_declarer(&state, &user).await?;
 
     let profile = sqlx::query_as::<_, AppProfileRow>(
         "SELECT pubkey, name, avatar_url, description, webhook_url, homepage_url
@@ -134,6 +158,7 @@ pub async fn get_my_app(
         description: profile.description,
         webhook_url: profile.webhook_url,
         homepage_url: profile.homepage_url,
+        needs: super::needs::need_statuses(&state.db, &user.public_key).await?,
         commands: cmds
             .into_iter()
             .map(|c| AppCommandDef {
@@ -154,17 +179,24 @@ pub async fn put_my_app_profile(
     user: AuthUser,
     Json(meta): Json<crate::routes::app_models::AppMeta>,
 ) -> Result<Json<AppMeResponse>, (StatusCode, String)> {
-    require_app_registrar(&state, &user).await?;
+    require_app_declarer(&state, &user).await?;
 
     if let Some(url) = meta.webhook_url.as_deref().filter(|u| !u.is_empty()) {
         crate::webhook_url::validate_webhook_url(url, state.allow_private_webhooks).await?;
     }
+
+    let needs = match meta.needs.as_deref() {
+        Some(list) => Some(super::needs::validate_needs(&state.db, list).await?),
+        None => None,
+    };
 
     let now = crate::auth::handlers::unix_timestamp();
     let game_json = meta
         .game
         .as_ref()
         .map(|g| serde_json::to_string(g).unwrap_or_default());
+    let db_err = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
+    let mut tx = state.db.begin().await.map_err(db_err)?;
     sqlx::query(
         "INSERT INTO app_profiles(pubkey, name, avatar_url, description, webhook_url, homepage_url, mini_app_url, requires_camera, game, updated_at)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
@@ -186,9 +218,13 @@ pub async fn put_my_app_profile(
     .bind(meta.requires_camera.unwrap_or(false))
     .bind(&game_json)
     .bind(now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    .map_err(db_err)?;
+    if let Some(list) = &needs {
+        super::needs::replace_needs(&mut tx, &user.public_key, list).await?;
+    }
+    tx.commit().await.map_err(db_err)?;
 
     get_my_app(State(state), user).await
 }

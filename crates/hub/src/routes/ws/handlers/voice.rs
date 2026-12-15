@@ -102,7 +102,21 @@ pub(in crate::routes::ws) async fn handle_voice_join(
     // somebody with the authority to move people put this one here, and that
     // move is the authorization. Still the single enforcement point that
     // bypasses the gate; the grant is never consulted anywhere else.
-    match crate::permissions::channel_permissions(&state.db, &cs.public_key, &channel_id).await {
+    //
+    // A visitor holds no role here: what the channel grants the alliance's
+    // roles, from the visit's own record, is the whole answer.
+    let gate = if cs.alliance_voice_channel.is_some() {
+        match crate::routes::alliances::visitor_context(&state.db, &cs.public_key).await {
+            Some(ctx) => ctx.permissions(&state.db).await,
+            None => Err((
+                axum::http::StatusCode::FORBIDDEN,
+                "no live visit".to_string(),
+            )),
+        }
+    } else {
+        crate::permissions::channel_permissions(&state.db, &cs.public_key, &channel_id).await
+    };
+    match gate {
         Ok(perms) if !perms.has(crate::permissions::VOICE_JOIN) => {
             let has_grant = state
                 .staging_voice_grants
@@ -111,11 +125,7 @@ pub(in crate::routes::ws) async fn handle_voice_join(
                 .get(&cs.public_key)
                 .map(|grants| grants.contains(&channel_id))
                 .unwrap_or(false);
-            // An alliance visitor holds no roles here, by design, so the gate
-            // could only ever refuse them. The grant they were admitted on is
-            // their authorization, and it was matched to this channel above.
-            let visiting = cs.alliance_voice_channel.as_deref() == Some(channel_id.as_str());
-            if !has_grant && !visiting {
+            if !has_grant {
                 return send_error(
                     ws_tx,
                     "voice_join",
@@ -359,6 +369,12 @@ pub(in crate::routes::ws) async fn handle_voice_join(
         .entry(channel_id.clone())
         .or_default()
         .insert(cs.public_key.clone(), None);
+    crate::routes::badge_defs::voice_joined(
+        &state.db,
+        &cs.public_key,
+        crate::auth::handlers::unix_timestamp(),
+    )
+    .await;
     // Joining counts as activity for the AFK sweep — a joiner who never
     // speaks still gets the full timeout before being moved.
     state.voice_last_active.write().await.insert(
@@ -390,6 +406,35 @@ pub(in crate::routes::ws) async fn handle_voice_join(
         .remove(&cs.public_key);
 
     cs.voice_channel = Some(channel_id.clone());
+
+    // Room-only streams were hidden from this member until now; announce the
+    // ones running in the room they just joined.
+    {
+        let shares = state.screen_shares.read().await;
+        for ((ch, _), active) in shares.iter() {
+            if ch != &channel_id {
+                continue;
+            }
+            for (sid, meta) in &active.streams {
+                let key = (ch.clone(), sid.clone());
+                if !meta.room_only || cs.notified_streams.contains(&key) {
+                    continue;
+                }
+                let started = WsServerMessage::ScreenShareStarted {
+                    channel_id: ch.clone(),
+                    stream_id: sid.clone(),
+                    sharer_pubkey: meta.sharer_pubkey.clone(),
+                    kind: meta.kind.clone(),
+                    mime: meta.mime.clone(),
+                    has_audio: meta.has_audio,
+                };
+                if let Ok(json) = serde_json::to_string(&started) {
+                    let _ = ws_tx.send(Message::Text(json.into())).await;
+                    cs.notified_streams.insert(key);
+                }
+            }
+        }
+    }
 
     let sender_id: u16 = {
         let mut counter = state.voice_next_sender_id.write().await;
@@ -434,6 +479,8 @@ pub(in crate::routes::ws) async fn handle_voice_join(
                     display_name: display_name.clone(),
                     sender_id: Some(sender_id),
                     visiting_from,
+                    muted: false,
+                    deafened: false,
                 },
             },
         ));
@@ -629,6 +676,50 @@ pub(in crate::routes::ws) async fn handle_voice_speaking(
             channel_id,
             public_key: cs.public_key.clone(),
             speaking,
+        },
+    ));
+    DispatchResult::Continue
+}
+
+pub(in crate::routes::ws) async fn handle_voice_self_state(
+    cs: &ConnState,
+    state: &Arc<AppState>,
+    msg: WsClientMessage,
+) -> DispatchResult {
+    let WsClientMessage::VoiceSelfState {
+        channel_id,
+        muted,
+        deafened,
+    } = msg
+    else {
+        return DispatchResult::Continue;
+    };
+    // Only a participant of that room reports a state in it, as for speaking.
+    let in_room = state
+        .voice_channels
+        .read()
+        .await
+        .get(&channel_id)
+        .is_some_and(|room| room.contains_key(&cs.public_key));
+    if !in_room {
+        return DispatchResult::Continue;
+    }
+    state
+        .voice_self_state
+        .write()
+        .await
+        .insert(cs.public_key.clone(), (muted, deafened));
+    // Same gate as speaking: an invisible participant is not announced.
+    if crate::routes::users::is_invisible(&state.db, &cs.public_key).await {
+        return DispatchResult::Continue;
+    }
+    let _ = state.voice_event_tx.send((
+        channel_id.clone(),
+        WsServerMessage::VoiceParticipantSelfState {
+            channel_id,
+            public_key: cs.public_key.clone(),
+            muted,
+            deafened,
         },
     ));
     DispatchResult::Continue

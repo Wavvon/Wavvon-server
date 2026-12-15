@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use bytes::Bytes;
 use sqlx::PgPool;
 use tokio::sync::{broadcast, mpsc, RwLock};
 use wavvon_identity::Identity;
@@ -68,26 +67,40 @@ pub struct ScreenStreamMeta {
     pub mime: String,
     pub has_audio: bool,
     pub sharer_pubkey: String,
-    /// Whether the sharer is a bot (`can_inject_video` gate,
-    /// apps.md §3/§6 Phase 2). Used to scope the per-hub
-    /// concurrent bot-video-stream budget to bot streams only -- human
-    /// screen shares never count against it.
-    pub via_http: bool,
     /// Unique WS session id of the connection that started this stream.
     /// Used to discriminate cleanup: on disconnect only streams from the
     /// disconnecting session are removed, leaving streams from other
     /// concurrent sessions intact.
     pub session_id: String,
-    /// Cached WebM init segment for late joiners. Set on the first chunk
-    /// where `is_init == true`.
-    pub init_chunk: Option<Bytes>,
     /// Wall time when this stream was registered. Used to distinguish
     /// "share started before I subscribed" (push needed) from
     /// "share started after I subscribed" (broadcast delivers it).
     pub started_at: Instant,
-    /// The bitrate the relay holds this stream to: what the sharer declared,
+    /// The bitrate the hub holds this stream's publisher to: what the sharer declared,
     /// or the hub's cap when it declared nothing. None when neither exists.
     pub max_kbps: Option<u32>,
+    /// Shown and sent only to the members in the sharer's voice room, not
+    /// in the hub-wide live list (`screenshare.audience`).
+    pub room_only: bool,
+}
+
+/// Whether `pubkey` may see a stream of `channel_id`: anyone who can see the
+/// channel for a hub-wide stream, only the room's members (and the sharer)
+/// for a room-only one.
+pub async fn may_see_stream(
+    state: &AppState,
+    channel_id: &str,
+    meta: &ScreenStreamMeta,
+    pubkey: &str,
+) -> bool {
+    !meta.room_only
+        || meta.sharer_pubkey == pubkey
+        || state
+            .voice_channels
+            .read()
+            .await
+            .get(channel_id)
+            .is_some_and(|room| room.contains_key(pubkey))
 }
 
 /// All active streams for one (channel, sharer) pair.
@@ -97,20 +110,6 @@ pub struct ScreenStreamMeta {
 pub struct ActiveShare {
     /// stream_id → metadata
     pub streams: HashMap<String, ScreenStreamMeta>,
-    /// Pubkeys that subscribed to this share from a *different* channel via
-    /// StreamSubscribe — they receive chunks without being in the source channel.
-    pub cross_channel_subscribers: HashSet<String>,
-}
-
-/// A screen-share chunk broadcast to all WS connections.
-#[derive(Clone)]
-pub struct ScreenChunkEvent {
-    pub channel_id: String,
-    pub stream_id: String,
-    pub sharer_pubkey: String,
-    pub seq: u32,
-    pub is_init: bool,
-    pub data: Bytes,
 }
 
 /// Attenuation parameters for a voice zone.
@@ -162,22 +161,6 @@ pub struct PendingVoiceBind {
     pub expires_at: Instant,
 }
 
-/// Circuit breaker state for the auto-moderation webhook (ME2).
-///
-/// Opened after 3 consecutive 5xx responses within 60 seconds.
-/// While open, the webhook call is skipped entirely (fail-open).
-/// Resets to closed on any successful (non-5xx) response.
-#[derive(Default)]
-pub struct WebhookCircuit {
-    /// Number of consecutive 5xx failures in the current window.
-    pub consecutive_failures: u32,
-    /// Unix timestamp after which the circuit re-closes. `None` = closed.
-    pub open_until: Option<i64>,
-    /// Wall-clock time of the first failure in the current streak.
-    /// Used to enforce the 60-second window requirement.
-    pub streak_started_at: Option<i64>,
-}
-
 pub struct RateLimiters {
     /// Per-user fixed-window rate limiter for message posting (30 messages/60 s).
     pub messages: Mutex<HashMap<String, (u32, Instant)>>,
@@ -206,6 +189,9 @@ pub struct RateLimiters {
     /// Slash-command cooldowns: (app pubkey, command, invoker) -> when the
     /// invoker last ran it. Per user, so one person's use never blocks another.
     pub app_cooldowns: Mutex<HashMap<(String, String, String), Instant>>,
+    /// Badge grants and revokes per program (badge_defs.rs, 60/60 s). Counts
+    /// calls, not award rows: a re-grant or a revoke adds no row (#473).
+    pub program_badge_calls: Mutex<HashMap<String, (u32, Instant)>>,
 }
 
 impl RateLimiters {
@@ -236,7 +222,7 @@ impl RateLimiters {
                 return Some((window - elapsed).as_secs_f64().ceil() as u64);
             }
         }
-        // ponytail: past 10k entries drop anything older than a day (assumed
+        // Past 10k entries drop anything older than a day (assumed
         // ceiling on a sane cooldown); store the window per entry to be exact.
         if map.len() > 10_000 {
             map.retain(|_, t| now.duration_since(*t) < std::time::Duration::from_secs(86_400));
@@ -257,6 +243,7 @@ impl Default for RateLimiters {
             push: Mutex::new(HashMap::new()),
             alliance_people: Mutex::new(HashMap::new()),
             app_cooldowns: Mutex::new(HashMap::new()),
+            program_badge_calls: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -326,8 +313,6 @@ pub struct AppState {
     /// the row holding that column, so a binding a federation peer could
     /// supply must never land there.
     pub federated_masters: RwLock<HashMap<String, String>>,
-    /// Broadcast channel carrying binary chunk events to all WS connections.
-    pub screen_share_tx: broadcast::Sender<ScreenChunkEvent>,
     /// Active bot WS sessions: app_pubkey → { session_id → mpsc sender }.
     ///
     /// A bot pubkey can have multiple concurrent WS sessions (e.g. reconnect
@@ -384,6 +369,11 @@ pub struct AppState {
     /// Ephemeral, in-memory only. Stamped on `VoiceJoin` and on every
     /// `VoiceSpeaking` message; removed by `leave_voice`.
     pub voice_last_active: RwLock<HashMap<String, i64>>,
+
+    /// Pubkey -> (muted, deafened) as the member0027s client reported it with
+    /// `voice_self_state`. Informational: a muted client sends no audio
+    /// anyway. Ephemeral; removed by `leave_voice`.
+    pub voice_self_state: RwLock<HashMap<String, (bool, bool)>>,
 
     /// Pubkeys that have opted out of RECEIVING whispers (whisper.md).
     /// Ephemeral, in-memory only -- resets on hub restart. Consulted at the
@@ -443,6 +433,15 @@ pub struct AppState {
     /// disconnect, the same block the voice-only presence grant evaporates
     /// in. Nothing about it is persisted, so no grant outlives a restart.
     pub voice_talk_blocked: RwLock<HashSet<String>>,
+
+    /// Channel id -> who is pinned to that voice room's stage, in pin order.
+    ///
+    /// A pin is the room's, not a viewer's: a moderator puts someone on the
+    /// stage for everyone, as a host would at an event. It lasts one voice
+    /// session the way a talk grant does: the shared teardown in
+    /// `connection.rs` unpins whoever leaves and drops the room's entry when
+    /// it empties. In memory only, so a restart clears every stage.
+    pub voice_pins: RwLock<HashMap<String, Vec<String>>>,
 
     /// Pending voice session-binds waiting for the client's `voice_rtc_offer`
     /// (voice-transport-v3.md).
@@ -506,25 +505,6 @@ pub struct AppState {
     pub accept_unbound_auth: bool,
     /// Mirror of `Settings::metrics`: whether `GET /metrics` answers.
     pub metrics_enabled: bool,
-
-    /// Mirror of `Settings::http_video_stream_budget`. Max concurrent video
-    /// streams started over `POST /screenshare/start` across the whole hub;
-    /// frames aren't buffered past this, the start is simply rejected.
-    ///
-    /// It counts the HTTP route rather than a kind of account, because that
-    /// is the honest discriminator: a person clicking Share holds a socket,
-    /// an unattended pusher usually does not. A program that does hold one
-    /// is bounded by the same channel permission as everyone else.
-    ///
-    /// ponytail: coarse hub-wide counter, not per-channel. Upgrade to a
-    /// finer-grained budget if one cap proves too blunt.
-    pub http_video_stream_budget: usize,
-
-    /// ME2: Circuit breaker for the auto-moderation webhook.
-    ///
-    /// Shared across all request handlers so consecutive failures from any
-    /// concurrent request accumulate in a single counter.
-    pub webhook_circuit: Arc<tokio::sync::Mutex<WebhookCircuit>>,
 
     /// Mirror of `Settings::lan_mode` (`WAVVON_LAN_MODE`). See `crate::lan`
     /// for the private-address guard and self-signed cert helpers this gates.

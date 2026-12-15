@@ -1210,9 +1210,17 @@ pub async fn create_squad_rooms(
                             .await
                             .map(|p| p.has(crate::permissions::VOICE_MOVE_MEMBERS))
                             .unwrap_or(false);
+                    let shown = crate::routes::channel_visibility::is_shown(
+                        &state.db,
+                        &user.public_key,
+                        &id,
+                    )
+                    .await;
 
                     created.push(ChannelResponse {
                         can_move_members,
+                        default_shown: None,
+                        shown,
                         id,
                         name: name.clone(),
                         created_by: user.public_key.clone(),

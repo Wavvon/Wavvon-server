@@ -237,7 +237,7 @@ async fn authenticate(
             "Hub returned scope=lobby for key {}. \
              The hub requires PoW authentication. \
              Lower min_security_level to 0 before running the seeder, or \
-             add PoW computation to the seeder (see HUB_URL/admin/settings/pow).",
+             add PoW computation to the seeder.",
             &pub_key[..16]
         );
     }

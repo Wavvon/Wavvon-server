@@ -307,12 +307,23 @@ next door had been doing all along, each with a comment saying why. **When you
 add a per-user map, ask how many sockets one user has** — the answer is not
 one, and the failure is quiet.
 
-**The auth limiter is per IP and one login costs two requests** — a shared
+**The auth limiter is per IP and one login costs two requests** (three through a join link: `/join/{code}` shares the bucket so a code cannot be guessed for free) — a shared
 address (office, school, CGNAT) spends the default budget on ordinary
 arrivals, and to the person turned away it looks like a hub that will not have
 them. `WAVVON_AUTH_RATE_BURST` / `WAVVON_AUTH_RATE_PER_SEC` exist for that;
 the defaults are unchanged. If you are debugging "the client keeps landing on
 the welcome screen", check for 429s before anything else.
+
+**Leaving, a hub kick and a ban end membership the same way.** All three go
+through `routes/moderation/exit.rs`: the name and what the person wrote stay,
+and so do badges kept for good. Everything else the hub held for them goes:
+profile, sessions, push subscriptions, DH key, RSVPs,
+programs, webhooks, home-hub services, the membership certificate and
+conditional badges. Only the event (`member.left`, `member.kicked`,
+`member.banned`) and the ban row differ. Something new that a member owns on
+the hub belongs in that cleanup too; a table left out of it outlives the
+membership silently. A *voice* kick is different: it only takes someone out
+of one room.
 
 **Recovery/attestation signing uses the identity key the hub knows the user by**
 (the roster pubkey), NOT a derived multi-device master key — contacts are

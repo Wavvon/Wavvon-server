@@ -1,6 +1,6 @@
 //! Per-hub soundboard clip library (soundboard.md §1).
 //!
-//! Clips are short (≤10s, ≤512KB) Opus-in-Ogg files members can trigger in
+//! Clips are short (10s by default, the operator's setting) Opus-in-Ogg files members can trigger in
 //! voice. The clip is mixed client-side into the triggering user's own
 //! outgoing stream -- the hub never touches the audio itself. `POST
 //! /soundboard/:id/played` is attribution UX only: it broadcasts a
@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
@@ -20,13 +20,80 @@ use uuid::Uuid;
 use crate::auth::middleware::AuthUser;
 use crate::permissions::{self, VOICE_SOUNDBOARD_MANAGE, VOICE_SOUNDBOARD_USE};
 use crate::routes::chat_models::{ChatEvent, WsServerMessage};
+use crate::routes::paging::PageQuery;
 use crate::state::AppState;
 
-/// Hard caps (soundboard.md §1 Decisions). Hub-configurable caps are a
-/// documented follow-up, not implemented here.
-const MAX_CLIP_BYTES: usize = 512 * 1024;
-const MAX_CLIP_DURATION_MS: i64 = 10_000;
-const MAX_CLIPS_PER_HUB: i64 = 50;
+/// What keeps a clip a soundboard clip (soundboard.md §1 Decisions). How many
+/// clips a hub holds is its operator's call, so there is no count cap, and so
+/// is how long one may be: `soundboard_max_clip_secs`, with the byte cap
+/// following it at the default's ratio (512 KB for 10 s).
+pub const DEFAULT_CLIP_SECS: i64 = 10;
+pub const MIN_CLIP_SECS: i64 = 1;
+pub const MAX_CLIP_SECS: i64 = 60;
+const DEFAULT_CLIP_BYTES: i64 = 512 * 1024;
+const SETTING_KEY: &str = "soundboard_max_clip_secs";
+
+/// The upload route's body limit: the byte cap at the longest allowed clip,
+/// plus room for the multipart framing.
+pub const BODY_LIMIT: usize = clip_bytes_for(MAX_CLIP_SECS) as usize + 64 * 1024;
+
+const fn clip_bytes_for(secs: i64) -> i64 {
+    secs * DEFAULT_CLIP_BYTES / DEFAULT_CLIP_SECS
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SoundboardSettings {
+    pub max_clip_secs: i64,
+    pub max_clip_bytes: i64,
+}
+
+#[derive(Deserialize)]
+pub struct SoundboardSettingsPatch {
+    pub max_clip_secs: i64,
+}
+
+/// An out-of-range stored value falls back to the default, like the sticker
+/// limits.
+pub async fn read_settings(db: &sqlx::PgPool) -> SoundboardSettings {
+    let secs = crate::routes::hub::read_setting(db, SETTING_KEY)
+        .await
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| (MIN_CLIP_SECS..=MAX_CLIP_SECS).contains(v))
+        .unwrap_or(DEFAULT_CLIP_SECS);
+    SoundboardSettings {
+        max_clip_secs: secs,
+        max_clip_bytes: clip_bytes_for(secs),
+    }
+}
+
+/// GET /soundboard/settings -- the limits an upload is held to, for a client
+/// that trims a clip to fit. Any member may read.
+pub async fn get_settings(
+    State(state): State<Arc<AppState>>,
+    _user: AuthUser,
+) -> Json<SoundboardSettings> {
+    Json(read_settings(&state.db).await)
+}
+
+/// PATCH /soundboard/settings -- `voice.soundboard.manage`. Clips already in
+/// the library are left alone when the limit drops.
+pub async fn update_settings(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Json(req): Json<SoundboardSettingsPatch>,
+) -> Result<Json<SoundboardSettings>, (StatusCode, String)> {
+    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
+    perms.require(VOICE_SOUNDBOARD_MANAGE)?;
+    if !(MIN_CLIP_SECS..=MAX_CLIP_SECS).contains(&req.max_clip_secs) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("max_clip_secs must be between {MIN_CLIP_SECS} and {MAX_CLIP_SECS}"),
+        ));
+    }
+    crate::routes::hub::upsert_setting(&state.db, SETTING_KEY, &req.max_clip_secs.to_string())
+        .await?;
+    Ok(Json(read_settings(&state.db).await))
+}
 
 /// Audio bytes live under the same directory as attachment uploads
 /// (`uploads.rs`), keyed by clip id rather than a random filename since the
@@ -54,17 +121,25 @@ pub struct ClipInfo {
     pub created_at: i64,
 }
 
-/// GET /soundboard -- list every clip in the hub's library. Any
-/// authenticated member may list; playing one is gated separately by
-/// `use_soundboard`.
+/// GET /soundboard -- the hub's clip library by name, in the hub's list
+/// dialect (`limit`, and `cursor` = the id of the last clip of the previous
+/// page). Any authenticated member may list; playing one is gated separately
+/// by `use_soundboard`.
 pub async fn list_clips(
     State(state): State<Arc<AppState>>,
     _user: AuthUser,
+    Query(page): Query<PageQuery>,
 ) -> Result<Json<Vec<ClipInfo>>, (StatusCode, String)> {
     let rows = sqlx::query_as::<_, ClipInfo>(
-        "SELECT id, name, emoji, uploader, size_bytes, duration_ms, created_at
-         FROM soundboard_clips ORDER BY name",
+        "SELECT id, name, emoji, COALESCE(uploader, '') AS uploader, size_bytes, duration_ms, created_at
+         FROM soundboard_clips
+         WHERE $1::text IS NULL OR (name, id) >
+               ((SELECT name FROM soundboard_clips WHERE id = $1), $1)
+         ORDER BY name, id
+         LIMIT $2",
     )
+    .bind(page.cursor())
+    .bind(page.limit())
     .fetch_all(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -116,17 +191,7 @@ pub async fn upload_clip(
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(VOICE_SOUNDBOARD_MANAGE)?;
 
-    let clip_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM soundboard_clips")
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    if clip_count >= MAX_CLIPS_PER_HUB {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("This hub already has the maximum of {MAX_CLIPS_PER_HUB} soundboard clips"),
-        ));
-    }
-
+    let limits = read_settings(&state.db).await;
     let mut name: Option<String> = None;
     let mut emoji: Option<String> = None;
     let mut audio_bytes: Option<Vec<u8>> = None;
@@ -159,10 +224,10 @@ pub async fn upload_clip(
                     .bytes()
                     .await
                     .map_err(|e| (StatusCode::BAD_REQUEST, format!("Read error: {e}")))?;
-                if data.len() > MAX_CLIP_BYTES {
+                if data.len() as i64 > limits.max_clip_bytes {
                     return Err((
                         StatusCode::BAD_REQUEST,
-                        format!("Clip exceeds {} KB limit", MAX_CLIP_BYTES / 1024),
+                        format!("Clip exceeds {} KB limit", limits.max_clip_bytes / 1024),
                     ));
                 }
                 audio_bytes = Some(data.to_vec());
@@ -183,13 +248,10 @@ pub async fn upload_clip(
     })?;
 
     let duration_ms = validate_ogg_opus(&bytes).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
-    if duration_ms > MAX_CLIP_DURATION_MS {
+    if duration_ms > limits.max_clip_secs * 1000 {
         return Err((
             StatusCode::BAD_REQUEST,
-            format!(
-                "Clip exceeds {}s duration limit",
-                MAX_CLIP_DURATION_MS / 1000
-            ),
+            format!("Clip exceeds {}s duration limit", limits.max_clip_secs),
         ));
     }
 
@@ -255,6 +317,142 @@ pub async fn upload_clip(
             created_at: now,
         }),
     ))
+}
+
+/// The clips a hub ships with (`assets/soundboard/`, made for the project,
+/// see the README there): name, emoji, Opus-in-Ogg bytes.
+const DEFAULT_CLIPS: &[(&str, &str, &[u8])] = &[
+    (
+        "Airhorn",
+        "📯",
+        include_bytes!("../../assets/soundboard/airhorn.ogg"),
+    ),
+    (
+        "Applause",
+        "👏",
+        include_bytes!("../../assets/soundboard/applause.ogg"),
+    ),
+    (
+        "Ding",
+        "🔔",
+        include_bytes!("../../assets/soundboard/ding.ogg"),
+    ),
+    (
+        "Drum roll",
+        "🥁",
+        include_bytes!("../../assets/soundboard/drum-roll.ogg"),
+    ),
+    (
+        "Sad trombone",
+        "🎺",
+        include_bytes!("../../assets/soundboard/sad-trombone.ogg"),
+    ),
+    (
+        "Ta-da",
+        "🎉",
+        include_bytes!("../../assets/soundboard/tada.ogg"),
+    ),
+];
+
+/// Gives a hub its default soundboard, once. A hub whose library already
+/// has clips keeps it as it is; either way the `soundboard_defaults_seeded`
+/// setting is written, so clips an admin deletes do not come back on the
+/// next start.
+pub async fn seed_default_clips(db: &sqlx::PgPool) -> Result<(), String> {
+    let seeded: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM hub_settings WHERE key = 'soundboard_defaults_seeded')",
+    )
+    .fetch_one(db)
+    .await
+    .map_err(|e| format!("DB error: {e}"))?;
+    if seeded {
+        return Ok(());
+    }
+    let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM soundboard_clips")
+        .fetch_one(db)
+        .await
+        .map_err(|e| format!("DB error: {e}"))?;
+    if existing == 0 {
+        let dir = soundboard_dir();
+        tokio::fs::create_dir_all(dir.trim_end_matches('/'))
+            .await
+            .map_err(|e| format!("FS error: {e}"))?;
+        let now = crate::auth::handlers::unix_timestamp();
+        for (name, emoji, bytes) in DEFAULT_CLIPS {
+            let duration_ms = validate_ogg_opus(bytes)?;
+            let id = Uuid::new_v4().to_string();
+            tokio::fs::write(clip_audio_path(&id), bytes)
+                .await
+                .map_err(|e| format!("Write error: {e}"))?;
+            sqlx::query(
+                "INSERT INTO soundboard_clips (id, name, emoji, uploader, size_bytes, duration_ms, created_at)
+                 VALUES ($1, $2, $3, NULL, $4, $5, $6)",
+            )
+            .bind(&id)
+            .bind(name)
+            .bind(emoji)
+            .bind(bytes.len() as i64)
+            .bind(duration_ms)
+            .bind(now)
+            .execute(db)
+            .await
+            .map_err(|e| format!("DB error: {e}"))?;
+        }
+    }
+    sqlx::query("INSERT INTO hub_settings (key, value) VALUES ('soundboard_defaults_seeded', 'true') ON CONFLICT (key) DO NOTHING")
+        .execute(db)
+        .await
+        .map_err(|e| format!("DB error: {e}"))?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct UpdateClipRequest {
+    pub emoji: Option<String>,
+}
+
+/// PATCH /soundboard/:id -- changes the clip's icon; `null` or `""` clears it,
+/// as an upload without one. Requires `voice.soundboard.manage`.
+pub async fn update_clip(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateClipRequest>,
+) -> Result<Json<ClipInfo>, (StatusCode, String)> {
+    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
+    perms.require(VOICE_SOUNDBOARD_MANAGE)?;
+
+    let emoji = req.emoji.filter(|e| !e.is_empty());
+    let clip = sqlx::query_as::<_, ClipInfo>(
+        "UPDATE soundboard_clips SET emoji = $2 WHERE id = $1
+         RETURNING id, name, emoji, COALESCE(uploader, '') AS uploader, size_bytes, duration_ms, created_at",
+    )
+    .bind(&id)
+    .bind(&emoji)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
+    .ok_or_else(|| (StatusCode::NOT_FOUND, "Clip not found".to_string()))?;
+
+    {
+        let state_c = state.clone();
+        let actor = user.public_key.clone();
+        let clip_id = id.clone();
+        let emoji = clip.emoji.clone();
+        tokio::spawn(async move {
+            crate::apps::events::publish_hub_event(
+                &state_c,
+                "soundboard.clip_updated",
+                Some(&actor),
+                None,
+                None,
+                serde_json::json!({ "clip_id": clip_id, "emoji": emoji }),
+            )
+            .await;
+        });
+    }
+
+    Ok(Json(clip))
 }
 
 /// DELETE /soundboard/:id -- requires `voice.soundboard.manage`.
@@ -327,19 +525,20 @@ pub async fn mark_played(
         permissions::channel_permissions(&state.db, &user.public_key, &req.channel_id).await?;
     perms.require(VOICE_SOUNDBOARD_USE)?;
 
-    let clip_name: Option<String> =
-        sqlx::query_scalar("SELECT name FROM soundboard_clips WHERE id = $1")
+    let clip: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT name, emoji FROM soundboard_clips WHERE id = $1")
             .bind(&id)
             .fetch_optional(&state.db)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    let clip_name =
-        clip_name.ok_or_else(|| (StatusCode::NOT_FOUND, "Clip not found".to_string()))?;
+    let (clip_name, emoji) =
+        clip.ok_or_else(|| (StatusCode::NOT_FOUND, "Clip not found".to_string()))?;
 
     let ws_msg = WsServerMessage::SoundboardPlayed {
         channel_id: req.channel_id.clone(),
         clip_id: id,
         clip_name,
+        emoji,
         public_key: user.public_key,
     };
     let json: Arc<str> = Arc::from(serde_json::to_string(&ws_msg).unwrap().as_str());

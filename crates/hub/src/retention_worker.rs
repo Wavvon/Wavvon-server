@@ -51,6 +51,11 @@ pub async fn run_sweep(state: &AppState) {
     .execute(&state.db)
     .await;
 
+    let _ = sqlx::query("DELETE FROM notifications WHERE created_at < $1")
+        .bind(now * 1000 - crate::routes::notifications::NOTIFICATION_TTL_MS)
+        .execute(&state.db)
+        .await;
+
     // After the message and post deletes above, so the blobs they orphaned go
     // in the same pass.
     crate::attachments::sweep(&state.db, now).await;

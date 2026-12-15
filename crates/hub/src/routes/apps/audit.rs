@@ -34,15 +34,18 @@ pub async fn admin_audit_log(
         target_pubkey: Option<String>,
         channel_id: Option<String>,
         payload_json: String,
+        origin_hub_pubkey: Option<String>,
     }
 
     let rows: Vec<AuditRow> = sqlx::query_as(
-        "SELECT seq, event_type, at, actor_pubkey, target_pubkey, channel_id, payload_json
+        "SELECT seq, event_type, at, actor_pubkey, target_pubkey, channel_id, payload_json,
+                origin_hub_pubkey
          FROM hub_audit_log
          WHERE ($1::bigint IS NULL OR seq < $1)
            AND at >= $2 AND at <= $3
            AND ($4::text IS NULL OR event_type = $4)
            AND ($5::text IS NULL OR actor_pubkey = $5)
+           AND (NOT $7 OR event_type = ANY($8))
          ORDER BY seq DESC
          LIMIT $6",
     )
@@ -52,6 +55,8 @@ pub async fn admin_audit_log(
     .bind(params.event_type.as_deref().filter(|s| !s.is_empty()))
     .bind(params.actor.as_deref().filter(|s| !s.is_empty()))
     .bind(params.limit.unwrap_or(50).clamp(1, 200))
+    .bind(params.staff_only)
+    .bind(crate::apps::events::STAFF_EVENT_TYPES)
     .fetch_all(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -66,6 +71,7 @@ pub async fn admin_audit_log(
                 target_pubkey: r.target_pubkey,
                 channel_id: r.channel_id,
                 payload: serde_json::from_str(&r.payload_json).unwrap_or(serde_json::Value::Null),
+                origin_hub_pubkey: r.origin_hub_pubkey,
             })
             .collect(),
     ))

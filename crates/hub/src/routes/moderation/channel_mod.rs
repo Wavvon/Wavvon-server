@@ -11,7 +11,9 @@ use crate::routes::chat_models::WsServerMessage;
 use crate::routes::moderation_models::*;
 use crate::state::AppState;
 
-use super::models::{require_can_moderate, ChannelBanRow, VoiceMuteRow};
+use super::models::{
+    acting_visitor, require_can_moderate, require_visitor_can, ChannelBanRow, VoiceMuteRow,
+};
 
 // --- Voice Mute ---
 
@@ -41,8 +43,12 @@ pub async fn voice_mute(
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    // Access narrowed: the open socket has to compute it again.
-    state.close_sessions_of(&req.target_public_key).await;
+    // Access narrowed: the open socket computes it again and leaves the voice
+    // room it may no longer be in. Closing the socket instead disconnected the
+    // member from the whole hub (#490).
+    state
+        .recheck_access_of(Some(vec![req.target_public_key.clone()]))
+        .await;
 
     Ok((
         StatusCode::CREATED,
@@ -172,8 +178,12 @@ pub async fn channel_ban(
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    // Access narrowed: the open socket has to compute it again.
-    state.close_sessions_of(&req.pubkey).await;
+    // Access narrowed: the open socket computes it again and leaves the voice
+    // room it may no longer be in. Closing the socket instead disconnected the
+    // member from the whole hub (#490).
+    state
+        .recheck_access_of(Some(vec![req.pubkey.clone()]))
+        .await;
 
     Ok((
         StatusCode::CREATED,
@@ -243,7 +253,13 @@ pub async fn channel_voice_mute(
     Path(channel_id): Path<String>,
     Json(req): Json<ChannelVoiceMuteRequest>,
 ) -> Result<(StatusCode, Json<ChannelVoiceMuteResponse>), (StatusCode, String)> {
-    require_can_moderate(&state, &user.public_key, &req.pubkey, MODERATION_MUTE).await?;
+    let visitor = acting_visitor(&state, &user, &channel_id).await?;
+    match &visitor {
+        Some(ctx) => require_visitor_can(&state, ctx, MODERATION_MUTE, Some(&req.pubkey)).await?,
+        None => {
+            require_can_moderate(&state, &user.public_key, &req.pubkey, MODERATION_MUTE).await?
+        }
+    }
 
     let now = crate::auth::handlers::unix_timestamp();
 
@@ -258,8 +274,12 @@ pub async fn channel_voice_mute(
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    // Access narrowed: the open socket has to compute it again.
-    state.close_sessions_of(&req.pubkey).await;
+    // Access narrowed: the open socket computes it again and leaves the voice
+    // room it may no longer be in. Closing the socket instead disconnected the
+    // member from the whole hub (#490).
+    state
+        .recheck_access_of(Some(vec![req.pubkey.clone()]))
+        .await;
 
     Ok((
         StatusCode::CREATED,
@@ -277,8 +297,13 @@ pub async fn channel_voice_unmute(
     user: AuthUser,
     Path((channel_id, pubkey)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-    perms.require(MODERATION_MUTE)?;
+    match acting_visitor(&state, &user, &channel_id).await? {
+        Some(ctx) => require_visitor_can(&state, &ctx, MODERATION_MUTE, None).await?,
+        None => {
+            let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
+            perms.require(MODERATION_MUTE)?;
+        }
+    }
 
     sqlx::query("DELETE FROM channel_voice_mutes WHERE channel_id = $1 AND pubkey = $2")
         .bind(&channel_id)
@@ -462,11 +487,27 @@ pub async fn lower_hand(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Who is in a room and on its stage is for those who can see the room:
+/// `voice.join` or `messages.read` here, as `VoiceWatch` asks (#475).
+async fn require_room_visible(
+    state: &AppState,
+    public_key: &str,
+    channel_id: &str,
+) -> Result<permissions::UserPermissions, (StatusCode, String)> {
+    let perms = permissions::channel_permissions(&state.db, public_key, channel_id).await?;
+    if perms.has(permissions::VOICE_JOIN) || perms.has(permissions::MESSAGES_READ) {
+        Ok(perms)
+    } else {
+        Err((StatusCode::NOT_FOUND, "Channel not found".to_string()))
+    }
+}
+
 pub async fn list_raise_hands(
     State(state): State<Arc<AppState>>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(channel_id): Path<String>,
 ) -> Result<Json<Vec<RaiseHandResponse>>, (StatusCode, String)> {
+    require_room_visible(&state, &user.public_key, &channel_id).await?;
     #[derive(sqlx::FromRow)]
     struct Row {
         id: String,
@@ -493,4 +534,218 @@ pub async fn list_raise_hands(
             })
             .collect(),
     ))
+}
+
+// --- Voice stage pins ---
+
+/// Tell the room who is on its stage. A snapshot, like `voice_hands`, so a
+/// client that missed one event is right again at the next.
+async fn broadcast_pins(state: &AppState, channel_id: &str) {
+    let public_keys = state
+        .voice_pins
+        .read()
+        .await
+        .get(channel_id)
+        .cloned()
+        .unwrap_or_default();
+    let _ = state.voice_event_tx.send((
+        channel_id.to_string(),
+        WsServerMessage::VoicePins {
+            channel_id: channel_id.to_string(),
+            public_keys,
+        },
+    ));
+}
+
+#[derive(serde::Serialize)]
+pub struct VoicePinsResponse {
+    /// In pin order.
+    pub public_keys: Vec<String>,
+    /// The caller's own `voice.stage` here, resolved channel-scoped, so a
+    /// client offers the pin button only where it would be accepted.
+    pub can_pin: bool,
+}
+
+/// GET /channels/{channel_id}/voice-pins — who is on the stage, in pin order.
+pub async fn list_voice_pins(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path(channel_id): Path<String>,
+) -> Result<Json<VoicePinsResponse>, (StatusCode, String)> {
+    let can_pin = require_room_visible(&state, &user.public_key, &channel_id)
+        .await?
+        .has(permissions::VOICE_STAGE);
+    let public_keys = state
+        .voice_pins
+        .read()
+        .await
+        .get(&channel_id)
+        .cloned()
+        .unwrap_or_default();
+    Ok(Json(VoicePinsResponse {
+        public_keys,
+        can_pin,
+    }))
+}
+
+/// POST /channels/{channel_id}/voice-pins/{pubkey}
+///
+/// Puts a member on the room's stage for everyone. Needs `voice.stage` in
+/// this channel, and the member must be in the room: a pin is a place on a
+/// live stage, not a standing property.
+pub async fn pin_voice(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path((channel_id, pubkey)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    perms.require(permissions::VOICE_STAGE)?;
+
+    let present = {
+        let vc = state.voice_channels.read().await;
+        vc.get(&channel_id)
+            .is_some_and(|participants| participants.contains_key(&pubkey))
+    };
+    if !present {
+        return Err((
+            StatusCode::CONFLICT,
+            "That member is not in this voice channel.".to_string(),
+        ));
+    }
+
+    {
+        let mut pins = state.voice_pins.write().await;
+        let stage = pins.entry(channel_id.clone()).or_default();
+        if !stage.contains(&pubkey) {
+            stage.push(pubkey);
+        }
+    }
+    broadcast_pins(&state, &channel_id).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// POST /channels/{channel_id}/voice-kick/{pubkey}
+///
+/// Takes a member out of one voice room. Needs `voice.kick` in this channel
+/// and a higher role than the member. Their sockets leave the room (WebRTC
+/// transport and screen share end with it) and get `voice_kicked`; nothing
+/// else changes, so they stay on the hub and may rejoin at once.
+pub async fn voice_kick(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path((channel_id, pubkey)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let visitor = acting_visitor(&state, &user, &channel_id).await?;
+    match &visitor {
+        Some(ctx) => {
+            require_visitor_can(&state, ctx, permissions::VOICE_KICK, Some(&pubkey)).await?
+        }
+        None => {
+            let perms =
+                permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+            perms.require(permissions::VOICE_KICK)?;
+            let target = permissions::user_permissions(&state.db, &pubkey).await?;
+            if target.max_priority >= perms.max_priority {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Cannot moderate a user with equal or higher priority".to_string(),
+                ));
+            }
+        }
+    }
+
+    let present = {
+        let vc = state.voice_channels.read().await;
+        vc.get(&channel_id)
+            .is_some_and(|participants| participants.contains_key(&pubkey))
+    };
+    if !present {
+        return Err((
+            StatusCode::CONFLICT,
+            "That member is not in this voice channel.".to_string(),
+        ));
+    }
+
+    state
+        .send_to_user(
+            &pubkey,
+            WsServerMessage::VoiceKicked {
+                channel_id: channel_id.clone(),
+            },
+        )
+        .await;
+
+    crate::apps::events::publish_hub_event_from(
+        &state,
+        "voice.kicked",
+        Some(&user.public_key),
+        Some(&pubkey),
+        Some(&channel_id),
+        visitor.as_ref().map(|v| v.origin_hub_pubkey.as_str()),
+        serde_json::json!({}),
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// DELETE /channels/{channel_id}/voice-pins/{pubkey}
+///
+/// Takes a member off the stage. Whoever holds `voice.stage` here may unpin
+/// anyone; a member may step off the stage themselves.
+pub async fn unpin_voice(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path((channel_id, pubkey)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if pubkey != user.public_key {
+        let perms =
+            permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+        perms.require(permissions::VOICE_STAGE)?;
+    }
+    let removed = {
+        let mut pins = state.voice_pins.write().await;
+        let removed = pins.get_mut(&channel_id).is_some_and(|stage| {
+            let before = stage.len();
+            stage.retain(|p| p != &pubkey);
+            stage.len() != before
+        });
+        if pins.get(&channel_id).is_some_and(Vec::is_empty) {
+            pins.remove(&channel_id);
+        }
+        removed
+    };
+    if removed {
+        broadcast_pins(&state, &channel_id).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Called by the shared voice teardown: whoever leaves loses their pin, and an
+/// empty room loses its stage.
+pub async fn unpin_on_leave(state: &AppState, channel_id: &str, public_key: &str) {
+    let empty = !state
+        .voice_channels
+        .read()
+        .await
+        .get(channel_id)
+        .is_some_and(|participants| !participants.is_empty());
+    let changed = {
+        let mut pins = state.voice_pins.write().await;
+        let changed = match pins.get_mut(channel_id) {
+            Some(stage) => {
+                let before = stage.len();
+                stage.retain(|p| p != public_key);
+                stage.len() != before
+            }
+            None => false,
+        };
+        if empty || pins.get(channel_id).is_some_and(Vec::is_empty) {
+            pins.remove(channel_id);
+        }
+        changed
+    };
+    if changed && !empty {
+        broadcast_pins(state, channel_id).await;
+    }
 }

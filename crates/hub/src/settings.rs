@@ -204,21 +204,6 @@ pub const ENV_VAR_HELP: &[(&str, &str, &str)] = &[
         "Set to `true` to serve the Prometheus `GET /metrics` endpoint. Off by default:          the counters are aggregate, but they tell anyone who asks how many members are          online, in voice and posting. When on, keep the route behind a firewall or a          reverse proxy that only your scraper reaches.",
     ),
     (
-        "WAVVON_BOTS_ALLOW_VIDEO",
-        "false",
-        "Set to `true` to allow bots granted `can_inject_video` to push frames into the \
-         screen-share relay via `screen_share_start` (apps.md §6 Phase 2). \
-         Defaults to false; a per-bot capability grant is necessary but not sufficient -- \
-         this operator-level flag must also be on.",
-    ),
-    (
-        "WAVVON_HTTP_VIDEO_STREAM_BUDGET",
-        "2",
-        "Max number of concurrent bot-initiated video streams across the whole hub \
-         (apps.md §4 media budget). `screen_share_start` is rejected once \
-         this many bot streams are already active; human screen shares are never counted.",
-    ),
-    (
         wavvon_hub_env::VOICE_PUBLIC_HOST,
         "(unset)",
         "Host clients dial for voice when it differs from WAVVON_PUBLIC_URL's: set it to a \
@@ -368,10 +353,6 @@ pub struct Settings {
     ///
     /// Env: WAVVON_METRICS
     pub metrics: bool,
-    /// Operator kill-switch for `can_inject_video` bot video streams.
-    /// Max concurrent video streams started over HTTP, hub-wide.
-    /// Env: WAVVON_HTTP_VIDEO_STREAM_BUDGET
-    pub http_video_stream_budget: u32,
     /// Public HTTPS URL of this hub.
     /// Env: WAVVON_PUBLIC_URL
     pub public_url: Option<String>,
@@ -436,7 +417,6 @@ pub fn load() -> Result<Settings> {
         .set_default("apps_allow_camera", false)?
         .set_default("allow_private_webhooks", false)?
         .set_default("metrics", false)?
-        .set_default("http_video_stream_budget", 2u32)?
         .set_default("db_max_connections", 5u32)?
         .set_default("lan_mode", false)?
         .set_default("lan_tls_mode", "self")?

@@ -53,16 +53,6 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
     .and_then(|v| v.parse().ok())
     .unwrap_or(0);
 
-    let min_pow_level: u8 = sqlx::query_scalar::<_, String>(
-        "SELECT value FROM hub_settings WHERE key = 'min_pow_level'",
-    )
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
-    .and_then(|v| v.parse().ok())
-    .unwrap_or(0);
-
     let invite_only: bool =
         sqlx::query_scalar::<_, String>("SELECT value FROM hub_settings WHERE key = 'invite_only'")
             .fetch_optional(&state.db)
@@ -85,42 +75,12 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
         .await
         .unwrap_or_default();
     let nsfw = crate::routes::tags::load_nsfw(&state).await;
+    let self_tag_emoji = crate::routes::tags::load_tag_emoji(&state, &self_tags).await;
+    let spoken_languages = crate::routes::hub::spoken_languages(&state.db).await;
     let badges = crate::routes::badges::load_active_badges(&state).await;
 
     let branding = crate::routes::hub::read_branding(&state).await;
     let cert_requirement = crate::routes::certs::load_cert_requirement(&state).await;
-
-    // Welcome invite banner (operator-configurable, both optional).
-    let welcome_label: Option<String> = sqlx::query_scalar::<_, String>(
-        "SELECT value FROM hub_settings WHERE key = 'welcome_label'",
-    )
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
-    .filter(|s| !s.is_empty());
-
-    let welcome_invite_url: Option<String> = sqlx::query_scalar::<_, String>(
-        "SELECT value FROM hub_settings WHERE key = 'welcome_invite_url'",
-    )
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
-    .filter(|s| !s.is_empty());
-
-    // Shown by a client when someone removes this hub from their device. The
-    // operator writes it; the client renders it attributed and secondary,
-    // because that moment is exactly when a hub has an incentive to mislead
-    // (decisions.md, "Leave hub does not leave").
-    let farewell_label: Option<String> = sqlx::query_scalar::<_, String>(
-        "SELECT value FROM hub_settings WHERE key = 'farewell_label'",
-    )
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
-    .filter(|s| !s.is_empty());
 
     let emoji_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hub_emojis")
         .fetch_optional(&state.db)
@@ -147,7 +107,16 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
     let max_attachment_bytes = crate::routes::hub::read_attachment_cap(&state.db).await;
     let stream_limits = crate::routes::hub::read_stream_limits(&state.db).await;
 
+    let created_at: Option<i64> =
+        sqlx::query_scalar::<_, String>("SELECT value FROM hub_settings WHERE key = 'created_at'")
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse().ok());
+
     Json(InfoResponse {
+        created_at,
         name: branding.name,
         description: branding.description,
         icon: branding.icon,
@@ -158,11 +127,12 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
             .collect(),
         public_key: state.hub_identity.public_key_hex(),
         min_security_level,
-        min_pow_level,
         invite_only,
         challenge_mode,
         farm_url: state.farm_url.clone(),
         self_tags,
+        self_tag_emoji,
+        spoken_languages,
         nsfw,
         badges,
         cert_requirement,
@@ -172,9 +142,6 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
         lan_mode: state.lan_mode,
         lan_tls: state.lan_tls_mode.clone(),
         lan_fingerprint: state.lan_fingerprint.clone(),
-        welcome_label,
-        welcome_invite_url,
-        farewell_label,
         timezone,
         birthdays_enabled,
         max_attachment_bytes,
@@ -183,11 +150,16 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
         landing: Some(crate::routes::hub::read_landing(&state.db).await),
         theme: crate::routes::hub_theme::read_theme_info(&state.db).await,
         languages: crate::routes::hub_languages::info_languages(&state.db).await,
+        message_disclosures: crate::outgoing_webhooks::disclosure::message_disclosures(&state.db)
+            .await,
     })
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct InfoResponse {
+    /// When the hub was created, unix seconds; absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
@@ -202,9 +174,6 @@ pub struct InfoResponse {
     pub capabilities: Vec<String>,
     pub public_key: String,
     pub min_security_level: u32,
-    /// Minimum PoW level required to authenticate via the structured
-    /// `pow_proof` field in `/auth/verify`. 0 means no PoW required.
-    pub min_pow_level: u8,
     pub invite_only: bool,
     #[serde(default)]
     pub challenge_mode: String,
@@ -215,6 +184,13 @@ pub struct InfoResponse {
     /// Hub-authoritative self-tags (free-form search keywords, not trust marks).
     #[serde(default)]
     pub self_tags: Vec<String>,
+    /// Optional emoji per self-tag, keyed by tag; presentation only, never
+    /// part of the tag itself (`hub.tagemoji`).
+    #[serde(default)]
+    pub self_tag_emoji: std::collections::BTreeMap<String, String>,
+    /// Languages spoken on the hub, as language codes, for the hub card.
+    #[serde(default)]
+    pub spoken_languages: Vec<String>,
     /// Whether this hub is marked NSFW by its operator.
     #[serde(default)]
     pub nsfw: bool,
@@ -253,19 +229,6 @@ pub struct InfoResponse {
     /// it is NOT itself a secure channel (see lan-mode.md §3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lan_fingerprint: Option<String>,
-    /// Operator-configured welcome banner label, e.g. "a server by Acme Co."
-    /// Absent when unset. See `welcome_invite_url`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub welcome_label: Option<String>,
-    /// Operator-configured invite link shown alongside `welcome_label`, so
-    /// clients can render "join one of our hubs" before or at join time.
-    /// Always `https://` or `wavvon://` when present. Absent when unset.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub welcome_invite_url: Option<String>,
-    /// Operator-written farewell, shown when someone removes this hub from
-    /// their device. Absent when unset. Plain text, capped at 280 chars.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub farewell_label: Option<String>,
     /// Operator-configured IANA timezone name (e.g. "Europe/Rome"). Absent
     /// when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -309,6 +272,11 @@ pub struct InfoResponse {
     /// (`hub.languages`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub languages: Option<crate::routes::hub_languages::HubLanguages>,
+    /// Every active outgoing webhook subscribed to a message event: the
+    /// channels it covers and the host it sends to (`webhooks.disclosure`).
+    /// Derived from the subscriptions, so it cannot be switched off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub message_disclosures: Vec<crate::outgoing_webhooks::disclosure::MessageDisclosure>,
 }
 
 fn default_true() -> bool {

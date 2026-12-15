@@ -311,12 +311,12 @@ async fn ws_voice_join_leave_updates_relay_active() {
     )
     .await;
 
-    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-
-    assert!(
-        !state.voice_relay_active.read().await.contains(&pk),
-        "voice_relay_active should not contain pubkey after voice_leave"
-    );
+    let (st, pk_ref) = (&state, &pk);
+    common::eventually(
+        "voice_relay_active drops the pubkey after voice_leave",
+        || async move { !st.voice_relay_active.read().await.contains(pk_ref) },
+    )
+    .await;
 
     let _ = tx.send(TsMessage::Close(None)).await;
 }
@@ -364,12 +364,12 @@ async fn ws_close_removes_relay_slot_without_explicit_leave() {
     drop(tx);
     drop(rx);
 
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-
-    assert!(
-        !state.voice_relay_active.read().await.contains(&pk),
-        "relay slot should be removed when WS closes without voice_leave"
-    );
+    let (st, pk_ref) = (&state, &pk);
+    common::eventually(
+        "relay slot removed when WS closes without voice_leave",
+        || async move { !st.voice_relay_active.read().await.contains(pk_ref) },
+    )
+    .await;
 }
 
 /// Invisible presence gate on the voice surfaces (decisions.md 2026-07-12's

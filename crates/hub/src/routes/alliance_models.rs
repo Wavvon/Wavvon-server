@@ -11,6 +11,10 @@ pub struct AllianceResponse {
     pub name: String,
     pub created_by: String,
     pub created_at: i64,
+    /// Names of the alliance's member hubs other than this one, oldest member
+    /// first.
+    #[serde(default)]
+    pub member_hub_names: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -42,18 +46,6 @@ pub struct ShareChannelRequest {
     /// single leaf channel behaves exactly as before.
     #[serde(default)]
     pub include_descendants: bool,
-    /// Federated-forum-write policy for this share (forum.md §9
-    /// "Threat-model deltas"): `"none"` | `"replies_only"` |
-    /// `"posts_and_replies"`. `None` leaves the existing value untouched on
-    /// a re-share (or applies the DB default, `"replies_only"`, on first
-    /// share) rather than forcing every caller to always restate it.
-    #[serde(default)]
-    pub forum_remote_write: Option<String>,
-    /// Whether members of allied hubs may join voice in this share
-    /// (alliances.md "Moderation"): `"allowed"` | `"none"`. Same
-    /// leave-it-alone semantics as `forum_remote_write`.
-    #[serde(default)]
-    pub voice_remote_join: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -74,29 +66,10 @@ pub struct SharedChannelResponse {
     /// Whether this entry is a container (category) rather than a leaf.
     #[serde(default)]
     pub is_category: bool,
-    /// Federated-forum-write policy in effect for this share (forum.md §9):
-    /// `"none"` | `"replies_only"` | `"posts_and_replies"`. Defaults to
-    /// `"replies_only"` so responses from peers that haven't upgraded yet
-    /// still parse under the same default the migration applies.
-    #[serde(default = "default_forum_remote_write")]
-    pub forum_remote_write: String,
-    /// Remote-voice-join policy in effect for this share (alliances.md):
-    /// `"allowed"` | `"none"`. Defaults to `"allowed"`, matching the
-    /// migration, so a peer that has not upgraded still parses.
-    #[serde(default = "default_voice_remote_join")]
-    pub voice_remote_join: String,
 }
 
 fn default_channel_type() -> String {
     "text".to_string()
-}
-
-fn default_forum_remote_write() -> String {
-    "replies_only".to_string()
-}
-
-fn default_voice_remote_join() -> String {
-    "allowed".to_string()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -151,6 +124,15 @@ pub struct FederationAllianceInvitePayload {
     pub from_hub_public_key: String,
     pub invite_token: String,
     pub message: Option<String>,
+    /// The alliance's member hubs when the invite was sent, oldest first. The
+    /// invited hub is not a member, so it cannot ask the alliance itself.
+    /// Absent from an inviter that predates the field.
+    #[serde(default)]
+    pub member_hub_names: Option<Vec<String>>,
+    /// How many channels the alliance's members share into it, counted across
+    /// every member the inviter could reach when it sent the invite.
+    #[serde(default)]
+    pub shared_channel_count: Option<i64>,
 }
 
 /// Sent by a hub that has just joined an alliance to every other member it
@@ -196,6 +178,11 @@ pub struct PendingAllianceInviteRow {
     pub invite_token: String,
     pub created_at: i64,
     pub message: Option<String>,
+    /// As the inviter stated them in the invite; null when it did not say.
+    #[serde(default)]
+    pub member_hub_names: Option<Vec<String>>,
+    #[serde(default)]
+    pub shared_channel_count: Option<i64>,
 }
 
 /// One person an allied hub lists: what a DM needs and nothing else

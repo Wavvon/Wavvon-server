@@ -138,8 +138,8 @@ async fn enforce_slowmode(
 
 /// `send_message` with the caller's effective permissions on the channel
 /// already resolved. A federating peer is not a member, so its permissions come
-/// from the alliance share (`permissions::everyone_channel_permissions`), not
-/// from roles.
+/// from what the channel grants the alliance roles
+/// (`permissions::visitor_channel_permissions`), not from roles.
 pub async fn send_message_with(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
@@ -298,124 +298,6 @@ pub async fn send_message_with(
         }
     }
 
-    // Auto-mod webhook check (fail-open: allow on timeout, error, or any non-block response).
-    // Circuit breaker opens after 3 consecutive 5xx responses within 60s; skips the call
-    // for 10 minutes while open (fail-open during backoff, consistent with timeout path).
-    // Runs BEFORE the INSERT so a block never stores anything.
-    {
-        let webhook_url = sqlx::query_scalar::<_, String>(
-            "SELECT value FROM hub_settings WHERE key = 'moderation_webhook_url'",
-        )
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-
-        if !webhook_url.is_empty() {
-            // Check the circuit breaker before doing anything else.
-            let circuit_open = {
-                let circuit = state.webhook_circuit.lock().await;
-                match circuit.open_until {
-                    Some(until) => crate::auth::handlers::unix_timestamp() < until,
-                    None => false,
-                }
-            };
-
-            if !circuit_open {
-                let secret = sqlx::query_scalar::<_, String>(
-                    "SELECT value FROM hub_settings WHERE key = 'moderation_webhook_secret'",
-                )
-                .fetch_optional(&state.db)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-
-                let payload = serde_json::json!({
-                    "message_id": &id,
-                    "channel_id": &channel_id,
-                    "sender_pubkey": &user.public_key,
-                    "content": &req.content,
-                    "attachments_count": req.attachment_ids.len(),
-                    "timestamp": now,
-                });
-                let payload_str = serde_json::to_string(&payload).unwrap_or_default();
-
-                let mut request = state
-                    .http_client
-                    .post(&webhook_url)
-                    .header("Content-Type", "application/json");
-                if !secret.is_empty() {
-                    request = moderation_webhook_signed(request, &state, &secret, &payload_str);
-                }
-
-                let result = tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    request.body(payload_str).send(),
-                )
-                .await;
-
-                // Timeout or connection error fall through: fail-open, no
-                // circuit change.
-                if let Ok(Ok(resp)) = result {
-                    let status = resp.status();
-                    if status.is_server_error() {
-                        // 5xx: increment failure counter and potentially open the circuit.
-                        let mut circuit = state.webhook_circuit.lock().await;
-                        let ts_now = crate::auth::handlers::unix_timestamp();
-                        let streak_start = circuit.streak_started_at.get_or_insert(ts_now);
-                        let streak_age = ts_now - *streak_start;
-                        circuit.consecutive_failures += 1;
-
-                        if circuit.consecutive_failures >= 3 && streak_age <= 60 {
-                            circuit.open_until = Some(ts_now + 600);
-                            tracing::warn!(
-                                "Auto-mod webhook returned 5xx three times within 60s — \
-                                     circuit open for 10 minutes (url={})",
-                                &webhook_url
-                            );
-                        } else if streak_age > 60 {
-                            // Streak expired; start a fresh window.
-                            circuit.consecutive_failures = 1;
-                            circuit.streak_started_at = Some(ts_now);
-                        }
-                    } else {
-                        // Non-5xx: close/reset the circuit.
-                        {
-                            let mut circuit = state.webhook_circuit.lock().await;
-                            circuit.consecutive_failures = 0;
-                            circuit.open_until = None;
-                            circuit.streak_started_at = None;
-                        }
-
-                        // Block only on an explicit `block` action in the response body.
-                        // The spec says the webhook responds with
-                        // { "action": "allow" | "block", "reason"?: "..." }.
-                        // A 403 HTTP status is also honored for backward compatibility.
-                        if status == reqwest::StatusCode::FORBIDDEN {
-                            return Err((
-                                StatusCode::FORBIDDEN,
-                                "Message blocked by moderation policy".to_string(),
-                            ));
-                        }
-                        if status.is_success() {
-                            if let Ok(body) = resp.json::<serde_json::Value>().await {
-                                if body.get("action").and_then(|v| v.as_str()) == Some("block") {
-                                    let reason = body
-                                        .get("reason")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("Message blocked by moderation policy");
-                                    return Err((StatusCode::FORBIDDEN, reason.to_string()));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     let mut tx = state
         .db
         .begin()
@@ -436,6 +318,7 @@ pub async fn send_message_with(
     .execute(&mut *tx)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    crate::routes::badge_defs::count_message(&state.db, &user.public_key, now).await;
     crate::attachments::link(
         &mut tx,
         crate::attachments::Owner::Message,
@@ -526,10 +409,14 @@ pub async fn send_message_with(
 
     crate::push::notify_channel_message(
         state.clone(),
-        channel_id.clone(),
-        message.sender.clone(),
-        message.content.clone(),
-        message.reply_to.as_ref().map(|r| r.sender.clone()),
+        crate::push::StoredMessage {
+            channel_id: channel_id.clone(),
+            message_id: message.id.clone(),
+            created_at: message.created_at,
+            sender: message.sender.clone(),
+            content: message.content.clone(),
+            reply_to_sender: message.reply_to.as_ref().map(|r| r.sender.clone()),
+        },
     );
 
     // Publish message.created audit event for bot subscriptions.
@@ -651,6 +538,45 @@ pub async fn delete_message(
     user: AuthUser,
     Path((channel_id, message_id)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    let may_manage = permissions::user_permissions(&state.db, &user.public_key)
+        .await?
+        .has(permissions::MESSAGES_MANAGE);
+    let sender = delete_message_as(
+        &state,
+        &user.public_key,
+        &channel_id,
+        &message_id,
+        may_manage,
+    )
+    .await?;
+    if sender != user.public_key {
+        crate::apps::events::publish_hub_event(
+            &state,
+            "message.deleted_by_moderator",
+            Some(&user.public_key),
+            Some(&sender),
+            Some(&channel_id),
+            serde_json::json!({ "message_id": message_id }),
+        )
+        .await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes `message_id` on behalf of `actor`: their own message always,
+/// anyone's when `may_manage`. The caller decides what `may_manage` rests on:
+/// a member's hub-wide permission, or what a channel grants a visitor's roles.
+/// Returns the message's author, so the caller can record a deletion by
+/// someone else under its own event.
+pub(crate) async fn delete_message_as(
+    state: &Arc<AppState>,
+    actor: &str,
+    channel_id: &str,
+    message_id: &str,
+    may_manage: bool,
+) -> Result<String, (StatusCode, String)> {
+    let channel_id = channel_id.to_string();
+    let message_id = message_id.to_string();
     let row: Option<(String, String, Option<String>)> =
         sqlx::query_as("SELECT sender, channel_id, reply_to FROM messages WHERE id = $1")
             .bind(&message_id)
@@ -668,9 +594,11 @@ pub async fn delete_message(
     }
 
     // Author can always delete their own. Others need manage_messages.
-    if sender != user.public_key {
-        let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-        perms.require(permissions::MESSAGES_MANAGE)?;
+    if sender != actor && !may_manage {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("Missing permission: {}", permissions::MESSAGES_MANAGE),
+        ));
     }
 
     sqlx::query("DELETE FROM messages WHERE id = $1")
@@ -715,7 +643,7 @@ pub async fn delete_message(
         ));
     }
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(sender)
 }
 
 async fn index_message(state: &AppState, msg: &MessageResponse) {
@@ -1171,38 +1099,6 @@ pub async fn add_reaction(
     broadcast_reactions(&state, &channel_id, &message_id).await?;
 
     Ok(StatusCode::CREATED)
-}
-
-/// Sign a moderation check the way an outgoing webhook is signed, so one
-/// verifier serves both: HMAC-SHA256 keyed by HKDF of the secret, over the
-/// timestamped V1 bytes. The operator types this secret rather than being
-/// shown a generated one, so the raw secret is its UTF-8 bytes.
-fn moderation_webhook_signed(
-    request: reqwest::RequestBuilder,
-    state: &AppState,
-    secret: &str,
-    body: &str,
-) -> reqwest::RequestBuilder {
-    let key = wavvon_identity::outgoing_webhook_signing_key(secret.as_bytes());
-    let timestamp = crate::auth::handlers::unix_timestamp();
-    let sign = |message: &[u8]| {
-        wavvon_identity::webhook_hmac_sha256(&key, message)
-            .map(hex::encode)
-            .expect("a 32-byte HMAC key is always valid")
-    };
-    request
-        .header(
-            wavvon_identity::HEADER_HUB_PUBKEY,
-            state.hub_identity.public_key_hex(),
-        )
-        .header(
-            wavvon_identity::HEADER_SIGNATURE_V1,
-            sign(&wavvon_identity::webhook_delivery_signing_bytes(
-                timestamp as u64,
-                body.as_bytes(),
-            )),
-        )
-        .header(wavvon_identity::HEADER_TIMESTAMP, timestamp.to_string())
 }
 
 /// Send a message's new reaction summary to everyone in its channel.

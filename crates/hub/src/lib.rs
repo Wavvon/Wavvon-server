@@ -6,7 +6,6 @@ pub mod ban_evasion;
 pub mod banlist_worker;
 pub mod bootstrap;
 pub mod capabilities;
-pub mod cert_revocation_worker;
 pub mod cert_worker;
 pub mod db;
 pub mod dm_worker;
@@ -29,6 +28,7 @@ pub mod settings;
 pub mod setup;
 pub mod state;
 pub mod sticker_image;
+pub mod stream_rtc;
 pub mod subkey_revocation_worker;
 pub mod temp_channel_worker;
 pub mod theme_package;
@@ -41,7 +41,7 @@ pub mod webhook_url;
 
 /// Whether `ip` is in Cloudflare's published proxy ranges: a record proxied
 /// there passes HTTP and WebSockets but drops the UDP voice runs on.
-// ponytail: Cloudflare's list as published (cloudflare.com/ips); it changes
+// Cloudflare's list as published (cloudflare.com/ips); it changes
 // rarely, and a stale entry costs one missed --doctor warning.
 pub fn udp_dropping_proxy(ip: std::net::IpAddr) -> bool {
     const V4: &[(u32, u8)] = &[

@@ -18,6 +18,10 @@ pub struct BadgeOfferRequest {
     pub from_hub_pubkey: String,
     /// Self-reported URL of the issuer hub (informational, not trusted for routing).
     pub from_hub_url: String,
+    /// The issuer's display name, as unsigned as `label`: shown beside the
+    /// badge, never trusted for anything. Absent from an issuer that predates it.
+    #[serde(default)]
+    pub from_hub_name: Option<String>,
     /// Human-readable badge label.
     pub label: String,
     /// Optional human-readable note from the issuer.
@@ -27,6 +31,8 @@ pub struct BadgeOfferRequest {
     /// Hex Ed25519 signature over `payload` bytes.
     pub signature: String,
 }
+
+const MAX_ISSUER_NAME_LEN: usize = 200;
 
 /// POST /federation/badge-offer
 ///
@@ -98,6 +104,17 @@ pub async fn receive_badge_offer(
         ));
     }
 
+    if req
+        .from_hub_name
+        .as_deref()
+        .is_some_and(|n| n.chars().count() > MAX_ISSUER_NAME_LEN)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "from_hub_name is too long".to_string(),
+        ));
+    }
+
     // Reject duplicate: same hub + identical payload already pending admin review.
     let duplicate_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM badge_offers WHERE from_hub_pubkey = $1 AND payload = $2",
@@ -119,8 +136,8 @@ pub async fn receive_badge_offer(
 
     sqlx::query(
         "INSERT INTO badge_offers
-         (id, from_hub_pubkey, from_hub_url, label, note, payload, signature, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+         (id, from_hub_pubkey, from_hub_url, label, note, payload, signature, created_at, from_hub_name)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(&id)
     .bind(&req.from_hub_pubkey)
@@ -130,6 +147,7 @@ pub async fn receive_badge_offer(
     .bind(&req.payload)
     .bind(&req.signature)
     .bind(created_at)
+    .bind(&req.from_hub_name)
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;

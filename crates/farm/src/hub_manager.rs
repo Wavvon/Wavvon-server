@@ -218,7 +218,7 @@ impl HubManager {
 
     /// Allocate the next free HTTP port for a new hub process.
     /// Returns `base_port + N` where N is the first gap.
-    // ponytail: read-then-write, so two concurrent creates can still pick the
+    // Read-then-write, so two concurrent creates can still pick the
     // same port. A partial unique index on process_port would make that loud
     // if hub creation ever runs concurrently enough to matter.
     pub async fn allocate_port(&self, db: &PgPool) -> u16 {

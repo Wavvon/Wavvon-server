@@ -314,36 +314,8 @@ async fn a_cursor_outside_the_window_is_gone() {
 }
 
 // ---------------------------------------------------------------------------
-// Voice and screenshare over HTTP
+// Voice over HTTP
 // ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn screenshare_starts_and_stops_over_http() {
-    let (server, owner_token) = common::setup_with_owner().await;
-
-    let chan: serde_json::Value = server
-        .post("/channels")
-        .authorization_bearer(&owner_token)
-        .json(&json!({ "name": "stage" }))
-        .await
-        .json();
-    let channel_id = chan["id"].as_str().unwrap().to_string();
-
-    let started: serde_json::Value = server
-        .post("/screenshare/start")
-        .authorization_bearer(&owner_token)
-        .json(&json!({ "channel_id": channel_id }))
-        .await
-        .json();
-    let stream_id = started["stream_id"].as_str().unwrap().to_string();
-
-    server
-        .delete("/screenshare/stop")
-        .authorization_bearer(&owner_token)
-        .json(&json!({ "channel_id": channel_id, "stream_id": stream_id }))
-        .await
-        .assert_status(axum::http::StatusCode::NO_CONTENT);
-}
 
 #[tokio::test]
 async fn leaving_voice_over_http_is_idempotent() {

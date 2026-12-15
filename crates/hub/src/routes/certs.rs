@@ -58,6 +58,11 @@ pub struct CertPayload {
     /// Unicode emoji or short icon for the badge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// A certificate's type, by id in the issuer's catalogue
+    /// (`GET /certs/types`). Absent on a plain standing certificate and on
+    /// every badge. Appended, so certificates issued before it still verify.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_type: Option<String>,
 }
 
 /// A certification envelope (payload + hub signature).
@@ -71,17 +76,116 @@ pub struct Certification {
 // Admin: manual issue
 // ---------------------------------------------------------------------------
 
-/// POST /admin/certs/:pubkey
+#[derive(Deserialize, Default)]
+pub struct IssueRequest {
+    /// A type from this hub's catalogue; absent issues a plain standing cert.
+    #[serde(default)]
+    pub cert_type: Option<String>,
+}
+
+/// POST /admin/certs/:pubkey, with an optional `{ cert_type }` body.
 pub async fn admin_issue(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     Path(subject_pubkey): Path<String>,
+    body: Option<Json<IssueRequest>>,
 ) -> Result<(StatusCode, Json<Certification>), (StatusCode, String)> {
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(CERTS_ISSUE)?;
 
-    let cert = issue_cert_for(&state, &subject_pubkey).await?;
+    let cert_type = body.and_then(|Json(b)| b.cert_type);
+    let cert = issue_cert_for(&state, &subject_pubkey, cert_type).await?;
     Ok((StatusCode::CREATED, Json(cert)))
+}
+
+// ---------------------------------------------------------------------------
+// Certificate types: this hub's catalogue
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, sqlx::FromRow)]
+pub struct CertType {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// GET /certs/types: public, so another hub's admin can pick from it.
+pub async fn list_cert_types(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<CertType>>, (StatusCode, String)> {
+    let rows = sqlx::query_as::<_, CertType>(
+        "SELECT id, name, description FROM cert_types ORDER BY created_at, id",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+pub struct CreateCertTypeRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// POST /admin/cert-types
+pub async fn create_cert_type(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Json(req): Json<CreateCertTypeRequest>,
+) -> Result<(StatusCode, Json<CertType>), (StatusCode, String)> {
+    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
+    perms.require(CERTS_SETTINGS)?;
+    let name = req.name.trim();
+    if name.is_empty() || name.len() > 64 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "name must be 1–64 chars".to_string(),
+        ));
+    }
+    let row = CertType {
+        id: Uuid::new_v4().to_string(),
+        name: name.to_string(),
+        description: req
+            .description
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty()),
+    };
+    sqlx::query(
+        "INSERT INTO cert_types (id, name, description, created_at) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(&row.id)
+    .bind(&row.name)
+    .bind(&row.description)
+    .bind(unix_timestamp())
+    .execute(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    Ok((StatusCode::CREATED, Json(row)))
+}
+
+/// DELETE /admin/cert-types/:id. Certificates already issued with the type
+/// keep it; another hub trusting the id simply sees no new ones.
+pub async fn delete_cert_type(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
+    perms.require(CERTS_SETTINGS)?;
+    let done = sqlx::query("DELETE FROM cert_types WHERE id = $1")
+        .bind(&id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if done.rows_affected() == 0 {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "No such certificate type".to_string(),
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Request body for granting an achievement badge.
@@ -171,20 +275,14 @@ pub async fn admin_list(
 
 /// Returns non-revoked, non-expired certs this hub has issued for a user.
 /// This is the "pull by pubkey" path from §4 of the design: a receiving hub
-/// can fetch issued certs directly from the issuing hub.
-///
-/// Also serves as the home-hub portfolio endpoint: when a client calls
-/// `PUT /identity/:pubkey/certs` to deposit a cert, it appears here too
-/// (stored in user_certs). This route combines both: issuing-hub issuances
-/// (cert_issuances) and deposited cross-hub certs (user_certs).
+/// confirms a presented cert by fetching it from the issuing hub.
 pub async fn list_user_certs(
     State(state): State<Arc<AppState>>,
     Path(pubkey): Path<String>,
 ) -> Result<Json<Vec<Certification>>, (StatusCode, String)> {
     let now = unix_timestamp();
 
-    // 1. Certs this hub issued for the user (from cert_issuances ledger).
-    let issued = sqlx::query_as::<_, UserCertRow>(
+    let rows = sqlx::query_as::<_, UserCertRow>(
         "SELECT payload_json, signature FROM cert_issuances
          WHERE subject_pubkey = $1 AND standing = 'good' AND revoked_at IS NULL AND expires_at > $2",
     )
@@ -194,20 +292,8 @@ pub async fn list_user_certs(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    // 2. Cross-hub certs deposited into the portfolio (user_certs).
-    let deposited = sqlx::query_as::<_, UserCertRow>(
-        "SELECT payload_json, signature FROM user_certs
-         WHERE master_pubkey = $1 AND expires_at > $2",
-    )
-    .bind(&pubkey)
-    .bind(now)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-    let all_rows = issued.into_iter().chain(deposited);
-
-    let out: Result<Vec<_>, _> = all_rows
+    let out: Result<Vec<_>, _> = rows
+        .into_iter()
         .map(|r| {
             let payload: CertPayload = serde_json::from_str(&r.payload_json).map_err(|e| {
                 (
@@ -230,81 +316,27 @@ pub async fn list_user_certs(
 }
 
 // ---------------------------------------------------------------------------
-// Public: GET /certs/revocations?since=<unix_ts>
-// ---------------------------------------------------------------------------
-
-/// Query parameters for the revocations endpoint.
-#[derive(Deserialize)]
-pub struct RevocationsQuery {
-    /// If provided, only revocations that occurred at or after this Unix
-    /// timestamp are returned. Omit to retrieve all revocations.
-    pub since: Option<i64>,
-}
-
-/// One entry in the revocations list.
-#[derive(Serialize)]
-pub struct RevocationEntry {
-    pub id: String,
-    pub subject_pubkey: String,
-    pub revoked_at: i64,
-}
-
-#[derive(sqlx::FromRow)]
-struct RevocationDbRow {
-    pub id: String,
-    pub subject_pubkey: String,
-    pub revoked_at: i64,
-}
-
-/// GET /certs/revocations?since=<unix_ts>
-///
-/// Public, no auth required. Returns every cert_issuances row that has been
-/// revoked (revoked_at IS NOT NULL). Other hubs poll this to sync their local
-/// revocation state without needing a push mechanism.
-pub async fn get_revocations(
-    State(state): State<Arc<AppState>>,
-    Query(params): Query<RevocationsQuery>,
-) -> Result<Json<Vec<RevocationEntry>>, (StatusCode, String)> {
-    let since = params.since.unwrap_or(0);
-
-    let rows = sqlx::query_as::<_, RevocationDbRow>(
-        "SELECT id, subject_pubkey, revoked_at
-         FROM cert_issuances
-         WHERE revoked_at IS NOT NULL AND revoked_at >= $1
-         ORDER BY revoked_at DESC",
-    )
-    .bind(since)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-    let entries = rows
-        .into_iter()
-        .map(|r| RevocationEntry {
-            id: r.id,
-            subject_pubkey: r.subject_pubkey,
-            revoked_at: r.revoked_at,
-        })
-        .collect();
-
-    Ok(Json(entries))
-}
-
-// ---------------------------------------------------------------------------
 // Admin: GET /admin/settings/certs
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
 pub struct CertSettingsResponse {
-    pub cert_mode: String,
     pub cert_auto_issue: bool,
     // Wire name kept for clients; the stored setting is `cert_standing_days`.
     pub cert_min_age_days: i64,
     pub cert_validity_days: i64,
     pub cert_trusted_issuers: Vec<String>,
+    /// Issuer and type pairs: one kind of certificate from one hub.
+    pub cert_trusted_types: Vec<TrustedType>,
+    /// What happens to a newcomer without a trusted certificate while either
+    /// list is set: `lobby` (the usual way in) or `refuse`.
+    pub cert_others: String,
+    /// A trusted certificate stands in for an invite on an invite-only hub.
+    pub cert_replaces_invite: bool,
     /// issuer pubkey → base URL, for the issuers this hub can *pull* a
-    /// portfolio from (§11). Sparse: trust does not require an address, and an
-    /// issuer without one still has its pushed certs honoured.
+    /// portfolio from (§11). Sparse: trust does not require an address; an
+    /// issuer without one is asked at the `issuer_url` its presented cert
+    /// signs.
     pub cert_issuer_urls: std::collections::HashMap<String, String>,
 }
 
@@ -314,13 +346,6 @@ pub async fn get_cert_settings(
 ) -> Result<Json<CertSettingsResponse>, (StatusCode, String)> {
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(CERTS_SETTINGS)?;
-
-    let cert_mode: String =
-        sqlx::query_scalar("SELECT value FROM hub_settings WHERE key = 'cert_mode'")
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB: {e}")))?
-            .unwrap_or_else(|| "none".to_string());
 
     let cert_auto_issue: bool = sqlx::query_scalar::<_, String>(
         "SELECT value FROM hub_settings WHERE key = 'cert_auto_issue'",
@@ -344,11 +369,13 @@ pub async fn get_cert_settings(
     .unwrap_or_default();
 
     Ok(Json(CertSettingsResponse {
-        cert_mode,
         cert_auto_issue,
         cert_min_age_days,
         cert_validity_days,
         cert_trusted_issuers,
+        cert_trusted_types: load_trusted_types(&state).await,
+        cert_others: load_cert_others(&state).await,
+        cert_replaces_invite: load_cert_replaces_invite(&state).await,
         cert_issuer_urls: load_issuer_urls(&state).await,
     }))
 }
@@ -379,13 +406,13 @@ pub struct CertSettingsPatch {
     /// Stored as `cert_standing_days`; the API spells it as `GET` does.
     pub cert_min_age_days: Option<serde_json::Value>,
     pub cert_validity_days: Option<serde_json::Value>,
-    pub cert_mode: Option<String>,
     pub cert_trusted_issuers: Option<serde_json::Value>,
+    pub cert_trusted_types: Option<serde_json::Value>,
+    pub cert_others: Option<String>,
+    pub cert_replaces_invite: Option<serde_json::Value>,
     /// `{ issuer_pubkey: url }`. Replaces the map wholesale, like the trust
     /// list it accompanies.
     pub cert_issuer_urls: Option<serde_json::Value>,
-    pub cert_require: Option<serde_json::Value>,
-    pub cert_min_pow_level: Option<serde_json::Value>,
 }
 
 pub async fn patch_cert_settings(
@@ -396,12 +423,11 @@ pub async fn patch_cert_settings(
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(CERTS_SETTINGS)?;
 
-    // Validate cert_mode if provided
-    if let Some(ref mode) = body.cert_mode {
-        if !["none", "any", "trusted"].contains(&mode.as_str()) {
+    if let Some(ref others) = body.cert_others {
+        if !["lobby", "refuse"].contains(&others.as_str()) {
             return Err((
                 StatusCode::BAD_REQUEST,
-                "cert_mode must be 'none', 'any', or 'trusted'".to_string(),
+                "cert_others must be 'lobby' or 'refuse'".to_string(),
             ));
         }
     }
@@ -417,11 +443,20 @@ pub async fn patch_cert_settings(
     if let Some(v) = body.cert_validity_days {
         kvs.push(("cert_validity_days", setting_text(&v)));
     }
-    if let Some(v) = body.cert_mode {
-        kvs.push(("cert_mode", v));
+    if let Some(v) = body.cert_others {
+        kvs.push(("cert_others", v));
     }
-    if let Some(v) = body.cert_min_pow_level {
-        kvs.push(("cert_min_pow_level", setting_text(&v)));
+    if let Some(v) = body.cert_replaces_invite {
+        kvs.push(("cert_replaces_invite", setting_text(&v)));
+    }
+    if let Some(v) = body.cert_trusted_types {
+        if serde_json::from_value::<Vec<TrustedType>>(v.clone()).is_err() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "cert_trusted_types must be a list of { issuer, cert_type }".to_string(),
+            ));
+        }
+        kvs.push(("cert_trusted_types", v.to_string()));
     }
     if let Some(v) = body.cert_trusted_issuers {
         kvs.push(("cert_trusted_issuers", v.to_string()));
@@ -437,9 +472,6 @@ pub async fn patch_cert_settings(
             ));
         }
         kvs.push(("cert_issuer_urls", v.to_string()));
-    }
-    if let Some(v) = body.cert_require {
-        kvs.push(("cert_require", v.to_string()));
     }
 
     for (key, value) in kvs {
@@ -466,7 +498,22 @@ pub async fn patch_cert_settings(
 pub async fn issue_cert_for(
     state: &AppState,
     subject_pubkey: &str,
+    cert_type: Option<String>,
 ) -> Result<Certification, (StatusCode, String)> {
+    if let Some(t) = cert_type.as_deref() {
+        let known: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM cert_types WHERE id = $1)")
+                .bind(t)
+                .fetch_one(&state.db)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        if !known {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Unknown certificate type".to_string(),
+            ));
+        }
+    }
     let now = unix_timestamp();
 
     // Load user row
@@ -521,6 +568,7 @@ pub async fn issue_cert_for(
         label: None,
         description: None,
         icon: None,
+        cert_type,
     };
 
     let payload_json = serde_json::to_string(&payload).map_err(|e| {
@@ -565,13 +613,15 @@ pub async fn issue_cert_for(
 }
 
 /// Build, sign, and record an achievement badge (a labelled cert) for a user.
-async fn issue_badge_for(
+/// Build, sign, and record an achievement badge; returns its issuance id too,
+/// which the badge catalogue keeps to revoke exactly that cert later.
+pub(crate) async fn issue_badge_cert(
     state: &AppState,
     subject_pubkey: &str,
     label: &str,
     description: Option<&str>,
     icon: Option<&str>,
-) -> Result<Certification, (StatusCode, String)> {
+) -> Result<(String, Certification), (StatusCode, String)> {
     let now = unix_timestamp();
 
     let user_row: Option<(i64, String)> =
@@ -608,6 +658,7 @@ async fn issue_badge_for(
         label: Some(label.to_string()),
         description: description.map(|s| s.to_string()),
         icon: icon.map(|s| s.to_string()),
+        cert_type: None,
     };
 
     let payload_json = serde_json::to_string(&payload).map_err(|e| {
@@ -635,29 +686,88 @@ async fn issue_badge_for(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    Ok(Certification {
-        payload,
-        signature: sig_hex,
-    })
+    Ok((
+        id,
+        Certification {
+            payload,
+            signature: sig_hex,
+        },
+    ))
 }
 
-/// Re-issue with standing="revoked" and mark the old row revoked_at.
-async fn revoke_cert_for(
+async fn issue_badge_for(
+    state: &AppState,
+    subject_pubkey: &str,
+    label: &str,
+    description: Option<&str>,
+    icon: Option<&str>,
+) -> Result<Certification, (StatusCode, String)> {
+    Ok(
+        issue_badge_cert(state, subject_pubkey, label, description, icon)
+            .await?
+            .1,
+    )
+}
+
+/// Revokes one issuance, as a badge level change or a lapsed condition needs.
+pub(crate) async fn revoke_issuance_by_id(db: &sqlx::PgPool, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE cert_issuances SET revoked_at = $1, standing = 'revoked' WHERE id = $2 AND revoked_at IS NULL",
+    )
+    .bind(unix_timestamp())
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// A rule badge that holds only while its condition does (`keep_while`), as
+/// opposed to one kept for good. Hand-given and program badges are kept.
+const CONDITIONAL_BADGE: &str = "d.keep_while AND d.rule <> 'manual' AND d.program_pubkey IS NULL";
+
+/// What a member loses with their membership (decisions.md, "Leaving a hub,
+/// by choice or not, leaves only the record behind"): every membership
+/// certificate and every conditional badge is revoked in the ledger, so
+/// `GET /identity/{pubkey}/certs` stops serving them. Badges kept for good
+/// stay and show again if they come back; a conditional one is awarded again
+/// by the next tick once they qualify as a member. Takes the pool alone so
+/// the CLI's ban can call it too.
+pub async fn revoke_issuances(
+    db: &sqlx::PgPool,
+    subject_pubkey: &str,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(&format!(
+        "UPDATE cert_issuances SET revoked_at = $1, standing = 'revoked'
+         WHERE subject_pubkey = $2 AND revoked_at IS NULL
+           AND (payload_json::jsonb ->> 'label' IS NULL
+                OR id IN (SELECT a.cert_id FROM badge_awards a
+                          JOIN badge_defs d ON d.id = a.badge_id
+                          WHERE a.subject_pubkey = $2 AND {CONDITIONAL_BADGE}))"
+    ))
+    .bind(now)
+    .bind(subject_pubkey)
+    .execute(db)
+    .await?;
+    sqlx::query(&format!(
+        "DELETE FROM badge_awards a USING badge_defs d
+         WHERE d.id = a.badge_id AND a.subject_pubkey = $1 AND {CONDITIONAL_BADGE}"
+    ))
+    .bind(subject_pubkey)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn revoke_cert_for(
     state: &AppState,
     subject_pubkey: &str,
 ) -> Result<(), (StatusCode, String)> {
     let now = unix_timestamp();
 
-    // Mark any existing non-revoked certs revoked in the ledger.
-    sqlx::query(
-        "UPDATE cert_issuances SET revoked_at = $1, standing = 'revoked'
-         WHERE subject_pubkey = $2 AND revoked_at IS NULL",
-    )
-    .bind(now)
-    .bind(subject_pubkey)
-    .execute(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    revoke_issuances(&state.db, subject_pubkey, now)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     // Re-issue a cert with standing=revoked so pull-path verifiers see it.
     let user_row: Option<(i64,)> =
@@ -687,6 +797,7 @@ async fn revoke_cert_for(
             label: None,
             description: None,
             icon: None,
+            cert_type: None,
         };
         let payload_json = serde_json::to_string(&payload).map_err(|e| {
             (
@@ -747,56 +858,55 @@ pub async fn load_trusted_issuers(state: &AppState) -> Vec<String> {
     serde_json::from_str(&json_str).unwrap_or_default()
 }
 
-/// Load and parse the cert_require setting ({min_pow_level?, min_member_since_days?}).
-pub async fn load_cert_require(state: &AppState) -> CertRequire {
-    let json_str: String = sqlx::query_scalar::<_, String>(
-        "SELECT value FROM hub_settings WHERE key = 'cert_require'",
+/// One kind of certificate from one hub: the specific-certificates list.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct TrustedType {
+    pub issuer: String,
+    pub cert_type: String,
+}
+
+pub async fn load_trusted_types(state: &AppState) -> Vec<TrustedType> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT value FROM hub_settings WHERE key = 'cert_trusted_types'",
     )
     .fetch_optional(&state.db)
     .await
     .ok()
     .flatten()
-    .unwrap_or_else(|| "{}".to_string());
-
-    serde_json::from_str(&json_str).unwrap_or_default()
+    .and_then(|v| serde_json::from_str(&v).ok())
+    .unwrap_or_default()
 }
 
-/// Load the cert_mode setting: "none" | "any" | "trusted".
-pub async fn load_cert_mode(state: &AppState) -> String {
-    sqlx::query_scalar::<_, String>("SELECT value FROM hub_settings WHERE key = 'cert_mode'")
+/// `lobby` (default) or `refuse`.
+pub async fn load_cert_others(state: &AppState) -> String {
+    sqlx::query_scalar::<_, String>("SELECT value FROM hub_settings WHERE key = 'cert_others'")
         .fetch_optional(&state.db)
         .await
         .ok()
         .flatten()
-        .unwrap_or_else(|| "none".to_string())
+        .filter(|v| v == "refuse")
+        .unwrap_or_else(|| "lobby".to_string())
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
-pub struct CertRequire {
-    #[serde(default)]
-    pub min_pow_level: Option<u8>,
-    #[serde(default)]
-    pub min_member_since_days: Option<u32>,
+pub async fn load_cert_replaces_invite(state: &AppState) -> bool {
+    sqlx::query_scalar::<_, String>(
+        "SELECT value FROM hub_settings WHERE key = 'cert_replaces_invite'",
+    )
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .is_some_and(|v| v == "true")
 }
 
-/// Verify a presented `Certification` against the hub's admission policy.
-///
-/// - Checks signature against `payload.issuer_pubkey`.
-/// - Checks expiry and standing.
-/// - Checks subject matches `auth_master_pubkey`.
-/// - Depending on `cert_mode`:
-///   - "any": any valid cert whose issuer's pubkey matches `/info` (cached) is accepted.
-///   - "trusted": issuer pubkey must be in trusted_issuers list.
-///
-/// The issuer /info check is skipped for locally-issued certs (issuer == this hub's pubkey),
-/// since we hold the key.
+/// Whether a presented certificate earns the fast lane: issued to this
+/// identity, unexpired, in good standing, not a badge, signed by its issuer,
+/// and trusted either as a whole hub or as one of that hub's types.
 pub async fn verify_certification(
-    _state: &AppState,
     cert: &Certification,
     auth_master_pubkey: &str,
-    cert_mode: &str,
     trusted_issuers: &[String],
-    cert_require: &CertRequire,
+    trusted_types: &[TrustedType],
 ) -> bool {
     let now = unix_timestamp();
     let payload = &cert.payload;
@@ -811,6 +921,11 @@ pub async fn verify_certification(
     }
     // 3. standing
     if payload.standing != "good" {
+        return false;
+    }
+    // A badge is a cert with a label: decoration, never a key. Accepting it
+    // let any "Raid Leader" from a trusted hub admit its holder.
+    if payload.label.is_some() {
         return false;
     }
     // 4. signature
@@ -832,29 +947,65 @@ pub async fn verify_certification(
         return false;
     }
 
-    // 5. cert_require property rules (checked independently of trust list)
-    if let Some(min_pow) = cert_require.min_pow_level {
-        match payload.pow_level {
-            Some(level) if level >= min_pow => {}
-            _ => return false,
-        }
-    }
-    if let Some(min_days) = cert_require.min_member_since_days {
-        let required_since = now - (min_days as i64) * 86400;
-        if payload.member_since > required_since {
-            return false;
-        }
-    }
+    trusted_issuers.contains(&payload.issuer_pubkey)
+        || payload.cert_type.as_ref().is_some_and(|t| {
+            trusted_types
+                .iter()
+                .any(|tt| tt.issuer == payload.issuer_pubkey && &tt.cert_type == t)
+        })
+}
 
-    // 6. trust check
-    match cert_mode {
-        "any" => true, // any valid cert satisfies
-        "trusted" => {
-            // issuer pubkey must be in the trusted list
-            trusted_issuers.contains(&payload.issuer_pubkey)
+/// Every hub whose certificates can earn the fast lane: the whole-hub list
+/// and the issuers named by the specific list.
+pub fn trusted_issuer_set(
+    trusted_issuers: &[String],
+    trusted_types: &[TrustedType],
+) -> Vec<String> {
+    let mut all = trusted_issuers.to_vec();
+    for t in trusted_types {
+        if !all.contains(&t.issuer) {
+            all.push(t.issuer.clone());
         }
-        _ => false,
     }
+    all
+}
+
+/// Whether this identity holds a certificate that earns the fast lane, from
+/// what it presented or, failing that, from the portfolios of the trusted
+/// issuers (hub-certifications.md §11).
+pub async fn holds_trusted_certificate(
+    state: &AppState,
+    presented: &[Certification],
+    master_pk: &str,
+    trusted_issuers: &[String],
+    trusted_types: &[TrustedType],
+) -> bool {
+    // A presented cert is a copy the holder kept: it stays signed and
+    // unexpired after its issuer revokes it. So it only says which issuer to
+    // ask first; the issuer's live answer, which drops revoked issuances, is
+    // what admits (#469).
+    let mut urls = load_issuer_urls(state).await;
+    let mut issuers: Vec<String> = Vec::new();
+    for cert in presented {
+        if verify_certification(cert, master_pk, trusted_issuers, trusted_types).await
+            && !issuers.contains(&cert.payload.issuer_pubkey)
+        {
+            urls.entry(cert.payload.issuer_pubkey.clone())
+                .or_insert_with(|| cert.payload.issuer_url.clone());
+            issuers.push(cert.payload.issuer_pubkey.clone());
+        }
+    }
+    for pk in trusted_issuer_set(trusted_issuers, trusted_types) {
+        if !issuers.contains(&pk) {
+            issuers.push(pk);
+        }
+    }
+    for cert in pull_portfolios(state, &issuers, &urls, master_pk).await {
+        if verify_certification(&cert, master_pk, trusted_issuers, trusted_types).await {
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -866,8 +1017,8 @@ pub async fn verify_certification(
 const PORTFOLIO_CACHE_TTL_SECS: i64 = 600;
 
 /// Cap on issuers contacted for one admission attempt. An admin can trust more
-/// than this; the pull path just stops there, and the pushed-cert path is
-/// unaffected.
+/// than this; the pull path just stops there, after the issuers of the
+/// presented certs, which are asked first.
 const MAX_PULL_ISSUERS: usize = 8;
 
 const PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -879,8 +1030,8 @@ const PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// every gated auth, and it once spent months silently empty because one
 /// reader expected objects while every writer wrote strings. Trust stays a
 /// flat array of pubkeys; an address is a separate, optional fact about an
-/// issuer. An issuer with no URL is simply not pullable — its pushed certs
-/// still work — which is a better failure than a trust list that fails to
+/// issuer. An issuer with no URL is asked only at the address its presented
+/// cert signs, which is a better failure than a trust list that fails to
 /// parse.
 async fn load_issuer_urls(state: &AppState) -> std::collections::HashMap<String, String> {
     let json_str: String = sqlx::query_scalar::<_, String>(
@@ -897,8 +1048,8 @@ async fn load_issuer_urls(state: &AppState) -> std::collections::HashMap<String,
 
 /// One issuer's answer for one subject: `GET {issuer_url}/identity/{pk}/certs`.
 ///
-/// A failure is a miss, never an error — the caller falls through to the
-/// pushed certs and then to `cert_required`, so a downed sibling costs an
+/// A failure is a miss, never an error — the caller falls through to
+/// `cert_required` and the usual way in, so a downed sibling costs an
 /// admission attempt, not the hub.
 async fn fetch_portfolio(
     state: &AppState,
@@ -954,14 +1105,14 @@ async fn fetch_portfolio(
 /// The receiving hub pulls because nothing pushes: no client sends the
 /// `certifications` array `/auth/verify` accepts, so before this a hub with
 /// `cert_mode != none` refused everyone. Certs come back unverified — the
-/// caller runs the same `verify_certification` predicate over them as over a
-/// pushed cert, so a lying issuer gains nothing by answering.
+/// caller runs the same `verify_certification` predicate over them, so a
+/// lying issuer gains nothing by answering.
 pub async fn pull_portfolios(
     state: &AppState,
     trusted_issuers: &[String],
+    urls: &std::collections::HashMap<String, String>,
     master_pubkey: &str,
 ) -> Vec<Certification> {
-    let urls = load_issuer_urls(state).await;
     let targets: Vec<(&String, &String)> = trusted_issuers
         .iter()
         .filter_map(|pk| urls.get(pk).map(|url| (pk, url)))
@@ -986,24 +1137,28 @@ pub async fn pull_portfolios(
 // /info cert_requirement field types (Task #21)
 // ---------------------------------------------------------------------------
 
-/// Advertised cert requirement for GET /info.
+/// Advertised on GET /info while either trust list is set, so a client
+/// knows which certificates could take it through the fast lane.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CertRequirement {
-    pub mode: String,
     pub trusted_issuers: Vec<String>,
-    pub require: CertRequire,
+    pub trusted_types: Vec<TrustedType>,
+    /// `lobby` or `refuse`: what happens without one.
+    pub others: String,
+    pub replaces_invite: bool,
 }
 
-/// Load the full cert requirement descriptor for /info.
 pub async fn load_cert_requirement(state: &AppState) -> Option<CertRequirement> {
-    let mode = load_cert_mode(state).await;
-    if mode == "none" {
+    let trusted_issuers = load_trusted_issuers(state).await;
+    let trusted_types = load_trusted_types(state).await;
+    if trusted_issuers.is_empty() && trusted_types.is_empty() {
         return None;
     }
     Some(CertRequirement {
-        mode,
-        trusted_issuers: load_trusted_issuers(state).await,
-        require: load_cert_require(state).await,
+        trusted_issuers,
+        trusted_types,
+        others: load_cert_others(state).await,
+        replaces_invite: load_cert_replaces_invite(state).await,
     })
 }
 
@@ -1072,6 +1227,7 @@ impl From<IssuanceDbRow> for IssuanceRow {
                 label: None,
                 description: None,
                 icon: None,
+                cert_type: None,
             });
         Self {
             id: r.id,

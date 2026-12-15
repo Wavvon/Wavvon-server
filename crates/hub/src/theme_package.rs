@@ -128,8 +128,9 @@ fn token_type(name: &str) -> Option<TokenType> {
     })
 }
 
-/// A validated package: its preview image, when it names one.
+/// A validated package: its name and its preview image, when it names one.
 pub struct ThemeCheck {
+    pub name: String,
     pub preview: Option<(Vec<u8>, &'static str)>,
 }
 
@@ -356,6 +357,7 @@ fn validate_manifest(
     }
 
     Ok(ThemeCheck {
+        name: name.to_string(),
         preview: preview.map(|p| {
             let mime = image_mime(&p).unwrap_or("application/octet-stream");
             (files[&p].clone(), mime)

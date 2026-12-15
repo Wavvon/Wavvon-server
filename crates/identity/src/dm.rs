@@ -1,8 +1,8 @@
-//! E2E DM crypto: the key derivations and AEAD behind 1:1 and group DMs
+//! E2E DM crypto: the key derivations and AEAD behind 1:1 DMs
 //! (`docs/docs/e2e-encryption.md`, `docs/docs/sdk-dm.md`). Pure Rust, no I/O,
 //! no randomness: callers pass nonces and ephemeral scalars in, so every
-//! function is pinned by the `dm_key_v1`, `dr_session`, `group_ratchet` and
-//! `group_key_wrap` vectors in `wire-vectors.json`.
+//! function is pinned by the `dm_key_v1` and `dr_session`
+//! vectors in `wire-vectors.json`.
 //!
 //! This is the construction the desktop shell (`dm.rs`) and the web client
 //! (`crypto.ts`) already implement, not a new design. Secrets and public keys
@@ -183,117 +183,4 @@ pub fn dr_responder_init(
 /// X25519 shared secret, the `dh_output` of a DH-ratchet step for [`dr_kdf_rk`].
 pub fn dr_dh(secret: &[u8; 32], public: &[u8; 32]) -> [u8; 32] {
     dh(secret, public)
-}
-
-// ---------------------------------------------------------------------------
-// Group sender-key ratchet (`group-dm-ciphertext/v1`)
-// ---------------------------------------------------------------------------
-
-/// `HKDF(chain_key, salt = iteration BE, info "wavvon/group-msg/v1")`.
-pub fn group_msg_key(chain_key: &[u8; 32], iteration: u32) -> [u8; 32] {
-    hkdf32(
-        chain_key,
-        Some(&iteration.to_be_bytes()),
-        b"wavvon/group-msg/v1",
-    )
-}
-
-/// The chain key for `iteration + 1`: info `"wavvon/group-chain/v1"`.
-pub fn group_next_chain_key(chain_key: &[u8; 32], iteration: u32) -> [u8; 32] {
-    hkdf32(
-        chain_key,
-        Some(&iteration.to_be_bytes()),
-        b"wavvon/group-chain/v1",
-    )
-}
-
-/// The iteration, big-endian in the last four of twelve zero bytes.
-pub fn group_nonce(iteration: u32) -> [u8; 12] {
-    let mut nonce = [0u8; 12];
-    nonce[8..].copy_from_slice(&iteration.to_be_bytes());
-    nonce
-}
-
-/// Encrypt one message at `iteration`. Returns `(ciphertext, nonce, next_chain_key)`;
-/// the caller stores the next key and `iteration + 1` before reusing the chain.
-pub fn group_message_seal(
-    chain_key: &[u8; 32],
-    iteration: u32,
-    plaintext: &[u8],
-) -> Result<(Vec<u8>, [u8; 12], [u8; 32])> {
-    let nonce = group_nonce(iteration);
-    let ct = seal(&group_msg_key(chain_key, iteration), &nonce, plaintext)?;
-    Ok((ct, nonce, group_next_chain_key(chain_key, iteration)))
-}
-
-/// Decrypt a message at `iteration` from a chain key held at `held_iteration`.
-/// A message before the held iteration is unreadable by design.
-pub fn group_message_open(
-    chain_key: &[u8; 32],
-    held_iteration: u32,
-    iteration: u32,
-    nonce: &[u8],
-    ciphertext: &[u8],
-) -> Result<Vec<u8>> {
-    if iteration < held_iteration {
-        return Err(anyhow!("chain_advanced_past_message"));
-    }
-    let mut ck = *chain_key;
-    for i in held_iteration..iteration {
-        ck = group_next_chain_key(&ck, i);
-    }
-    open(&group_msg_key(&ck, iteration), nonce, ciphertext)
-}
-
-// ---------------------------------------------------------------------------
-// Group key wrap (`PUT /conversations/{id}/sender-keys`)
-// ---------------------------------------------------------------------------
-
-fn group_wrap_key(my_dh_secret: &[u8; 32], peer_dh_pub: &[u8; 32], conv_id: &str) -> [u8; 32] {
-    hkdf32(
-        &dh(my_dh_secret, peer_dh_pub),
-        Some(conv_id.as_bytes()),
-        b"wavvon/group-key-dist/v1",
-    )
-}
-
-/// Wrap `chain_key || iteration BE` for one member. The caller picks a random
-/// 12-byte nonce and sends it alongside the ciphertext.
-pub fn group_key_wrap(
-    my_dh_secret: &[u8; 32],
-    recipient_dh_pub: &[u8; 32],
-    conv_id: &str,
-    chain_key: &[u8; 32],
-    iteration: u32,
-    nonce: &[u8; 12],
-) -> Result<Vec<u8>> {
-    let mut plaintext = [0u8; 36];
-    plaintext[..32].copy_from_slice(chain_key);
-    plaintext[32..].copy_from_slice(&iteration.to_be_bytes());
-    seal(
-        &group_wrap_key(my_dh_secret, recipient_dh_pub, conv_id),
-        nonce,
-        &plaintext,
-    )
-}
-
-/// Inverse of [`group_key_wrap`]: `(chain_key, iteration)`.
-pub fn group_key_unwrap(
-    my_dh_secret: &[u8; 32],
-    sender_dh_pub: &[u8; 32],
-    conv_id: &str,
-    nonce: &[u8],
-    wrapped: &[u8],
-) -> Result<([u8; 32], u32)> {
-    let plain = open(
-        &group_wrap_key(my_dh_secret, sender_dh_pub, conv_id),
-        nonce,
-        wrapped,
-    )?;
-    if plain.len() < 36 {
-        return Err(anyhow!("bad wrapped chain key"));
-    }
-    let mut ck = [0u8; 32];
-    ck.copy_from_slice(&plain[..32]);
-    Ok((ck, u32::from_be_bytes(plain[32..36].try_into().unwrap())))
 }

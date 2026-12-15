@@ -1,5 +1,4 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use rand::rngs::OsRng;
 use zeroize::Zeroizing;
 
 pub struct DeviceSubkey {
@@ -10,7 +9,7 @@ pub struct DeviceSubkey {
 impl DeviceSubkey {
     pub fn generate(label: String) -> Self {
         Self {
-            signing_key: SigningKey::generate(&mut OsRng),
+            signing_key: crate::random_signing_key(),
             label,
         }
     }

@@ -64,7 +64,7 @@ pub fn track(prev: Option<SenderLoss>, ctr: u64) -> SenderLoss {
 /// reporting 0.0% from one datagram would be a fabricated number, the thing
 /// the client's panel refused to do in the first place.
 ///
-/// ponytail: cumulative over the session, so a long call dilutes a bad patch
+/// Cumulative over the session, so a long call dilutes a bad patch
 /// into the average — same property the client's inbound figure has, and
 /// keeping them identical matters more than either being clever. Move both to a
 /// sliding window together if "is it bad right now" becomes the question.

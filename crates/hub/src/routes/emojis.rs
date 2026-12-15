@@ -8,7 +8,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::middleware::AuthUser;
-use crate::permissions::{self, HUB_APPEARANCE};
+use crate::permissions::{self, EMOJIS_MANAGE};
 use crate::state::AppState;
 
 #[derive(Serialize)]
@@ -96,7 +96,7 @@ pub async fn create_emoji(
     Json(req): Json<CreateEmojiRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-    perms.require(HUB_APPEARANCE)?;
+    perms.require(EMOJIS_MANAGE)?;
 
     if req.name.is_empty() || req.data_b64.len() > 90_000 {
         return Err((StatusCode::BAD_REQUEST, "Invalid emoji".into()));
@@ -134,13 +134,52 @@ pub async fn create_emoji(
     Ok(StatusCode::CREATED)
 }
 
+#[derive(Deserialize)]
+pub struct RenameEmojiRequest {
+    pub name: String,
+}
+
+/// PATCH /admin/emojis/{id} -- renames in place, so the id and image URL stay.
+/// The name is held to what an upload is (non-empty), and stays unique.
+pub async fn rename_emoji(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Json(req): Json<RenameEmojiRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
+    perms.require(EMOJIS_MANAGE)?;
+
+    if req.name.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Invalid emoji".into()));
+    }
+
+    let done = sqlx::query("UPDATE hub_emojis SET name = $2 WHERE id = $1")
+        .bind(&id)
+        .bind(&req.name)
+        .execute(&state.db)
+        .await
+        .map_err(|e| match &e {
+            sqlx::Error::Database(d) if d.is_unique_violation() => {
+                (StatusCode::CONFLICT, "name_taken".to_string())
+            }
+            _ => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        })?
+        .rows_affected();
+    if done == 0 {
+        return Err((StatusCode::NOT_FOUND, "Emoji not found".into()));
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn delete_emoji(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-    perms.require(HUB_APPEARANCE)?;
+    perms.require(EMOJIS_MANAGE)?;
 
     sqlx::query("DELETE FROM hub_emojis WHERE id = $1")
         .bind(&id)

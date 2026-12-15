@@ -58,6 +58,15 @@ pub const ATTACHMENT: Profile = Profile {
     what: "image",
 };
 
+/// A crest level's image (hub-crest.md): 72 px high, at most 288 px wide.
+pub const CREST: Profile = Profile {
+    max_dim: 288,
+    max_input_dim: 2048,
+    max_input_pixels: 2048 * 2048,
+    jpeg_stays_jpeg: false,
+    what: "crest image",
+};
+
 /// The invite landing image: a backdrop, never shown larger than a screen.
 pub const LANDING: Profile = Profile {
     max_dim: 1920,

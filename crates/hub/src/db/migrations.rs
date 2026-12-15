@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 17;
+pub const SCHEMA_VERSION: i32 = 46;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -202,7 +202,7 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
         7 => {
             sqlx::query(
                 "UPDATE dm_messages SET attachments = NULL
-                 WHERE (is_encrypted OR is_group_encrypted) AND attachments IS NOT NULL",
+                 WHERE is_encrypted AND attachments IS NOT NULL",
             )
             .execute(conn)
             .await?;
@@ -419,8 +419,642 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                 .execute(conn)
                 .await?;
         }
+        // The default soundboard (#447): a clip the hub ships with has no
+        // uploader, so the column admits NULL; the API reports it as "".
+        18 => {
+            sqlx::query("ALTER TABLE soundboard_clips ALTER COLUMN uploader DROP NOT NULL")
+                .execute(conn)
+                .await?;
+        }
+        // Certificate types (certified-admission.md): the kinds of certificate
+        // this hub issues, which another hub can trust one by one.
+        19 => {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS cert_types (
+                    id          TEXT PRIMARY KEY,
+                    name        TEXT NOT NULL,
+                    description TEXT,
+                    created_at  BIGINT NOT NULL
+                )",
+            )
+            .execute(conn)
+            .await?;
+        }
+        // The badge catalogue (achievement-badges.md): badges defined once and
+        // earned by hand, by a rule over the running totals below, or from a
+        // program; one current award per badge and member, its cert alongside.
+        20 => {
+            for ddl in [
+                "CREATE TABLE IF NOT EXISTS member_stats (
+                    public_key      TEXT PRIMARY KEY,
+                    messages        BIGINT NOT NULL DEFAULT 0,
+                    active_days     BIGINT NOT NULL DEFAULT 0,
+                    last_active_day BIGINT,
+                    online_seconds  BIGINT NOT NULL DEFAULT 0,
+                    online_since    BIGINT,
+                    voice_seconds   BIGINT NOT NULL DEFAULT 0,
+                    voice_since     BIGINT
+                )",
+                "CREATE TABLE IF NOT EXISTS badge_defs (
+                    id             TEXT PRIMARY KEY,
+                    name           TEXT NOT NULL,
+                    icon           TEXT,
+                    description    TEXT,
+                    rule           TEXT NOT NULL,
+                    role_id        TEXT,
+                    keep_while     BOOLEAN NOT NULL DEFAULT FALSE,
+                    program_pubkey TEXT,
+                    declared_rule  TEXT,
+                    hidden         BOOLEAN NOT NULL DEFAULT FALSE,
+                    created_at     BIGINT NOT NULL
+                )",
+                "CREATE TABLE IF NOT EXISTS badge_levels (
+                    badge_id  TEXT NOT NULL REFERENCES badge_defs(id) ON DELETE CASCADE,
+                    level     INTEGER NOT NULL,
+                    name      TEXT NOT NULL,
+                    threshold BIGINT NOT NULL DEFAULT 0,
+                    PRIMARY KEY (badge_id, level)
+                )",
+                "CREATE TABLE IF NOT EXISTS badge_awards (
+                    badge_id       TEXT NOT NULL REFERENCES badge_defs(id) ON DELETE CASCADE,
+                    subject_pubkey TEXT NOT NULL,
+                    level          INTEGER NOT NULL,
+                    cert_id        TEXT NOT NULL,
+                    awarded_at     BIGINT NOT NULL,
+                    PRIMARY KEY (badge_id, subject_pubkey)
+                )",
+            ] {
+                sqlx::query(ddl).execute(&mut *conn).await?;
+            }
+        }
+        // Proof-of-work is paid once, at the door (#484). Every member outside
+        // the lobby has already passed it.
+        21 => {
+            sqlx::query(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS pow_cleared BOOLEAN NOT NULL DEFAULT FALSE",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query("UPDATE users SET pow_cleared = TRUE WHERE is_member AND lobby_status <> 'lobby'")
+                .execute(conn)
+                .await?;
+        }
+        // Stored copies of other hubs' certs were never written outside a test:
+        // a presented cert is confirmed by a live pull from its issuer (#485).
+        22 => {
+            sqlx::query("DROP TABLE IF EXISTS user_certs, cert_revocation_sync")
+                .execute(conn)
+                .await?;
+        }
+        // One proof-of-work floor (#492): min_security_level stays, the
+        // second floor no client could meet goes.
+        23 => {
+            sqlx::query("DELETE FROM hub_settings WHERE key = 'min_pow_level'")
+                .execute(conn)
+                .await?;
+        }
+        // How a membership ended, for the former-member profile (#488).
+        24 => {
+            sqlx::query(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS exit_kind TEXT,
+                                  ADD COLUMN IF NOT EXISTS exit_at BIGINT,
+                                  ADD COLUMN IF NOT EXISTS exit_by TEXT",
+            )
+            .execute(conn)
+            .await?;
+        }
+        // Soft-flag ban-list matches raised for moderators (#486).
+        25 => {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS banlist_flags (
+                    id                TEXT PRIMARY KEY,
+                    subject_pubkey    TEXT NOT NULL,
+                    source_hub_pubkey TEXT NOT NULL,
+                    reason            TEXT,
+                    listed_at         BIGINT NOT NULL,
+                    raised_at         BIGINT NOT NULL,
+                    status            TEXT NOT NULL DEFAULT 'pending',
+                    reviewed_by       TEXT,
+                    UNIQUE (subject_pubkey, source_hub_pubkey)
+                )",
+            )
+            .execute(conn)
+            .await?;
+        }
+        // The hub crest (hub-crest.md): this hub's own, and the ones its
+        // members wear from other hubs.
+        26 => {
+            for sql in [
+                "CREATE TABLE IF NOT EXISTS crest_levels (
+                    level      INT PRIMARY KEY,
+                    kind       TEXT NOT NULL,
+                    icon       TEXT,
+                    text       TEXT,
+                    colors     TEXT,
+                    image      BYTEA,
+                    image_mime TEXT,
+                    image_hash TEXT,
+                    alt        TEXT
+                )",
+                "CREATE TABLE IF NOT EXISTS crest_remote (
+                    hub_url    TEXT PRIMARY KEY,
+                    def        JSONB NOT NULL,
+                    fetched_at BIGINT NOT NULL
+                )",
+                "CREATE TABLE IF NOT EXISTS crest_remote_images (
+                    hash TEXT PRIMARY KEY,
+                    mime TEXT NOT NULL,
+                    data BYTEA NOT NULL
+                )",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS crest_hub_url TEXT,
+                                  ADD COLUMN IF NOT EXISTS crest_level INT,
+                                  ADD COLUMN IF NOT EXISTS crest_checked_at BIGINT,
+                                  ADD COLUMN IF NOT EXISTS crest_verified BOOLEAN NOT NULL DEFAULT FALSE",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
+        }
+        // The operator welcome banner was removed; its two settings go with it.
+        27 => {
+            sqlx::query(
+                "DELETE FROM hub_settings WHERE key IN ('welcome_label', 'welcome_invite_url')",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        // The auto-moderation webhook is gone: no message leaves the hub
+        // before it is stored.
+        28 => {
+            sqlx::query(
+                "DELETE FROM hub_settings
+                 WHERE key IN ('moderation_webhook_url', 'moderation_webhook_secret')",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        // Custom emoji got their own permission; whoever could manage the hub's
+        // look keeps the ability to manage emoji.
+        29 => {
+            sqlx::query(
+                "INSERT INTO role_permissions (role_id, permission)
+                 SELECT role_id, 'emojis.manage' FROM role_permissions
+                 WHERE permission = 'hub.appearance'
+                 ON CONFLICT DO NOTHING",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        // What a program says it needs, and the role created for it when an
+        // admin grants. Declaration only: nothing here grants by itself.
+        30 => {
+            for sql in [
+                "CREATE TABLE IF NOT EXISTS app_needs (
+                    app_pubkey TEXT NOT NULL REFERENCES app_profiles(pubkey) ON DELETE CASCADE,
+                    permission TEXT NOT NULL,
+                    channel_id TEXT NOT NULL DEFAULT '',
+                    position   INT NOT NULL,
+                    PRIMARY KEY (app_pubkey, permission, channel_id)
+                )",
+                "CREATE TABLE IF NOT EXISTS app_roles (
+                    app_pubkey TEXT PRIMARY KEY REFERENCES app_profiles(pubkey) ON DELETE CASCADE,
+                    role_id    TEXT NOT NULL REFERENCES roles(id) ON DELETE CASCADE
+                )",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
+        }
+        // Alliance roles (decisions.md, "Alliance roles"). The list is
+        // replicated between member hubs; a removed role stays as a tombstone
+        // so a hub that missed the removal cannot bring it back. Holders are
+        // this hub's own members only. The per-share policies fold into
+        // overwrites on the base role, then their columns go.
+        31 => {
+            for sql in [
+                "CREATE TABLE IF NOT EXISTS alliance_roles (
+                    id          TEXT PRIMARY KEY,
+                    alliance_id TEXT NOT NULL REFERENCES alliances(id) ON DELETE CASCADE,
+                    name        TEXT NOT NULL,
+                    colour      TEXT,
+                    updated_at  BIGINT NOT NULL,
+                    deleted     BOOLEAN NOT NULL DEFAULT FALSE
+                )",
+                "CREATE INDEX IF NOT EXISTS idx_alliance_roles_alliance ON alliance_roles(alliance_id)",
+                "CREATE TABLE IF NOT EXISTS alliance_role_holders (
+                    role_id         TEXT NOT NULL REFERENCES alliance_roles(id) ON DELETE CASCADE,
+                    user_public_key TEXT NOT NULL REFERENCES users(public_key) ON DELETE CASCADE,
+                    assigned_by     TEXT,
+                    assigned_at     BIGINT NOT NULL,
+                    PRIMARY KEY (role_id, user_public_key)
+                )",
+                "CREATE TABLE IF NOT EXISTS channel_alliance_overwrites (
+                    channel_id  TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                    alliance_id TEXT NOT NULL REFERENCES alliances(id) ON DELETE CASCADE,
+                    role_id     TEXT NOT NULL,
+                    permission  TEXT NOT NULL,
+                    allow       BOOLEAN NOT NULL,
+                    created_at  BIGINT NOT NULL,
+                    PRIMARY KEY (channel_id, role_id, permission)
+                )",
+                "CREATE INDEX IF NOT EXISTS idx_cao_channel ON channel_alliance_overwrites(channel_id)",
+                "ALTER TABLE alliance_voice_visitors ADD COLUMN IF NOT EXISTS alliance_id TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE alliance_voice_visitors ADD COLUMN IF NOT EXISTS alliance_role_ids TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE hub_audit_log ADD COLUMN IF NOT EXISTS origin_hub_pubkey TEXT",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
+
+            let has_policies: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.columns
+                               WHERE table_schema = current_schema()
+                                 AND table_name = 'alliance_shared_channels'
+                                 AND column_name = 'voice_remote_join')",
+            )
+            .fetch_one(&mut *conn)
+            .await?;
+            if has_policies {
+                let shares: Vec<(String, String, String, String, String, i64)> = sqlx::query_as(
+                    "SELECT s.alliance_id, s.channel_id, s.forum_remote_write, s.voice_remote_join,
+                            c.channel_type, s.shared_at
+                     FROM alliance_shared_channels s JOIN channels c ON c.id = s.channel_id",
+                )
+                .fetch_all(&mut *conn)
+                .await?;
+                for (alliance_id, channel_id, forum, voice, channel_type, shared_at) in shares {
+                    // A channel @everyone could not read stays closed to the
+                    // alliance: the old rule capped visitors at @everyone.
+                    let closed: bool = sqlx::query_scalar(
+                        "WITH RECURSIVE up(id) AS (
+                             SELECT $1::text
+                             UNION
+                             SELECT c.parent_id FROM channels c JOIN up ON c.id = up.id
+                             WHERE c.parent_id IS NOT NULL
+                         )
+                         SELECT EXISTS(SELECT 1 FROM channel_permission_overwrites
+                                       WHERE role_id = 'builtin-everyone'
+                                         AND permission = 'messages.read' AND NOT allow
+                                         AND channel_id IN (SELECT id FROM up))",
+                    )
+                    .bind(&channel_id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                    if closed {
+                        continue;
+                    }
+                    let base = crate::permissions::alliance_base_role_id(&alliance_id);
+                    let mut rows: Vec<(&str, bool)> = vec![
+                        (MESSAGES_READ, true),
+                        (MESSAGES_SEND, true),
+                        (VOICE_JOIN, voice != "none" || channel_type != "voice"),
+                    ];
+                    if channel_type == "forum" {
+                        match forum.as_str() {
+                            "none" => {
+                                rows[1] = (MESSAGES_SEND, false);
+                                rows.push((FORUM_POSTS_CREATE, false));
+                            }
+                            "posts_and_replies" => rows.push((FORUM_POSTS_CREATE, true)),
+                            _ => {}
+                        }
+                    }
+                    for (permission, allow) in rows {
+                        sqlx::query(
+                            "INSERT INTO channel_alliance_overwrites
+                                 (channel_id, alliance_id, role_id, permission, allow, created_at)
+                             VALUES ($1, $2, $3, $4, $5, $6)
+                             ON CONFLICT DO NOTHING",
+                        )
+                        .bind(&channel_id)
+                        .bind(&alliance_id)
+                        .bind(&base)
+                        .bind(permission)
+                        .bind(allow)
+                        .bind(shared_at)
+                        .execute(&mut *conn)
+                        .await?;
+                    }
+                }
+                for sql in [
+                    "ALTER TABLE alliance_shared_channels DROP COLUMN IF EXISTS forum_remote_write",
+                    "ALTER TABLE alliance_shared_channels DROP COLUMN IF EXISTS voice_remote_join",
+                ] {
+                    sqlx::query(sql).execute(&mut *conn).await?;
+                }
+            }
+        }
+        // Badges a member hides from other members, as a JSON array of badge
+        // ids on the member's card on this hub.
+        32 => {
+            sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS hidden_badges TEXT")
+                .execute(&mut *conn)
+                .await?;
+        }
+        // The name a followed ban list's hub goes by, refreshed on each sync.
+        33 => {
+            sqlx::query("ALTER TABLE federated_ban_sources ADD COLUMN IF NOT EXISTS name TEXT")
+                .execute(&mut *conn)
+                .await?;
+        }
+        // Names the Collegamenti pages show: an invited alliance's members and
+        // shared-channel count as the inviter stated them, and the name of the
+        // hub a badge comes from.
+        34 => {
+            for sql in [
+                "ALTER TABLE pending_alliance_invites ADD COLUMN IF NOT EXISTS member_hub_names TEXT",
+                "ALTER TABLE pending_alliance_invites ADD COLUMN IF NOT EXISTS shared_channel_count BIGINT",
+                "ALTER TABLE badge_offers ADD COLUMN IF NOT EXISTS from_hub_name TEXT",
+                "ALTER TABLE hub_badges ADD COLUMN IF NOT EXISTS issuer_name TEXT",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
+        }
+        // Whether the current membership began with an invite bound to this
+        // key: such a member may declare an app profile without
+        // `apps.register` (apps.md §2). Cleared when the membership ends.
+        35 => {
+            sqlx::query(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS bound_invite_seat BOOLEAN NOT NULL DEFAULT FALSE",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        // A pending joiner refused without having filed an application: the
+        // decision lives here because there is no application response to
+        // carry it. Same shape and lifetime as a rejected response.
+        36 => {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS admission_rejections (
+                    pubkey TEXT PRIMARY KEY,
+                    reason TEXT,
+                    decided_at BIGINT NOT NULL
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        // The operator farewell was removed like the welcome banner.
+        37 => {
+            sqlx::query("DELETE FROM hub_settings WHERE key = 'farewell_label'")
+                .execute(&mut *conn)
+                .await?;
+        }
+        // A hub offers languages and no longer picks a default one.
+        38 => {
+            sqlx::query("DELETE FROM hub_settings WHERE key = 'default_language'")
+                .execute(&mut *conn)
+                .await?;
+        }
+        // The hub card shows when the hub was created. A hub that already has
+        // history gets the earliest date its own rows attest; an empty one
+        // (a fresh install runs every step) gets now.
+        39 => record_created_at(&mut *conn).await?,
+        // Saved widgets replace the one hub-wide widget setting. A hub whose
+        // widget was on keeps it as one widget named "Widget", with defaults
+        // for what the old widget could not say.
+        40 => {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS widgets (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    show_banner BOOLEAN NOT NULL DEFAULT FALSE,
+                    avatars BOOLEAN NOT NULL DEFAULT FALSE,
+                    max_names INTEGER NOT NULL DEFAULT 10,
+                    voice_rooms TEXT[],
+                    invite_code TEXT,
+                    button_label TEXT,
+                    accent TEXT,
+                    theme TEXT NOT NULL DEFAULT 'light',
+                    lang TEXT NOT NULL DEFAULT 'en',
+                    width INTEGER NOT NULL DEFAULT 320,
+                    height INTEGER NOT NULL DEFAULT 240,
+                    created_at BIGINT NOT NULL,
+                    updated_at BIGINT NOT NULL
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "INSERT INTO widgets (id, name, mode, invite_code, created_at, updated_at)
+                 SELECT SUBSTR(MD5(RANDOM()::TEXT), 1, 10), 'Widget', m.value,
+                        (SELECT NULLIF(value, '') FROM hub_settings WHERE key = 'widget_invite_code'),
+                        EXTRACT(EPOCH FROM now())::BIGINT, EXTRACT(EPOCH FROM now())::BIGINT
+                 FROM hub_settings m
+                 WHERE m.key = 'widget_mode' AND m.value IN ('counts', 'names', 'voice')",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "DELETE FROM hub_settings WHERE key IN ('widget_mode', 'widget_invite_code')",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        // Hub themes become a collection with one in use. A hub's single
+        // theme becomes the first entry, in use, named from its manifest;
+        // the old single-row table goes.
+        41 => {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS hub_themes (
+                    id           TEXT PRIMARY KEY,
+                    seq          BIGSERIAL,
+                    name         TEXT NOT NULL,
+                    sha256       TEXT NOT NULL,
+                    package      BYTEA NOT NULL,
+                    preview      BYTEA,
+                    preview_mime TEXT,
+                    in_use       BOOLEAN NOT NULL DEFAULT FALSE,
+                    uploaded_by  TEXT NOT NULL,
+                    uploaded_at  BIGINT NOT NULL,
+                    updated_at   BIGINT NOT NULL
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "CREATE UNIQUE INDEX IF NOT EXISTS hub_themes_one_in_use
+                 ON hub_themes (in_use) WHERE in_use",
+            )
+            .execute(&mut *conn)
+            .await?;
+            // A database rewound past this step by a test may no longer have it.
+            let has_old: bool = sqlx::query_scalar("SELECT to_regclass('hub_theme') IS NOT NULL")
+                .fetch_one(&mut *conn)
+                .await?;
+            let old: Option<OldThemeRow> = if has_old {
+                sqlx::query_as(
+                    "SELECT package, sha256, preview, preview_mime, uploaded_by, uploaded_at
+                     FROM hub_theme WHERE id = TRUE",
+                )
+                .fetch_optional(&mut *conn)
+                .await?
+            } else {
+                None
+            };
+            if let Some((package, sha256, preview, preview_mime, uploaded_by, uploaded_at)) = old {
+                let name = crate::theme_package::validate(&package)
+                    .map(|c| c.name)
+                    .unwrap_or_else(|_| "Hub theme".to_string());
+                sqlx::query(
+                    "INSERT INTO hub_themes
+                       (id, name, sha256, package, preview, preview_mime, in_use,
+                        uploaded_by, uploaded_at, updated_at)
+                     VALUES (SUBSTR(MD5(RANDOM()::TEXT), 1, 10), $1, $2, $3, $4, $5, TRUE, $6, $7, $7)",
+                )
+                .bind(name)
+                .bind(sha256)
+                .bind(package)
+                .bind(preview)
+                .bind(preview_mime)
+                .bind(uploaded_by)
+                .bind(uploaded_at)
+                .execute(&mut *conn)
+                .await?;
+            }
+            sqlx::query("DROP TABLE IF EXISTS hub_theme")
+                .execute(&mut *conn)
+                .await?;
+        }
+        // An ally reacting in a forum this hub shares has no `users` row
+        // here, so a reaction keyed to `users` could never be stored and the
+        // relay answered 500. Same shape as the visitor DH key. `author_hub`
+        // records which ally placed a reaction, so only that ally may take it
+        // back; NULL for a local member's.
+        42 => {
+            for table in ["post_reactions", "reply_reactions"] {
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {table}_user_key_fkey"
+                ))
+                .execute(&mut *conn)
+                .await?;
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS author_hub TEXT"
+                ))
+                .execute(&mut *conn)
+                .await?;
+            }
+        }
+        // The notifications inbox: a member's mentions and replies, kept so a
+        // client that was closed still learns of them. They go with their
+        // message and their channel; `id` is the paging key.
+        43 => {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS notifications (
+                    id         BIGSERIAL PRIMARY KEY,
+                    recipient  TEXT NOT NULL,
+                    kind       TEXT NOT NULL,
+                    channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                    sender     TEXT NOT NULL,
+                    created_at BIGINT NOT NULL,
+                    UNIQUE (recipient, message_id)
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_notifications_recipient
+                 ON notifications (recipient, id DESC)",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        // A role members may mention by name (`@Role`), notifying its holders.
+        // Off by default: an admin opts each role in, or any member could ping
+        // a whole team.
+        44 => {
+            sqlx::query(
+                "ALTER TABLE roles ADD COLUMN IF NOT EXISTS mentionable BOOLEAN NOT NULL DEFAULT FALSE",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        // Direct messages are 1:1 only (decisions.md, "Direct messages are
+        // 1:1 only"): group conversations and everything kept for them go.
+        45 => {
+            for sql in [
+                "DELETE FROM dm_outbox WHERE message_id IN (
+                     SELECT m.id FROM dm_messages m
+                     JOIN conversations c ON c.id = m.conversation_id
+                     WHERE c.conv_type <> 'dm')",
+                "DELETE FROM dm_messages WHERE conversation_id IN (
+                     SELECT id FROM conversations WHERE conv_type <> 'dm')",
+                "DELETE FROM conversation_members WHERE conversation_id IN (
+                     SELECT id FROM conversations WHERE conv_type <> 'dm')",
+                "DELETE FROM conversations WHERE conv_type <> 'dm'",
+                "ALTER TABLE dm_messages DROP COLUMN IF EXISTS is_group_encrypted",
+                "DROP TABLE IF EXISTS group_sender_key_distributions,
+                     dm_member_change_outbox, conversation_member_changes",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
+        }
+        // Channel browse (channel-browse.md): which channels a newcomer sees,
+        // each member's exceptions to that, and the survey's part in both.
+        // A channel's `default_shown` is null to inherit its category's; a
+        // category's is never null.
+        46 => {
+            for sql in [
+                "ALTER TABLE channels ADD COLUMN IF NOT EXISTS default_shown BOOLEAN",
+                "UPDATE channels SET default_shown = TRUE WHERE is_category",
+                "CREATE TABLE IF NOT EXISTS channel_visibility (
+                     user_public_key TEXT NOT NULL,
+                     channel_id      TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                     shown           BOOLEAN NOT NULL,
+                     set_at          BIGINT NOT NULL,
+                     source          TEXT NOT NULL CHECK (source IN ('member', 'survey')),
+                     PRIMARY KEY (user_public_key, channel_id)
+                 )",
+                "CREATE TABLE IF NOT EXISTS survey_choice_channels (
+                     choice_id  TEXT NOT NULL REFERENCES survey_choices(id) ON DELETE CASCADE,
+                     channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                     PRIMARY KEY (choice_id, channel_id)
+                 )",
+                "CREATE TABLE IF NOT EXISTS survey_granted_roles (
+                     user_public_key TEXT NOT NULL,
+                     role_id         TEXT NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+                     PRIMARY KEY (user_public_key, role_id)
+                 )",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
+        }
         _ => unreachable!("no schema step {version}"),
     }
+    Ok(())
+}
+
+/// The single-row `hub_theme` as step 41 reads it: package, sha256, preview,
+/// preview mime, uploader, upload time.
+type OldThemeRow = (
+    Vec<u8>,
+    String,
+    Option<Vec<u8>>,
+    Option<String>,
+    String,
+    i64,
+);
+
+/// Writes `hub_settings.created_at` (unix seconds) unless it is already there.
+/// The value is the earliest positive timestamp among users, channels, roles,
+/// invites and messages (messages are stored in milliseconds), or now when
+/// none exists, so an old hub does not claim to be new.
+pub async fn record_created_at(conn: &mut PgConnection) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO hub_settings (key, value)
+         SELECT 'created_at', COALESCE(
+             (SELECT MIN(t)::BIGINT FROM (
+                 SELECT MIN(first_seen_at) AS t FROM users WHERE first_seen_at > 0
+                 UNION ALL SELECT MIN(created_at) FROM channels WHERE created_at > 0
+                 UNION ALL SELECT MIN(created_at) FROM roles WHERE created_at > 0
+                 UNION ALL SELECT MIN(created_at) FROM invites WHERE created_at > 0
+                 UNION ALL SELECT MIN(created_at) / 1000 FROM messages WHERE created_at > 0
+             ) AS earliest),
+             EXTRACT(EPOCH FROM now())::BIGINT
+         )::TEXT
+         ON CONFLICT (key) DO NOTHING",
+    )
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -618,7 +1252,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
         ("lobby_welcome_md", ""),
         ("challenge_mode", "off"),
         ("challenge_difficulty", "easy"),
-        ("min_pow_level", "0"),
         ("cert_auto_issue", "true"),
         ("cert_standing_days", "30"),
         ("cert_validity_days", "90"),
@@ -629,8 +1262,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
         ("cert_require", "{}"),
         ("hub_tags", "[]"),
         ("hub_nsfw", "false"),
-        ("moderation_webhook_url", ""),
-        ("moderation_webhook_secret", ""),
         ("banlist_sources", "[]"),
         ("bootstrapped_at", ""),
         // Does this hub publish its own /federation/banlist?
@@ -1227,8 +1858,7 @@ async fn baseline(pool: &PgPool) -> Result<()> {
             channel_id          TEXT NOT NULL REFERENCES channels(id),
             shared_at           BIGINT NOT NULL,
             include_descendants BOOLEAN NOT NULL DEFAULT FALSE,
-            PRIMARY KEY (alliance_id, channel_id),
-            forum_remote_write TEXT NOT NULL DEFAULT 'replies_only' -- 'none' | 'replies_only' | 'posts_and_replies' (forum.md 9)
+            PRIMARY KEY (alliance_id, channel_id)
         )",
     )
     .execute(pool)
@@ -1518,8 +2148,7 @@ async fn baseline(pool: &PgPool) -> Result<()> {
             created_at          BIGINT NOT NULL,
             attachments         TEXT,
             is_encrypted        BOOLEAN NOT NULL DEFAULT FALSE,
-            ciphertext_json     TEXT,
-            is_group_encrypted  BOOLEAN NOT NULL DEFAULT FALSE
+            ciphertext_json     TEXT
         )",
     )
     .execute(pool)
@@ -1563,23 +2192,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
             dh_pubkey_hex TEXT NOT NULL,
             signature_hex TEXT NOT NULL,
             published_at  BIGINT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS group_sender_key_distributions (
-            id                 TEXT PRIMARY KEY,
-            conv_id            TEXT NOT NULL,
-            sender_pubkey      TEXT NOT NULL,
-            recipient_pubkey   TEXT NOT NULL,
-            sender_key_version BIGINT NOT NULL,
-            iteration          BIGINT NOT NULL,
-            wrapped_key_hex    TEXT NOT NULL,
-            wrap_nonce_hex     TEXT NOT NULL,
-            created_at         BIGINT NOT NULL,
-            UNIQUE(conv_id, sender_pubkey, recipient_pubkey, sender_key_version)
         )",
     )
     .execute(pool)
@@ -1754,35 +2366,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_cert_issuances_subject
          ON cert_issuances(subject_pubkey, issued_at DESC)",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS user_certs (
-            id            TEXT PRIMARY KEY,
-            master_pubkey TEXT NOT NULL,
-            issuer_pubkey TEXT NOT NULL,
-            issuer_url    TEXT NOT NULL,
-            payload_json  TEXT NOT NULL,
-            signature     TEXT NOT NULL,
-            expires_at    BIGINT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_user_certs_master ON user_certs(master_pubkey)")
-        .execute(pool)
-        .await?;
-
-    // Cert revocation relay sync bookkeeping (per issuer).
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS cert_revocation_sync (
-            issuer_pubkey  TEXT PRIMARY KEY,
-            issuer_url     TEXT NOT NULL,
-            last_synced_at BIGINT NOT NULL DEFAULT 0
-        )",
     )
     .execute(pool)
     .await?;
@@ -2348,17 +2931,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
     .execute(pool)
     .await?;
 
-    // Per-share moderation policy, mirroring `forum_remote_write`: whether
-    // members of allied hubs may join voice in this shared channel at all.
-    // 'allowed' | 'none'. The owning hub stays sovereign over its own rooms
-    // without having to leave the alliance or unshare the channel.
-    let _ = sqlx::query(
-        "ALTER TABLE alliance_shared_channels
-         ADD COLUMN voice_remote_join TEXT NOT NULL DEFAULT 'allowed'",
-    )
-    .execute(pool)
-    .await;
-
     // =======================================================================
     // One-time data cleanup
     // =======================================================================
@@ -2456,34 +3028,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
         .execute(pool)
         .await?;
     }
-
-    // A group's membership changes travel to the other members' hubs as a
-    // change the actor signed (Wavvon-server#119). The outbox carries them
-    // whole; the ledger keeps the newest change applied per member, so a
-    // replayed older one can never undo it.
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS dm_member_change_outbox (
-            id BIGSERIAL PRIMARY KEY,
-            recipient_hub_url TEXT NOT NULL,
-            payload TEXT NOT NULL,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            next_attempt_at BIGINT NOT NULL,
-            last_error TEXT,
-            bounced_at BIGINT
-        )",
-    )
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS conversation_member_changes (
-            conversation_id TEXT NOT NULL,
-            public_key TEXT NOT NULL,
-            issued_at BIGINT NOT NULL,
-            PRIMARY KEY (conversation_id, public_key)
-        )",
-    )
-    .execute(pool)
-    .await?;
 
     Ok(())
 }

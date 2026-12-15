@@ -367,18 +367,13 @@ async fn fresh_db_grants_everyone_defaults() {
 #[tokio::test]
 async fn step_7_drops_cleartext_attachments_of_encrypted_dms() {
     let (pool, _guard) = common::create_test_db().await;
-    for (id, enc, group) in [
-        ("enc", true, false),
-        ("grp", false, true),
-        ("plain", false, false),
-    ] {
+    for (id, enc) in [("enc", true), ("plain", false)] {
         sqlx::query(
-            "INSERT INTO dm_messages (id, conversation_id, sender, created_at, attachments, is_encrypted, is_group_encrypted)
-             VALUES ($1, 'c', 's', 0, '[{}]', $2, $3)",
+            "INSERT INTO dm_messages (id, conversation_id, sender, created_at, attachments, is_encrypted)
+             VALUES ($1, 'c', 's', 0, '[{}]', $2)",
         )
         .bind(id)
         .bind(enc)
-        .bind(group)
         .execute(&pool)
         .await
         .unwrap();
@@ -395,6 +390,70 @@ async fn step_7_drops_cleartext_attachments_of_encrypted_dms() {
             .await
             .unwrap();
     assert_eq!(kept, vec!["plain".to_string()]);
+}
+
+#[tokio::test]
+async fn step_45_deletes_group_conversations_and_keeps_direct_ones() {
+    let (pool, _guard) = common::create_test_db().await;
+    for sql in [
+        "INSERT INTO users (public_key, first_seen_at, last_seen_at) VALUES ('a', 0, 0), ('b', 0, 0)",
+        "INSERT INTO conversations (id, conv_type, created_at) VALUES ('dm', 'dm', 0), ('grp', 'group', 0)",
+        "INSERT INTO conversation_members (conversation_id, public_key, joined_at)
+         VALUES ('dm', 'a', 0), ('dm', 'b', 0), ('grp', 'a', 0), ('grp', 'b', 0)",
+        "INSERT INTO dm_messages (id, conversation_id, sender, created_at)
+         VALUES ('m-dm', 'dm', 'a', 0), ('m-grp', 'grp', 'a', 0)",
+        "INSERT INTO dm_outbox (message_id, recipient_hub_url, next_attempt_at)
+         VALUES ('m-dm', 'https://x', 0), ('m-grp', 'https://x', 0)",
+        "UPDATE schema_version SET version = 44",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+
+    let convs: Vec<String> = sqlx::query_scalar("SELECT id FROM conversations")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(convs, vec!["dm".to_string()]);
+    let messages: Vec<String> = sqlx::query_scalar("SELECT id FROM dm_messages")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(messages, vec!["m-dm".to_string()]);
+    let queued: Vec<String> = sqlx::query_scalar("SELECT message_id FROM dm_outbox")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, vec!["m-dm".to_string()]);
+    let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_members")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(members, 2);
+}
+
+#[tokio::test]
+async fn step_46_shows_every_category_and_leaves_channels_inheriting() {
+    let (pool, _guard) = common::create_test_db().await;
+    for sql in [
+        "INSERT INTO users (public_key, first_seen_at, last_seen_at) VALUES ('a', 0, 0)",
+        "INSERT INTO channels (id, name, created_by, is_category, created_at)
+         VALUES ('cat', 'cat', 'a', TRUE, 0), ('chan', 'chan', 'a', FALSE, 0)",
+        "UPDATE schema_version SET version = 45",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+
+    let rows: Vec<(String, Option<bool>)> =
+        sqlx::query_as("SELECT id, default_shown FROM channels ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        vec![("cat".to_string(), Some(true)), ("chan".to_string(), None)]
+    );
 }
 
 #[tokio::test]
@@ -495,4 +554,287 @@ async fn step_9_turns_inline_and_forum_attachments_into_expired_rows() {
         .await
         .unwrap();
     assert_eq!(again, 4);
+}
+
+#[tokio::test]
+async fn step_28_removes_the_moderation_webhook_settings() {
+    let (pool, _guard) = common::create_test_db().await;
+    for sql in [
+        "UPDATE schema_version SET version = 27",
+        "INSERT INTO hub_settings (key, value) VALUES ('moderation_webhook_url', 'https://x.example'), ('moderation_webhook_secret', 's')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+
+    let left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM hub_settings WHERE key LIKE 'moderation_webhook%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn step_29_grants_emoji_to_every_role_holding_hub_appearance() {
+    let (pool, _guard) = common::create_test_db().await;
+
+    for sql in [
+        "INSERT INTO roles (id, name, priority, created_at) VALUES ('r-look', 'Look', 1, 1)",
+        "INSERT INTO roles (id, name, priority, created_at) VALUES ('r-other', 'Other', 1, 1)",
+        "INSERT INTO role_permissions (role_id, permission) VALUES ('r-look', 'hub.appearance')",
+        "INSERT INTO role_permissions (role_id, permission) VALUES ('r-other', 'hub.settings')",
+        "UPDATE schema_version SET version = 28",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+
+    let holders: Vec<String> = sqlx::query_scalar(
+        "SELECT role_id FROM role_permissions WHERE permission = 'emojis.manage' AND role_id LIKE 'r-%'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(holders, vec!["r-look".to_string()]);
+}
+
+#[tokio::test]
+async fn step_31_folds_the_share_policies_into_overwrites_on_the_base_role() {
+    let (pool, _guard) = common::create_test_db().await;
+
+    for sql in [
+        "ALTER TABLE alliance_shared_channels
+           ADD COLUMN forum_remote_write TEXT NOT NULL DEFAULT 'replies_only',
+           ADD COLUMN voice_remote_join TEXT NOT NULL DEFAULT 'allowed'",
+        "INSERT INTO users (public_key, first_seen_at, last_seen_at) VALUES ('u', 1, 1)",
+        "INSERT INTO alliances (id, name, created_by, created_at) VALUES ('al', 'Al', 'u', 1)",
+        "INSERT INTO channels (id, name, created_by, created_at, channel_type) VALUES
+           ('c-voice-open', 'v1', 'u', 1, 'voice'),
+           ('c-voice-shut', 'v2', 'u', 1, 'voice'),
+           ('c-forum-none', 'f1', 'u', 1, 'forum'),
+           ('c-forum-posts', 'f2', 'u', 1, 'forum'),
+           ('c-locked', 'locked', 'u', 1, 'text')",
+        "INSERT INTO alliance_shared_channels
+           (alliance_id, channel_id, shared_at, forum_remote_write, voice_remote_join) VALUES
+           ('al', 'c-voice-open', 1, 'replies_only', 'allowed'),
+           ('al', 'c-voice-shut', 1, 'replies_only', 'none'),
+           ('al', 'c-forum-none', 1, 'none', 'allowed'),
+           ('al', 'c-forum-posts', 1, 'posts_and_replies', 'allowed'),
+           ('al', 'c-locked', 1, 'replies_only', 'allowed')",
+        "INSERT INTO channel_permission_overwrites (channel_id, role_id, permission, allow, created_at)
+           VALUES ('c-locked', 'builtin-everyone', 'messages.read', FALSE, 1)",
+        "UPDATE schema_version SET version = 30",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+
+    async fn grant(pool: &sqlx::PgPool, channel: &str, permission: &str) -> Option<bool> {
+        sqlx::query_scalar(
+            "SELECT allow FROM channel_alliance_overwrites
+             WHERE channel_id = $1 AND role_id = 'alleati-al' AND permission = $2",
+        )
+        .bind(channel)
+        .bind(permission)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+    }
+
+    assert_eq!(grant(&pool, "c-voice-open", "voice.join").await, Some(true));
+    assert_eq!(
+        grant(&pool, "c-voice-open", "messages.read").await,
+        Some(true)
+    );
+    assert_eq!(
+        grant(&pool, "c-voice-shut", "voice.join").await,
+        Some(false)
+    );
+    assert_eq!(
+        grant(&pool, "c-forum-none", "messages.send").await,
+        Some(false)
+    );
+    assert_eq!(
+        grant(&pool, "c-forum-none", "forum.posts.create").await,
+        Some(false)
+    );
+    assert_eq!(
+        grant(&pool, "c-forum-posts", "forum.posts.create").await,
+        Some(true)
+    );
+    assert_eq!(
+        grant(&pool, "c-voice-open", "forum.posts.create").await,
+        None
+    );
+    // A channel @everyone could not read stays closed to the alliance.
+    assert_eq!(grant(&pool, "c-locked", "messages.read").await, None);
+
+    let columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns
+         WHERE table_name = 'alliance_shared_channels'
+           AND column_name IN ('forum_remote_write', 'voice_remote_join')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(columns, 0, "the policy columns are dropped");
+
+    db::migrations::run(&pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn step_40_turns_the_hub_wide_widget_into_one_saved_widget() {
+    let (pool, _guard) = common::create_test_db().await;
+    for sql in [
+        "UPDATE schema_version SET version = 39",
+        "INSERT INTO hub_settings (key, value) VALUES ('widget_mode', 'voice'), ('widget_invite_code', 'abc123')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+
+    let (name, mode, invite): (String, String, Option<String>) =
+        sqlx::query_as("SELECT name, mode, invite_code FROM widgets")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (name.as_str(), mode.as_str(), invite.as_deref()),
+        ("Widget", "voice", Some("abc123"))
+    );
+    let (theme, max_names, banner): (String, i32, bool) =
+        sqlx::query_as("SELECT theme, max_names, show_banner FROM widgets")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((theme.as_str(), max_names, banner), ("light", 10, false));
+    let left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM hub_settings WHERE key IN ('widget_mode', 'widget_invite_code')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn step_40_creates_no_widget_when_the_old_one_was_off() {
+    let (pool, _guard) = common::create_test_db().await;
+    for sql in [
+        "UPDATE schema_version SET version = 39",
+        "INSERT INTO hub_settings (key, value) VALUES ('widget_mode', 'off'), ('widget_invite_code', 'abc123')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+    let widgets: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM widgets")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(widgets, 0);
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM hub_settings WHERE key LIKE 'widget_%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
+}
+
+async fn restore_single_theme_table(pool: &sqlx::PgPool, package: &[u8], preview: Option<&[u8]>) {
+    for sql in [
+        "DROP TABLE hub_themes",
+        "CREATE TABLE hub_theme (
+            id           BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id),
+            sha256       TEXT NOT NULL,
+            package      BYTEA NOT NULL,
+            preview      BYTEA,
+            preview_mime TEXT,
+            uploaded_by  TEXT NOT NULL,
+            uploaded_at  BIGINT NOT NULL
+        )",
+        "UPDATE schema_version SET version = 40",
+    ] {
+        sqlx::query(sql).execute(pool).await.unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO hub_theme (id, sha256, package, preview, preview_mime, uploaded_by, uploaded_at)
+         VALUES (TRUE, 'abc123', $1, $2, 'image/png', 'owner-key', 1700000000)",
+    )
+    .bind(package)
+    .bind(preview)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn step_41_turns_the_single_hub_theme_into_the_first_one_in_use() {
+    use std::io::Write;
+    let manifest = r##"{"format":"wavvon.theme","version":1,"name":"Sakura","colors":{"dark":{"--accent":"#ff8fb1"}}}"##;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    w.start_file("theme.json", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    w.write_all(manifest.as_bytes()).unwrap();
+    let package = w.finish().unwrap().into_inner();
+
+    let (pool, _guard) = common::create_test_db().await;
+    restore_single_theme_table(&pool, &package, Some(b"png")).await;
+    db::migrations::run(&pool).await.unwrap();
+
+    let (name, sha, in_use, uploaded, updated, has_preview): (
+        String,
+        String,
+        bool,
+        i64,
+        i64,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT name, sha256, in_use, uploaded_at, updated_at, preview IS NOT NULL FROM hub_themes",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(name, "Sakura");
+    assert_eq!(sha, "abc123");
+    assert!(in_use && has_preview);
+    assert_eq!((uploaded, updated), (1700000000, 1700000000));
+    let old: Option<String> = sqlx::query_scalar("SELECT to_regclass('hub_theme')::TEXT")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(old.is_none(), "the single-row table is dropped");
+    db::migrations::run(&pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn step_41_keeps_an_unreadable_theme_under_a_fallback_name() {
+    let (pool, _guard) = common::create_test_db().await;
+    restore_single_theme_table(&pool, b"not a zip", None).await;
+    db::migrations::run(&pool).await.unwrap();
+    let (name, in_use): (String, bool) = sqlx::query_as("SELECT name, in_use FROM hub_themes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!((name.as_str(), in_use), ("Hub theme", true));
+}
+
+#[tokio::test]
+async fn at_most_one_hub_theme_is_in_use() {
+    let (pool, _guard) = common::create_test_db().await;
+    let insert = |id: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO hub_themes (id, name, sha256, package, in_use, uploaded_by, uploaded_at, updated_at)
+                 VALUES ($1, 'T', 'h', 'x', TRUE, 'k', 1, 1)",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+        }
+    };
+    insert("a").await.unwrap();
+    assert!(insert("b").await.is_err());
 }

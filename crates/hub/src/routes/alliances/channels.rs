@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::Deserialize;
 
 use super::models;
 use crate::auth::middleware::AuthUser;
+use crate::federation::client::Vouch;
 use crate::permissions;
 use crate::routes::alliance_models::*;
 use crate::routes::post_models::{
@@ -70,6 +71,60 @@ async fn owning_member(
         }
     }
     Ok(None)
+}
+
+/// How many channels the members of `alliance_id` share into it: this hub's
+/// own effective set plus each other member's, asked over federation. A
+/// category is a container rather than a channel, so it is not counted; a
+/// member that cannot be reached is left out of the sum.
+pub(super) async fn shared_channel_count(
+    state: &AppState,
+    alliance_id: &str,
+) -> Result<i64, (StatusCode, String)> {
+    let channels = |rows: &[SharedChannelResponse]| rows.iter().filter(|c| !c.is_category).count();
+
+    let local = effective_shared_channels(&state.db, alliance_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let mut count = local.iter().filter(|c| !c.is_category).count();
+
+    let members = sqlx::query_as::<_, MemberRow>(
+        "SELECT hub_public_key, hub_name, hub_url, joined_at FROM alliance_members WHERE alliance_id = $1 AND hub_public_key != $2",
+    )
+    .bind(alliance_id)
+    .bind(state.hub_identity.public_key_hex())
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+    for member in members {
+        for retry in [false, true] {
+            let Some(token) = crate::federation::peer_token(state, &member.hub_url).await else {
+                break;
+            };
+            match state
+                .federation_client
+                .get_alliance_shared_channels(&member.hub_url, &token, alliance_id)
+                .await
+            {
+                Ok(shared) => {
+                    count += channels(&shared);
+                    break;
+                }
+                Err(_) if !retry => {
+                    crate::federation::forget_peer_token(state, &member.hub_url).await
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Shared-channel count for alliance {alliance_id}: {} unreachable: {e}",
+                        member.hub_url
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    Ok(count as i64)
 }
 
 pub(super) async fn effective_shared_channels(
@@ -151,52 +206,52 @@ pub async fn share_channel(
         return Err((StatusCode::NOT_FOUND, "Channel not found".to_string()));
     }
 
-    if let Some(policy) = &req.forum_remote_write {
-        if !matches!(
-            policy.as_str(),
-            "none" | "replies_only" | "posts_and_replies"
-        ) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "forum_remote_write must be 'none', 'replies_only', or 'posts_and_replies'"
-                    .to_string(),
-            ));
-        }
-    }
-
-    if let Some(policy) = &req.voice_remote_join {
-        if !matches!(policy.as_str(), "allowed" | "none") {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "voice_remote_join must be 'allowed' or 'none'".to_string(),
-            ));
-        }
-    }
-
     let now = crate::auth::handlers::unix_timestamp();
 
-    // `forum_remote_write` is COALESCEd on both branches: an insert with no
-    // policy supplied falls back to the column's own default
-    // ('replies_only'), and a re-share (e.g. to flip include_descendants)
-    // that omits the field leaves the existing policy untouched rather than
-    // clobbering it back to the default.
-    sqlx::query(
-        "INSERT INTO alliance_shared_channels (alliance_id, channel_id, shared_at, include_descendants, forum_remote_write, voice_remote_join)
-         VALUES ($1, $2, $3, $4, COALESCE($5, 'replies_only'), COALESCE($6, 'allowed'))
+    let inserted = sqlx::query(
+        "INSERT INTO alliance_shared_channels (alliance_id, channel_id, shared_at, include_descendants)
+         VALUES ($1, $2, $3, $4)
          ON CONFLICT (alliance_id, channel_id)
-         DO UPDATE SET include_descendants = EXCLUDED.include_descendants,
-                       forum_remote_write = COALESCE($5, alliance_shared_channels.forum_remote_write),
-                       voice_remote_join = COALESCE($6, alliance_shared_channels.voice_remote_join)",
+         DO UPDATE SET include_descendants = EXCLUDED.include_descendants
+         WHERE alliance_shared_channels.include_descendants IS DISTINCT FROM EXCLUDED.include_descendants",
     )
     .bind(&alliance_id)
     .bind(&req.channel_id)
     .bind(now)
     .bind(req.include_descendants)
-    .bind(&req.forum_remote_write)
-    .bind(&req.voice_remote_join)
     .execute(&state.db)
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
+    .rows_affected();
+
+    // What the old per-share policies defaulted to, as ordinary permissions of
+    // the base role: read, write and join voice. Only when the channel has
+    // nothing set for the alliance yet, so a share that is added again never
+    // undoes what its owner chose.
+    if inserted > 0 {
+        let base = permissions::alliance_base_role_id(&alliance_id);
+        let defaults = vec![
+            permissions::MESSAGES_READ.to_string(),
+            permissions::MESSAGES_SEND.to_string(),
+            permissions::VOICE_JOIN.to_string(),
+        ];
+        sqlx::query(
+            "INSERT INTO channel_alliance_overwrites
+                 (channel_id, alliance_id, role_id, permission, allow, created_at)
+             SELECT $1, $2, $3, p, TRUE, $5 FROM unnest($4::text[]) AS p
+             WHERE NOT EXISTS (SELECT 1 FROM channel_alliance_overwrites
+                               WHERE channel_id = $1 AND role_id = $3)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&req.channel_id)
+        .bind(&alliance_id)
+        .bind(&base)
+        .bind(&defaults)
+        .bind(now)
+        .execute(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    }
 
     Ok(StatusCode::OK)
 }
@@ -260,33 +315,10 @@ pub async fn list_shared_channels(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    // forum_remote_write only lives on the *direct* share row (see
-    // `forum_write_policy` in routes/posts.rs); descendant-inherited entries
-    // fall back to the same default the migration applies.
-    let policy_rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT channel_id, forum_remote_write, voice_remote_join FROM alliance_shared_channels WHERE alliance_id = $1",
-    )
-    .bind(&alliance_id)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    let policy_map: std::collections::HashMap<String, (String, String)> = policy_rows
-        .into_iter()
-        .map(|(id, forum, voice)| (id, (forum, voice)))
-        .collect();
-
     let local_hub_name = crate::routes::hub::current_hub_name(&state).await;
     let mut out: Vec<SharedChannelResponse> = rows
         .into_iter()
         .map(|r| SharedChannelResponse {
-            forum_remote_write: policy_map
-                .get(&r.id)
-                .map(|(forum, _)| forum.clone())
-                .unwrap_or_else(|| "replies_only".to_string()),
-            voice_remote_join: policy_map
-                .get(&r.id)
-                .map(|(_, voice)| voice.clone())
-                .unwrap_or_else(|| "allowed".to_string()),
             channel_id: r.id,
             channel_name: r.name,
             hub_public_key: hub_key.clone(),
@@ -356,6 +388,7 @@ pub async fn list_shared_channels(
 pub async fn post_alliance_channel_message(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
+    headers: HeaderMap,
     Path((alliance_id, channel_id)): Path<(String, String)>,
     Json(req): Json<crate::routes::chat_models::SendMessageRequest>,
 ) -> Result<
@@ -402,8 +435,13 @@ pub async fn post_alliance_channel_message(
             ));
         }
         if peer {
-            let perms =
-                crate::permissions::everyone_channel_permissions(&state.db, &channel_id).await?;
+            let perms = crate::permissions::visitor_channel_permissions(
+                &state.db,
+                &alliance_id,
+                &super::vouched_roles(&headers),
+                &channel_id,
+            )
+            .await?;
             return crate::routes::messages::send_message_with(
                 State(state),
                 user,
@@ -467,23 +505,107 @@ pub async fn post_alliance_channel_message(
     };
     let prefixed = format!("{prefix}{}", req.content);
 
+    let roles = super::vouch_roles(&state.db, &alliance_id, &user.public_key).await?;
     state
         .federation_client
         .send_message(
             &member.hub_url,
             &token,
-            &alliance_id,
+            &Vouch {
+                alliance_id: &alliance_id,
+                roles: &roles,
+                member: &user.public_key,
+            },
             &channel_id,
             &prefixed,
         )
         .await
         .map(|m| (StatusCode::CREATED, Json(m)))
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("Failed to deliver message to peer: {e}"),
+        .map_err(|e| relay_error(e, "Failed to deliver message to peer"))
+}
+
+/// Delete a message in an alliance channel. A member of the owning hub deletes
+/// as they would at home; a visitor, relayed by their own hub, may delete
+/// someone else's message only if the channel grants `messages.manage` to the
+/// base role or to a role their hub vouched for.
+pub async fn delete_alliance_message(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path((alliance_id, channel_id, message_id)): Path<(String, String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    models::require_alliance_visibility(&state, &user.public_key, &alliance_id).await?;
+    let peer = models::caller_is_peer(&state, &user.public_key).await?;
+
+    let effective = effective_shared_channels(&state.db, &alliance_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if effective.iter().any(|c| c.id == channel_id) {
+        if !peer {
+            return crate::routes::messages::delete_message(
+                State(state),
+                user,
+                Path((channel_id, message_id)),
             )
-        })
+            .await;
+        }
+        let perms = crate::permissions::visitor_channel_permissions(
+            &state.db,
+            &alliance_id,
+            &super::vouched_roles(&headers),
+            &channel_id,
+        )
+        .await?;
+        crate::routes::messages::delete_message_as(
+            &state,
+            "",
+            &channel_id,
+            &message_id,
+            perms.has(crate::permissions::MESSAGES_MANAGE),
+        )
+        .await?;
+        crate::apps::events::publish_hub_event_from(
+            &state,
+            "message.deleted_by_visitor",
+            None,
+            None,
+            Some(&channel_id),
+            Some(&user.public_key),
+            serde_json::json!({ "message_id": message_id, "alliance_id": alliance_id }),
+        )
+        .await;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if peer {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "Alliance channel not found".to_string(),
+        ));
+    }
+
+    let Some((member, token)) = owning_member(&state, &alliance_id, &channel_id).await? else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "Alliance channel not found on any member hub".to_string(),
+        ));
+    };
+    let roles = super::vouch_roles(&state.db, &alliance_id, &user.public_key).await?;
+    state
+        .federation_client
+        .delete_message(
+            &member.hub_url,
+            &token,
+            &Vouch {
+                alliance_id: &alliance_id,
+                roles: &roles,
+                member: &user.public_key,
+            },
+            &channel_id,
+            &message_id,
+        )
+        .await
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| relay_error(e, "Failed to delete message on peer"))
 }
 
 /// List posts in an alliance-shared forum channel: read-through proxy to
@@ -496,6 +618,7 @@ pub async fn post_alliance_channel_message(
 pub async fn get_alliance_forum_posts(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
+    headers: HeaderMap,
     Path((alliance_id, channel_id)): Path<(String, String)>,
     Query(params): Query<PostListParams>,
 ) -> Result<Json<Vec<PostSummary>>, (StatusCode, String)> {
@@ -506,8 +629,17 @@ pub async fn get_alliance_forum_posts(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     if effective.iter().any(|c| c.id == channel_id) {
-        let perms = shared_channel_permissions(&state, &user.public_key, &channel_id).await?;
-        return crate::routes::posts::list_posts_with(state, user, channel_id, params, perms).await;
+        let perms = shared_channel_read_permissions(
+            &state,
+            &user.public_key,
+            &channel_id,
+            &alliance_id,
+            &headers,
+        )
+        .await?;
+        let reader = reader_of(&state, user, &headers).await?;
+        return crate::routes::posts::list_posts_with(state, reader, channel_id, params, perms)
+            .await;
     }
     if models::caller_is_peer(&state, &user.public_key).await? {
         return Err((
@@ -523,12 +655,17 @@ pub async fn get_alliance_forum_posts(
         ));
     };
 
+    let roles = super::vouch_roles(&state.db, &alliance_id, &user.public_key).await?;
     state
         .federation_client
         .get_forum_posts(
             &member.hub_url,
             &token,
-            &alliance_id,
+            &Vouch {
+                alliance_id: &alliance_id,
+                roles: &roles,
+                member: &user.public_key,
+            },
             &channel_id,
             params.cursor.as_deref(),
             params.limit,
@@ -541,12 +678,7 @@ pub async fn get_alliance_forum_posts(
             }
             Json(posts)
         })
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("Failed to fetch forum posts from peer: {e}"),
-            )
-        })
+        .map_err(|e| relay_error(e, "Failed to fetch forum posts from peer"))
 }
 
 /// Get one post (with its reply page) from an alliance-shared forum
@@ -555,6 +687,7 @@ pub async fn get_alliance_forum_posts(
 pub async fn get_alliance_forum_post(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
+    headers: HeaderMap,
     Path((alliance_id, channel_id, post_id)): Path<(String, String, String)>,
     Query(params): Query<ReplyListParams>,
 ) -> Result<Json<PostDetail>, (StatusCode, String)> {
@@ -565,9 +698,17 @@ pub async fn get_alliance_forum_post(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     if effective.iter().any(|c| c.id == channel_id) {
-        let perms = shared_channel_permissions(&state, &user.public_key, &channel_id).await?;
+        let perms = shared_channel_read_permissions(
+            &state,
+            &user.public_key,
+            &channel_id,
+            &alliance_id,
+            &headers,
+        )
+        .await?;
+        let reader = reader_of(&state, user, &headers).await?;
         return crate::routes::posts::get_post_with(
-            state, user, channel_id, post_id, params, perms,
+            state, reader, channel_id, post_id, params, perms,
         )
         .await;
     }
@@ -585,12 +726,17 @@ pub async fn get_alliance_forum_post(
         ));
     };
 
+    let roles = super::vouch_roles(&state.db, &alliance_id, &user.public_key).await?;
     state
         .federation_client
         .get_forum_post(
             &member.hub_url,
             &token,
-            &alliance_id,
+            &Vouch {
+                alliance_id: &alliance_id,
+                roles: &roles,
+                member: &user.public_key,
+            },
             &channel_id,
             &post_id,
             params.after.as_deref(),
@@ -608,12 +754,7 @@ pub async fn get_alliance_forum_post(
             }
             Json(post)
         })
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("Failed to fetch forum post from peer: {e}"),
-            )
-        })
+        .map_err(|e| relay_error(e, "Failed to fetch forum post from peer"))
 }
 
 /// Create a post in an alliance-shared forum channel. Locally-owned
@@ -647,11 +788,17 @@ pub async fn post_alliance_forum_post(
         ));
     };
 
+    let roles = super::vouch_roles(&state.db, &alliance_id, &user.public_key).await?;
     state
         .federation_client
         .create_forum_post(
             &member.hub_url,
             &token,
+            &Vouch {
+                alliance_id: &alliance_id,
+                roles: &roles,
+                member: &user.public_key,
+            },
             &channel_id,
             &user.public_key,
             &req.title,
@@ -659,12 +806,7 @@ pub async fn post_alliance_forum_post(
         )
         .await
         .map(|d| (StatusCode::CREATED, Json(d)))
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("Failed to create forum post on peer: {e}"),
-            )
-        })
+        .map_err(|e| relay_error(e, "Failed to create forum post on peer"))
 }
 
 /// Create a reply in an alliance-shared forum channel's post. Same
@@ -699,11 +841,17 @@ pub async fn post_alliance_forum_reply(
         ));
     };
 
+    let roles = super::vouch_roles(&state.db, &alliance_id, &user.public_key).await?;
     state
         .federation_client
         .create_forum_reply(
             &member.hub_url,
             &token,
+            &Vouch {
+                alliance_id: &alliance_id,
+                roles: &roles,
+                member: &user.public_key,
+            },
             &channel_id,
             &post_id,
             &user.public_key,
@@ -712,68 +860,166 @@ pub async fn post_alliance_forum_reply(
         )
         .await
         .map(|v| (StatusCode::CREATED, Json(v)))
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("Failed to create forum reply on peer: {e}"),
-            )
-        })
+        .map_err(|e| relay_error(e, "Failed to create forum reply on peer"))
 }
 
 /// React to a post in an alliance-shared forum channel. Same local-vs-proxy
-/// split as [`post_alliance_forum_post`]. Reply reactions are not yet
-/// federated (ponytail: add a matching proxy if allied reply-reaction
-/// federation is needed -- post reactions cover the primary use case).
+/// split as [`post_alliance_forum_post`], as are the three below: removing a
+/// post reaction, and adding or removing one on a reply.
 pub async fn react_alliance_forum(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     Path((alliance_id, channel_id, post_id)): Path<(String, String, String)>,
     Json(req): Json<ReactionRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    models::require_alliance_visibility(&state, &user.public_key, &alliance_id).await?;
-    let effective = effective_shared_channels(&state.db, &alliance_id)
+    let target = ForumReaction {
+        alliance_id,
+        channel_id,
+        post_id,
+        reply_id: None,
+        emoji: req.emoji,
+        add: true,
+    };
+    relay_forum_reaction(state, user, target).await
+}
+
+pub async fn unreact_alliance_forum(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path((alliance_id, channel_id, post_id, emoji)): Path<(String, String, String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let target = ForumReaction {
+        alliance_id,
+        channel_id,
+        post_id,
+        reply_id: None,
+        emoji,
+        add: false,
+    };
+    relay_forum_reaction(state, user, target).await
+}
+
+pub async fn react_alliance_forum_reply(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path((alliance_id, channel_id, post_id, reply_id)): Path<(String, String, String, String)>,
+    Json(req): Json<ReactionRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let target = ForumReaction {
+        alliance_id,
+        channel_id,
+        post_id,
+        reply_id: Some(reply_id),
+        emoji: req.emoji,
+        add: true,
+    };
+    relay_forum_reaction(state, user, target).await
+}
+
+pub async fn unreact_alliance_forum_reply(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path((alliance_id, channel_id, post_id, reply_id, emoji)): Path<(
+        String,
+        String,
+        String,
+        String,
+        String,
+    )>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let target = ForumReaction {
+        alliance_id,
+        channel_id,
+        post_id,
+        reply_id: Some(reply_id),
+        emoji,
+        add: false,
+    };
+    relay_forum_reaction(state, user, target).await
+}
+
+struct ForumReaction {
+    alliance_id: String,
+    channel_id: String,
+    post_id: String,
+    reply_id: Option<String>,
+    emoji: String,
+    add: bool,
+}
+
+async fn relay_forum_reaction(
+    state: Arc<AppState>,
+    user: AuthUser,
+    r: ForumReaction,
+) -> Result<StatusCode, (StatusCode, String)> {
+    use crate::routes::posts;
+
+    models::require_alliance_visibility(&state, &user.public_key, &r.alliance_id).await?;
+    let effective = effective_shared_channels(&state.db, &r.alliance_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    if effective.iter().any(|c| c.id == channel_id) {
-        return crate::routes::posts::add_post_reaction(
-            State(state),
-            user,
-            Path((channel_id, post_id)),
-            Json(req),
-        )
-        .await;
+    if effective.iter().any(|c| c.id == r.channel_id) {
+        let (cid, pid) = (r.channel_id, r.post_id);
+        let body = Json(ReactionRequest {
+            emoji: r.emoji.clone(),
+        });
+        return match (r.reply_id, r.add) {
+            (None, true) => {
+                posts::add_post_reaction(State(state), user, Path((cid, pid)), body).await
+            }
+            (None, false) => {
+                posts::remove_post_reaction(State(state), user, Path((cid, pid, r.emoji))).await
+            }
+            (Some(rid), true) => {
+                posts::add_reply_reaction(State(state), user, Path((cid, pid, rid)), body).await
+            }
+            (Some(rid), false) => {
+                posts::remove_reply_reaction(State(state), user, Path((cid, pid, rid, r.emoji)))
+                    .await
+            }
+        };
     }
 
     // The owning hub sees neither this hub's mutes nor its rate limits, so
-    // they are applied here, before the hop.
-    crate::routes::messages::require_may_post(&state, &user.public_key, &channel_id).await?;
-    let Some((member, token)) = owning_member(&state, &alliance_id, &channel_id).await? else {
+    // they are applied here, before the hop. Taking a reaction back is not
+    // posting, so a muted member may still do it.
+    if r.add {
+        crate::routes::messages::require_may_post(&state, &user.public_key, &r.channel_id).await?;
+    }
+    let Some((member, token)) = owning_member(&state, &r.alliance_id, &r.channel_id).await? else {
         return Err((
             StatusCode::NOT_FOUND,
             "Alliance channel not found on any member hub".to_string(),
         ));
     };
 
+    let roles = super::vouch_roles(&state.db, &r.alliance_id, &user.public_key).await?;
     let resp = state
         .federation_client
-        .add_forum_post_reaction(
+        .forum_reaction(
             &member.hub_url,
             &token,
-            &channel_id,
-            &post_id,
+            &Vouch {
+                alliance_id: &r.alliance_id,
+                roles: &roles,
+                member: &user.public_key,
+            },
+            &r.channel_id,
+            &r.post_id,
+            r.reply_id.as_deref(),
             &user.public_key,
-            &req.emoji,
+            &r.emoji,
+            r.add,
         )
         .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("Failed to add forum reaction on peer: {e}"),
-            )
-        })?;
+        .map_err(|e| relay_error(e, "Failed to relay forum reaction to peer"))?;
 
     if resp.status().is_success() {
-        Ok(StatusCode::CREATED)
+        Ok(if r.add {
+            StatusCode::CREATED
+        } else {
+            StatusCode::NO_CONTENT
+        })
     } else {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
@@ -814,23 +1060,24 @@ pub async fn delete_alliance_forum_post(
         ));
     };
 
+    let roles = super::vouch_roles(&state.db, &alliance_id, &user.public_key).await?;
     state
         .federation_client
         .delete_forum_post(
             &member.hub_url,
             &token,
+            &Vouch {
+                alliance_id: &alliance_id,
+                roles: &roles,
+                member: &user.public_key,
+            },
             &channel_id,
             &post_id,
             &user.public_key,
         )
         .await
         .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("Failed to delete forum post on peer: {e}"),
-            )
-        })
+        .map_err(|e| relay_error(e, "Failed to delete forum post on peer"))
 }
 
 /// Retract (soft-delete) a reply in an alliance-shared forum channel's post.
@@ -860,11 +1107,17 @@ pub async fn delete_alliance_forum_reply(
         ));
     };
 
+    let roles = super::vouch_roles(&state.db, &alliance_id, &user.public_key).await?;
     state
         .federation_client
         .delete_forum_reply(
             &member.hub_url,
             &token,
+            &Vouch {
+                alliance_id: &alliance_id,
+                roles: &roles,
+                member: &user.public_key,
+            },
             &channel_id,
             &post_id,
             &reply_id,
@@ -872,12 +1125,7 @@ pub async fn delete_alliance_forum_reply(
         )
         .await
         .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("Failed to delete forum reply on peer: {e}"),
-            )
-        })
+        .map_err(|e| relay_error(e, "Failed to delete forum reply on peer"))
 }
 
 /// GET /alliances/{alliance_id}/uploads/{id}
@@ -974,25 +1222,117 @@ pub async fn get_alliance_upload(
     Err((StatusCode::NOT_FOUND, "File not found".to_string()))
 }
 
+/// [`shared_channel_permissions`] for a read. A visitor refused here gets a
+/// stable code rather than the missing-permission text: their own hub relays
+/// it unchanged, and their client has to tell "this channel is closed to you"
+/// apart from a partner that is down. Voice says the same with
+/// `voice_join_not_granted`.
+/// Who a read of a shared forum is for. A peer relaying for one of its members
+/// names the member, and `me` on reactions has to be theirs: their proxied
+/// reactions are recorded under their key, never under the peer hub's.
+/// Permissions are settled before this, against the peer and its vouch.
+async fn reader_of(
+    state: &AppState,
+    user: AuthUser,
+    headers: &HeaderMap,
+) -> Result<AuthUser, (StatusCode, String)> {
+    match super::vouched_member(headers) {
+        Some(member) if models::caller_is_peer(state, &user.public_key).await? => Ok(AuthUser {
+            public_key: member,
+            master_pubkey: None,
+            ..user
+        }),
+        _ => Ok(user),
+    }
+}
+
+async fn shared_channel_read_permissions(
+    state: &AppState,
+    public_key: &str,
+    channel_id: &str,
+    alliance_id: &str,
+    headers: &HeaderMap,
+) -> Result<crate::permissions::UserPermissions, (StatusCode, String)> {
+    let perms =
+        shared_channel_permissions(state, public_key, channel_id, alliance_id, headers).await?;
+    if perms.has(crate::permissions::MESSAGES_READ) {
+        return Ok(perms);
+    }
+    if models::caller_is_peer(state, public_key).await? {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "alliance_read_not_granted".to_string(),
+        ));
+    }
+    perms.require(crate::permissions::MESSAGES_READ)?;
+    Ok(perms)
+}
+
 /// What the caller may do in a channel this hub owns and shares: a member's
-/// own channel permissions, or, for a federating peer that holds no role
-/// here, the `everyone` floor. Sharing a channel never widens it, so one
-/// locked down after it was shared stops being readable through the alliance.
+/// own channel permissions, or, for a federating peer relaying for one of its
+/// members, what this channel grants the alliance's base role and the roles the
+/// peer vouched for. `@everyone` plays no part.
 async fn shared_channel_permissions(
     state: &AppState,
     public_key: &str,
     channel_id: &str,
+    alliance_id: &str,
+    headers: &HeaderMap,
 ) -> Result<crate::permissions::UserPermissions, (StatusCode, String)> {
     if models::caller_is_peer(state, public_key).await? {
-        crate::permissions::everyone_channel_permissions(&state.db, channel_id).await
+        crate::permissions::visitor_channel_permissions(
+            &state.db,
+            alliance_id,
+            &super::vouched_roles(headers),
+            channel_id,
+        )
+        .await
     } else {
         crate::permissions::channel_permissions(&state.db, public_key, channel_id).await
     }
 }
 
+/// A relayed call that failed: the owning hub's own refusal is passed on to the
+/// person who asked (a permission it withheld is theirs to see), anything else
+/// is a bad gateway.
+fn relay_error(e: anyhow::Error, what: &str) -> (StatusCode, String) {
+    if let Some(r) = e.downcast_ref::<crate::federation::client::PeerRefused>() {
+        if let Some(status) = StatusCode::from_u16(r.status)
+            .ok()
+            .filter(StatusCode::is_client_error)
+        {
+            return (status, r.body.clone());
+        }
+    }
+    (StatusCode::BAD_GATEWAY, format!("{what}: {e}"))
+}
+
+/// The alliances `peer` belongs to that share `channel_id`, directly or
+/// through a shared ancestor with its subtree included.
+pub(crate) async fn alliances_sharing(
+    db: &sqlx::PgPool,
+    channel_id: &str,
+    peer: &str,
+) -> Result<Vec<String>, (StatusCode, String)> {
+    let chain = permissions::ancestor_chain(db, channel_id).await?;
+    sqlx::query_scalar(
+        "SELECT DISTINCT s.alliance_id FROM alliance_shared_channels s
+         JOIN alliance_members am
+           ON am.alliance_id = s.alliance_id AND am.hub_public_key = $2
+         WHERE s.channel_id = ANY($1) AND (s.channel_id = $3 OR s.include_descendants)",
+    )
+    .bind(&chain)
+    .bind(peer)
+    .bind(channel_id)
+    .fetch_all(db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))
+}
+
 pub async fn get_alliance_channel_messages(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
+    headers: HeaderMap,
     Path((alliance_id, channel_id)): Path<(String, String)>,
     Query(page): Query<crate::routes::paging::PageQuery>,
 ) -> Result<Json<Vec<crate::routes::chat_models::MessageResponse>>, (StatusCode, String)> {
@@ -1014,9 +1354,14 @@ pub async fn get_alliance_channel_messages(
         if local.is_category || !matches!(local.channel_type.as_str(), "text" | "voice" | "forum") {
             return Ok(Json(Vec::new()));
         }
-        shared_channel_permissions(&state, &user.public_key, &channel_id)
-            .await?
-            .require(crate::permissions::MESSAGES_READ)?;
+        shared_channel_read_permissions(
+            &state,
+            &user.public_key,
+            &channel_id,
+            &alliance_id,
+            &headers,
+        )
+        .await?;
 
         let rows = sqlx::query_as::<_, LocalMessageRow>(
             "SELECT m.id, m.channel_id, m.sender, u.display_name as sender_name,
@@ -1099,12 +1444,17 @@ pub async fn get_alliance_channel_messages(
     };
 
     // The peer owns it -- federate the message read.
+    let roles = super::vouch_roles(&state.db, &alliance_id, &user.public_key).await?;
     state
         .federation_client
         .get_messages(
             &member.hub_url,
             &token,
-            &alliance_id,
+            &Vouch {
+                alliance_id: &alliance_id,
+                roles: &roles,
+                member: &user.public_key,
+            },
             &channel_id,
             limit,
             page.cursor(),
@@ -1116,10 +1466,5 @@ pub async fn get_alliance_channel_messages(
             }
             Json(messages)
         })
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("Failed to fetch messages from peer: {e}"),
-            )
-        })
+        .map_err(|e| relay_error(e, "Failed to fetch messages from peer"))
 }

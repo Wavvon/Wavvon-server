@@ -19,6 +19,9 @@
 //! waits for a major (decisions.md, "Wire changes are additive").
 //! The one exception was the pre-1.0 prune (Wavvon-server#198): strings
 //! every hub a 1.0 client can meet advertises, and no client tested, went.
+//! The second was `screenshare.onrequest` (Wavvon-server#591): the chunk
+//! relay it described was removed outright, and a client meeting a hub
+//! without `streams.webrtc` cannot show its streams either way.
 //!
 //! Keep it sorted; the test below enforces that so two features added in
 //! parallel conflict in the merge instead of landing twice.
@@ -38,6 +41,21 @@ pub const CAPABILITIES: &[&str] = &[
     // `ban_evasion_match`. Gated so a client shows the hint only where the
     // field can be present; on an older hub its absence means nothing.
     "admission.banevasion",
+    // Certified admission (certified-admission.md): trusted hubs and
+    // hub-and-type pairs earn a fast lane, `cert_others` picks lobby or
+    // refuse for the rest, a certificate can stand in for an invite, and
+    // the hub keeps a catalogue of certificate types at `GET /certs/types`.
+    // Replaces `cert_mode`; a client shows the new admission tab only here.
+    "admission.certfastlane",
+    // `POST /hub/pending/{pubkey}/reject` also refuses a pending joiner who
+    // filed no application: the reason is read at `GET /application/status`.
+    // Older hubs answer 404, so a client offers the button only here.
+    "admission.rejectany",
+    // In a forum an alliance shares, a member of an allied hub can take a
+    // post reaction back and add or remove one on a reply, not only add one
+    // to a post. Gated so a client does not offer controls an older hub
+    // answers 404/405 to.
+    "alliance.forumreactions",
     // `GET /alliances/{id}/people` lists the members of one allied hub who
     // opted in (`PATCH /me` `findable_by_allies`) under an alliance whose
     // manager allowed it (`PUT /alliances/{id}/people-visibility`). Gated so a
@@ -51,6 +69,25 @@ pub const CAPABILITIES: &[&str] = &[
     // client does not offer a delegation an older hub, where all ten endpoints
     // want the hub-wide permission, would answer 403 to.
     "alliance.permissions",
+    // Alliance roles: `GET/POST /alliances/{id}/roles` is one shared list, a
+    // visitor's powers on a shared channel come from the base role "Alleati"
+    // plus the roles its home hub vouches for, and a channel's permissions
+    // accept those roles next to the hub's own. Replaces the per-share
+    // `forum_remote_write` and `voice_remote_join` policies, which a client
+    // must not offer here.
+    "alliance.roles",
+    // A member seated through an invite bound to its key is seated approved,
+    // past `require_approval` and the join application, and may set its app
+    // profile and needs (`PUT /me/app/profile`, `GET /me/app`) without
+    // holding `apps.register`. A client offers "add a program by its key"
+    // only here.
+    "apps.boundinvite",
+    // A program lists the permissions it needs in `PUT /me/app/profile`
+    // (`needs`), `GET /admin/apps` shows each with whether it already holds
+    // it, and `POST /admin/apps/{pubkey}/needs/grant` (or `/grant-all`) grants
+    // through a role made for that program. A client shows the Needs list only
+    // here.
+    "apps.needs",
     // There is no bot account. A program joins like anyone — an invite, a
     // keypair, a session — and a member holding `apps.register` registers a
     // profile, slash commands and event subscriptions for it under `/me/app`.
@@ -66,6 +103,27 @@ pub const CAPABILITIES: &[&str] = &[
     // `{id, url, name, mime, kind, size, width, height, state}`. A hub without
     // it takes inline `attachments` only, so a client hides the attach button.
     "attachments.stored",
+    // The badge catalogue (achievement-badges.md): `GET /badges/defs`, badges
+    // by hand, by rule (with levels) and from programs holding
+    // `badges.programs`. A client shows the catalogue only where it exists.
+    "badges.catalogue",
+    // `GET /users/{pubkey}/profile` `badges` are the member's active
+    // catalogue awards, each under its catalogue badge id (what
+    // `hidden_badges` names), with `icon` and `program_pubkey`. Before it the
+    // list held hub-to-hub badges, which never match a member, so a client
+    // reads the profile's badges as the member's only here.
+    "badges.earned",
+    // A member hides badges from other members: `PATCH /me` takes
+    // `hidden_badges` (badge ids, full replacement); the owner's reads carry
+    // the list and flag those badges `hidden`, everyone else's omit them.
+    "badges.hide",
+    // Channel browse (channel-browse.md): `GET /channels` carries
+    // `default_shown` and the caller's resolved `shown`, `PUT`/`DELETE
+    // /channels/{id}/visibility` set and clear the caller's own choice,
+    // `GET /channels/unread` flags `shown`, and survey choices map to
+    // `channel_ids`. A client hides nothing and offers no Browse button
+    // without it.
+    "channels.browse",
     // `POST /channels/{id}/read` takes an optional `message_id` and moves the
     // caller's read marker back to just before that message ("mark unread").
     // An older hub ignores the body and marks the channel read, the opposite
@@ -81,11 +139,12 @@ pub const CAPABILITIES: &[&str] = &[
     // can be switched to voice and back. A client that does not see this
     // string keeps offering voice in every channel, as such a hub allows.
     "channels.voice",
-    // Adding a member to a group DM, or leaving one, takes the actor's
-    // signature (`signed`), and the hub carries the change to the other
-    // members' hubs. Gated so a client signs only where the change will be
-    // carried; an older hub keeps every change to itself.
-    "dms.group.signedmembers",
+    // Edits in place for things the hub could only create and delete:
+    // `PATCH /admin/emojis/{id}` (name), `PATCH /stickers/packs/{p}/stickers/{s}`
+    // (name), `PATCH /soundboard/{id}` (emoji), and `GET /stickers/limits` for
+    // pack managers. Gated so a client offers the edit only where re-creating,
+    // which would change the id, is not the hub's only answer.
+    "content.edit",
     // A plaintext DM may carry `plaintext_signer_cert`, so a paired device can
     // sign it with its subkey. Gated because an older hub verifies the
     // signature against the canonical key alone and refuses the send.
@@ -94,18 +153,29 @@ pub const CAPABILITIES: &[&str] = &[
     // message_id and created_at (sent alongside) and the member set. A client
     // seeing this signs v2; a hub without it still takes v1.
     "dms.plaintext.v2",
+    // Adding and deleting custom emoji takes `emojis.manage`, no longer
+    // `hub.appearance`; a role editor offers the permission only with this.
+    "emojis.manage",
     // Hub events `member.joined` / `member.left` mean joining and leaving the
     // hub itself; the voice-channel pair is `voice.joined` / `voice.left`. On
     // an older hub `member.joined` still means a voice join, so an app must
     // not treat it as a greeting trigger without this string.
     "events.member.joined",
+    // `/info` carries `created_at` (unix seconds): when the hub was created,
+    // for the hub card. Omitted when unknown, so a client shows the date only
+    // where the field can be present.
+    "hub.createdat",
+    // `PUT /admin/crest`, `/admin/crest/policy`, `PATCH /me` takes
+    // `crest_hub_url`, members carry `crest` in `/users` and profiles, and
+    // `PATCH /hub` and `/info` carry `spoken_languages`.
+    "hub.crest",
     // `PATCH /hub` takes `landing_image` and `landing_colors`, and the
     // invite preview carries them with `description` and `online_count`.
     // An admin page must not offer fields an older hub would silently drop.
     "hub.landing",
     // `PUT /hub/languages` takes a `.wavvonlang` package (language-packs.md
-    // §3), one per code; `DELETE /hub/languages/{sha256}` removes it and
-    // `PUT /hub/languages/default` sets the default code. `GET /hub/languages`
+    // §3), one per code; `DELETE /hub/languages/{sha256}` removes it.
+    // A hub offers languages and never picks one. `GET /hub/languages`
     // lists them, `GET /hub/languages/{sha256}` serves one with immutable
     // caching, and `/info` carries `languages` while there is any.
     "hub.languages",
@@ -119,15 +189,33 @@ pub const CAPABILITIES: &[&str] = &[
     // joining (and optionally holds back recent joiners), plus a join-rate
     // alert that can throw it. Events hub.lockdown and raid.suspected.
     "hub.lockdown",
-    // `PUT`/`DELETE /hub/theme` take a `.wavvontheme` package (themes.md §4),
-    // `GET /hub/theme/{sha256}` serves it with immutable caching, and `/info`
-    // carries `theme { sha256, has_preview }` while one is set. Gated so a
-    // client offers the upload, and fetches a theme, only where both exist.
+    // An optional emoji per self-tag: `PATCH /admin/settings/tags` takes and
+    // returns an `emoji` map, `/info` serves `self_tag_emoji`. The tag strings
+    // and every search are unchanged.
+    "hub.tagemoji",
+    // The hub crest (hub-crest.md): `GET /crest`, `GET /crest/{pubkey}`.
+    // `GET /hub/theme/{sha256}` serves the hub's theme in use (a
+    // `.wavvontheme` package, themes.md §4) with immutable caching, and `/info`
+    // carries `theme { sha256, has_preview }` while one is in use. The routes
+    // that set a theme are `hub.themes`; this string still advertises the
+    // public read, so a client fetches a theme only where it exists.
     "hub.theme",
-    // `GET /public/widget.json`, `GET /widget`, `/admin/settings/widget`
-    // and `widget_hidden` on `/me`: an admin page offers the widget, and a
-    // member the opt-out, only where the hub honours them.
+    // `/info`'s `theme` carries `uploaded_at` (RFC 3339; when the package in
+    // use was last uploaded). Gated so a client shows the upload date only
+    // where it exists.
+    "hub.theme.uploadedat",
+    // Saved hub themes, one in use (Wavvon-server#561): `/hub/themes` (list,
+    // create), `/hub/themes/{id}` (replace, delete), `/hub/themes/{id}/use`
+    // and `/hub/themes/{id}/package`. Replaces `PUT`/`DELETE /hub/theme`.
+    "hub.themes",
+    // `widget_hidden` on `/me`: a member's opt-out of the public online
+    // widget. The hub-wide widget routes this string once named are gone
+    // (replaced by `hub.widgets`); the spelling stays because it is still
+    // what advertises the opt-out.
     "hub.widget",
+    // Saved widgets: `/admin/widgets` (list, create, `/{id}` replace and
+    // delete, `/preview`), `GET /widget/{id}` and `GET /widget/{id}.json`.
+    "hub.widgets",
     // `POST /invites` accepts `bound_pubkey`: the invite admits that identity
     // and nobody else, and redeeming it also satisfies the admission
     // challenge. A client that cannot see this string must not offer the
@@ -135,6 +223,15 @@ pub const CAPABILITIES: &[&str] = &[
     // the admin believed they had named someone, which is the one failure
     // this feature exists to prevent.
     "invites.bound",
+    // `POST /invites` takes an optional `code` the creator chooses (3–32 of
+    // a-z, 0-9, - and _, case-insensitive; 409 when taken).
+    "invites.customcode",
+    // Names on the hub-to-hub links: `GET /alliances/pending-invites` carries
+    // `member_hub_names` and `shared_channel_count` (null from an inviter
+    // that did not send them), `GET /alliances` carries `member_hub_names`,
+    // and `GET /badges` / `GET /badges/pending` carry the issuing hub's
+    // `issuer_name` / `from_hub_name`. On an older hub the fields are absent.
+    "links.names",
     // `GET /users`, `GET /conversations/{id}/messages` and `GET
     // /admin/reports` honour `limit` + a keyset `cursor`. Without this the
     // hub ignores both and returns one truncated page — a client that pages
@@ -154,9 +251,42 @@ pub const CAPABILITIES: &[&str] = &[
     // advertising only `list.cursor` would page an endpoint that ignores the
     // cursor and hand back the first page over and over.
     "list.cursor.lists",
+    // Leaving, a hub kick and a ban end membership the same way, and
+    // `GET /users/{pubkey}/profile` of a former member carries
+    // `former_member: true` with the name alone (plus `exit` for a caller who
+    // may kick or ban). On an older hub a kicked or banned member's profile
+    // was served whole, so a client shows "former member" only here.
+    "members.former",
+    // A role carries `mentionable`, set with `roles.manage`. `@Role Name`
+    // (the whole name, case-insensitive) notifies its holders who can read
+    // the channel when the role is mentionable, and any role from a sender
+    // holding `messages.mention_everyone`, which also makes `@everyone`
+    // notify every member who can read it. Inbox kinds `role` and
+    // `everyone`. Without it a client offers no role in the mention picker
+    // and no mentionable switch.
+    "mentions.roles",
     // A message may carry `masquerade { name, avatar_url }`, shown instead
     // of the sender's own, with the real sender beside it (bridges, webhooks).
     "messages.masquerade",
+    // `GET /moderation/banlist-flags` and its dismiss route: the hub raises an
+    // item when a `soft-flag` ban-list source lists someone it admits, or a
+    // member a sync newly finds listed. A client shows the list only here.
+    "moderation.banlistflags",
+    // What the Moderation settings pages show: reports carry
+    // `message_author_pubkey`, banlist flags `source_name`, ban-list sources
+    // `name` and `entry_count`, the lockdown settings `last_lockdown`, and
+    // `GET /admin/audit-log` takes `staff_only`. Role assignments, hub
+    // settings changes, invites and moderator message deletions are events
+    // (`role.assigned`, `role.unassigned`, `hub.updated`, `invite.created`,
+    // `message.deleted_by_moderator`), and a report's ban is `member.banned`.
+    // Without it a client must not show those columns, or read an empty
+    // staff log as nothing having happened.
+    "moderation.pages",
+    // `GET /notifications` lists the member's mentions and replies on this hub,
+    // read once the channel's read marker passes them, and `GET
+    // /channels/unread` carries `mention_count`. A client shows a red number
+    // on a hub tab and the Activity list only where this is present.
+    "notifications.inbox",
     // The permission catalogue is served by the hub and no longer copied into
     // each client: GET /permissions lists every id with its scope, and
     // GET /users/{pubkey}/permissions/why explains one answer. A client that
@@ -188,21 +318,41 @@ pub const CAPABILITIES: &[&str] = &[
     // Without it a client renumbers roles with one PATCH each, which can
     // half-apply, so it offers drag reordering only where this is present.
     "roles.order",
+    // `PUT /roles/order` takes `builtin-everyone` too, so a role can rank
+    // below it.
+    "roles.order.everyone",
+    // `screen_share_start` takes `audience: "room"`: the stream is listed,
+    // announced and relayed only to the sharer's voice room.
+    "screenshare.audience",
     // `/info` and `GET /hub/settings` carry `stream_limits` (max width, height,
     // fps, kbps; each absent when uncapped), `PATCH /hub` sets them, and a
     // `screen_share_start` declaring more is refused (#278). An older hub has
     // no caps to show and ignores the declared values.
     "screenshare.limits",
-    // A WebSocket opened with `?streams=on_request` receives a stream's bytes
-    // only after opening it with `stream_subscribe`, in its own voice channel
-    // too, and `stream_unsubscribe` closes it again (#276). Gated so a client
-    // asks for it only to a hub that will honour it; an older hub pushes every
-    // stream of the channel to everyone in it.
-    "screenshare.onrequest",
+    // `GET /hub/settings` carries `lobby_enabled` and `challenge_difficulty`,
+    // and each `GET /admin/recovery/pending` entry its `threshold`. Gated so a
+    // settings page shows the stored value only where the hub serves it; on an
+    // older hub an absent field would read as the default, not as unknown.
+    "settings.readback",
+    // `GET /soundboard/settings` serves the hub's maximum clip duration and
+    // byte cap, `PATCH /soundboard/settings` sets the duration (1-60 s,
+    // `voice.soundboard.manage`), and an upload is held to it. Gated so the
+    // trimmer shows "of N s maximum" only where the number is real; an older
+    // hub holds every clip to 10 s.
+    "soundboard.cliplimit",
     // Sticker packs, copies fetched from the hub that published them, and
     // `sticker_id` on a message (stickers.md). Gated so a client offers the
     // picker only where `POST /channels/{id}/stickers` exists.
     "stickers",
+    // Screen-share streams over WebRTC through the hub (screen-share-sfu.md):
+    // after `screen_share_start`, the sharer sends `stream_publish_offer` and
+    // a viewer `stream_view_offer`, answered with SDP. A client carries
+    // streams this way only here.
+    "streams.webrtc",
+    // `GET /survey/current` carries `answered`: whether the caller has
+    // answered the onboarding survey. A client prompts only when it is false;
+    // without it a client cannot tell and asks again (Wavvon-clients#745).
+    "survey.answered",
     // A member of an allied hub can join voice in a channel this hub shares
     // with that alliance: the mint route on their hub, the grant field on
     // `/auth/verify` here, and the visitor scope behind it (alliances.md).
@@ -214,11 +364,26 @@ pub const CAPABILITIES: &[&str] = &[
     // learns of a raised hand by polling, and the member granted the floor
     // never learns it, so a client offers the raise-hand flow only here.
     "voice.hands",
+    // `POST /channels/{id}/voice-kick/{pubkey}` (`voice.kick`) takes a member
+    // out of one voice room and sends them `voice_kicked`; membership is
+    // untouched. A client offers the action, and handles the message without
+    // reconnecting, only here.
+    "voice.kick",
     // `voice.screen_share` and `voice.camera` are separate grants from
     // `voice.join` (#277). A client may hide the share and camera buttons where
     // the member lacks them only on a hub that says so; an older hub gates
     // both on `voice.join` alone.
     "voice.media.permissions",
+    // `voice_self_state` is accepted and relayed as
+    // `voice_participant_self_state`, and voice rosters carry `muted` and
+    // `deafened`. A client shows a the mute icon of a participant only here: an
+    // older hub sends neither, and "absent" must not read as "unmuted".
+    "voice.mute.state",
+    // The stage is the room's: `POST`/`DELETE /channels/{id}/voice-pins/{pubkey}`
+    // (`voice.stage`), `GET /channels/{id}/voice-pins`, and `voice_pins`
+    // snapshots to the room. A client shows pins as shared only here; an older
+    // hub has no stage of its own.
+    "voice.pins",
     // `min_talk_power` gates transmitting, not joining, and the floor is
     // granted by a moderator rather than taken with `raise-hand`. Two things
     // a client may only do once it sees this string: read `may_speak` on
@@ -231,6 +396,11 @@ pub const CAPABILITIES: &[&str] = &[
     // `voice_joined`, `voice_rtc_offer` with the token is answered by
     // `voice_rtc_answer`. A client picks this transport only here.
     "voice.webrtc",
+    // `GET /info` carries `message_disclosures`: each active outgoing webhook
+    // subscribed to a message event, with the channels it covers and the host
+    // of its URL. Derived, not a setting. A client shows the card line only
+    // here: on an older hub an absent list means nothing.
+    "webhooks.disclosure",
     // Webhook deliveries (app dispatch, outgoing webhooks) carry
     // `X-Wavvon-Signature-V1` over the timestamp and the body. Advertised so a
     // program can tell a hub that never sends it from a replayed request

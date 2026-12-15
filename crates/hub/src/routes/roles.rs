@@ -17,7 +17,7 @@ pub async fn list_roles(
     _user: AuthUser,
 ) -> Result<Json<Vec<RoleResponse>>, (StatusCode, String)> {
     let roles = sqlx::query_as::<_, RoleRow>(
-        "SELECT id, name, priority, display_separately, created_at, color, icon, category_id
+        "SELECT id, name, priority, display_separately, mentionable, created_at, color, icon, category_id
          FROM roles ORDER BY priority DESC",
     )
     .fetch_all(&state.db)
@@ -33,6 +33,7 @@ pub async fn list_roles(
             permissions: perms,
             priority: role.priority,
             display_separately: role.display_separately,
+            mentionable: role.mentionable,
             created_at: role.created_at,
             color: role.color,
             icon: role.icon,
@@ -116,8 +117,8 @@ pub async fn create_role(
     let now = crate::auth::handlers::unix_timestamp();
 
     sqlx::query(
-        "INSERT INTO roles (id, name, priority, display_separately, created_at, color, icon, category_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        "INSERT INTO roles (id, name, priority, display_separately, created_at, color, icon, category_id, mentionable)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
         .bind(&id)
         .bind(&req.name)
@@ -127,6 +128,7 @@ pub async fn create_role(
         .bind(&req.color)
         .bind(&req.icon)
         .bind(&req.category_id)
+        .bind(req.mentionable)
         .execute(&state.db)
         .await
         .map_err(|e| {
@@ -146,6 +148,7 @@ pub async fn create_role(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     }
 
+    announce_roles_updated(&state);
     Ok((
         StatusCode::CREATED,
         Json(RoleResponse {
@@ -154,6 +157,7 @@ pub async fn create_role(
             permissions: req.permissions,
             priority: req.priority,
             display_separately: req.display_separately,
+            mentionable: req.mentionable,
             created_at: now,
             color: req.color,
             icon: req.icon,
@@ -174,6 +178,7 @@ pub async fn update_role(
         let only_permissions = req.name.is_none()
             && req.priority.is_none()
             && req.display_separately.is_none()
+            && req.mentionable.is_none()
             && req.color.is_none()
             && req.icon.is_none()
             && req.category_id.is_none();
@@ -264,6 +269,15 @@ pub async fn update_role(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     }
 
+    if let Some(flag) = req.mentionable {
+        sqlx::query("UPDATE roles SET mentionable = $1 WHERE id = $2")
+            .bind(flag)
+            .bind(&role_id)
+            .execute(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    }
+
     if let Some(color) = req.color {
         sqlx::query("UPDATE roles SET color = $1 WHERE id = $2")
             .bind(&color)
@@ -319,17 +333,37 @@ pub async fn update_role(
         });
     }
 
+    announce_roles_updated(&state);
     Ok(Json(RoleResponse {
         id: updated.id,
         name: updated.name,
         permissions: role_perms,
         priority: updated.priority,
         display_separately: updated.display_separately,
+        mentionable: updated.mentionable,
         created_at: updated.created_at,
         color: updated.color,
         icon: updated.icon,
         category_id: updated.category_id,
     }))
+}
+
+/// Every reference to a role first, then the role. Shared with the exit
+/// cleanup, which removes the role made for a program that leaves.
+pub(crate) async fn delete_role_rows(
+    conn: &mut sqlx::PgConnection,
+    role_id: &str,
+) -> Result<(), sqlx::Error> {
+    for sql in [
+        "UPDATE invites SET grant_role_id = NULL WHERE grant_role_id = $1",
+        "UPDATE hub_settings SET value = '' WHERE key = 'default_invite_role_id' AND value = $1",
+        "DELETE FROM user_roles WHERE role_id = $1",
+        "DELETE FROM role_permissions WHERE role_id = $1",
+        "DELETE FROM roles WHERE id = $1",
+    ] {
+        sqlx::query(sql).bind(role_id).execute(&mut *conn).await?;
+    }
+    Ok(())
 }
 
 pub async fn delete_role(
@@ -359,21 +393,10 @@ pub async fn delete_role(
     let db_err = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
     let holders = state.role_holders(&role_id).await;
     let mut tx = state.db.begin().await.map_err(db_err)?;
-    for sql in [
-        "UPDATE invites SET grant_role_id = NULL WHERE grant_role_id = $1",
-        "UPDATE hub_settings SET value = '' WHERE key = 'default_invite_role_id' AND value = $1",
-        "DELETE FROM user_roles WHERE role_id = $1",
-        "DELETE FROM role_permissions WHERE role_id = $1",
-        "DELETE FROM roles WHERE id = $1",
-    ] {
-        sqlx::query(sql)
-            .bind(&role_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-    }
+    delete_role_rows(&mut tx, &role_id).await.map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
     state.recheck_access_of(holders).await;
+    announce_roles_updated(&state);
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -401,7 +424,7 @@ pub async fn assign_role(
     perms.require_can_grant(carried.iter().map(String::as_str))?;
 
     let now = crate::auth::handlers::unix_timestamp();
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO user_roles (user_public_key, role_id, assigned_at) VALUES ($1, $2, $3)
          ON CONFLICT (user_public_key, role_id) DO NOTHING",
     )
@@ -411,6 +434,19 @@ pub async fn assign_role(
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+    if inserted.rows_affected() > 0 {
+        announce_roles_updated(&state);
+        crate::apps::events::publish_hub_event(
+            &state,
+            "role.assigned",
+            Some(&user.public_key),
+            Some(&public_key),
+            None,
+            serde_json::json!({ "role_id": role_id, "role_name": role.name }),
+        )
+        .await;
+    }
 
     Ok(StatusCode::OK)
 }
@@ -467,7 +503,7 @@ pub async fn remove_role(
         }
     }
 
-    sqlx::query("DELETE FROM user_roles WHERE user_public_key = $1 AND role_id = $2")
+    let removed = sqlx::query("DELETE FROM user_roles WHERE user_public_key = $1 AND role_id = $2")
         .bind(&public_key)
         .bind(&role_id)
         .execute(&state.db)
@@ -475,6 +511,19 @@ pub async fn remove_role(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     // Access narrowed: the open socket has to compute it again.
     state.close_sessions_of(&public_key).await;
+
+    if removed.rows_affected() > 0 {
+        announce_roles_updated(&state);
+        crate::apps::events::publish_hub_event(
+            &state,
+            "role.unassigned",
+            Some(&user.public_key),
+            Some(&public_key),
+            None,
+            serde_json::json!({ "role_id": role_id, "role_name": role.name }),
+        )
+        .await;
+    }
 
     Ok(StatusCode::OK)
 }
@@ -536,13 +585,19 @@ pub async fn reorder_roles(
         .begin()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    // `everyone` moves like any other role (`roles.order.everyone`), so a
+    // role can sit below it. A request that leaves it out, as a client from
+    // before that capability does, keeps it where it is.
+    let with_everyone = req.role_ids.iter().any(|id| id == "builtin-everyone");
     let movable: Vec<(String, i64)> = sqlx::query_as(
         "SELECT id, priority FROM roles
-         WHERE priority < $1 AND id NOT IN ('builtin-owner', 'builtin-everyone')
+         WHERE priority < $1 AND id <> 'builtin-owner'
+           AND ($2 OR id <> 'builtin-everyone')
          ORDER BY priority DESC
          FOR UPDATE",
     )
     .bind(perms.max_priority)
+    .bind(with_everyone)
     .fetch_all(&mut *tx)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -569,8 +624,23 @@ pub async fn reorder_roles(
     tx.commit()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    announce_roles_updated(&state);
 
     list_roles(State(state), user).await
+}
+
+/// Tells every connected client that roles changed (the list, or who holds
+/// one), so a member's own roles and the composer's `@role` list do not wait
+/// for a reload.
+pub(crate) fn announce_roles_updated(state: &AppState) {
+    let json: Arc<str> = Arc::from(
+        serde_json::to_string(&crate::routes::chat_models::WsServerMessage::RolesUpdated)
+            .unwrap()
+            .as_str(),
+    );
+    let _ = state
+        .chat_tx
+        .send((crate::routes::chat_models::ChatEvent::RolesUpdated, json));
 }
 
 /// The priorities `roles` already hold (highest first), nudged down where two
@@ -601,7 +671,7 @@ fn require_not_builtin(role_id: &str) -> Result<(), (StatusCode, String)> {
 
 async fn get_role(db: &sqlx::PgPool, role_id: &str) -> Result<RoleRow, (StatusCode, String)> {
     sqlx::query_as::<_, RoleRow>(
-        "SELECT id, name, priority, display_separately, created_at, color, icon, category_id
+        "SELECT id, name, priority, display_separately, mentionable, created_at, color, icon, category_id
          FROM roles WHERE id = $1",
     )
     .bind(role_id)
@@ -627,7 +697,7 @@ async fn fetch_user_roles_response(
     public_key: &str,
 ) -> Result<Vec<RoleResponse>, (StatusCode, String)> {
     let roles = sqlx::query_as::<_, RoleRow>(
-        "SELECT r.id, r.name, r.priority, r.display_separately, r.created_at,
+        "SELECT r.id, r.name, r.priority, r.display_separately, r.mentionable, r.created_at,
                 r.color, r.icon, r.category_id
          FROM roles r
          INNER JOIN member_roles ur ON r.id = ur.role_id
@@ -648,6 +718,7 @@ async fn fetch_user_roles_response(
             permissions: perms,
             priority: role.priority,
             display_separately: role.display_separately,
+            mentionable: role.mentionable,
             created_at: role.created_at,
             color: role.color,
             icon: role.icon,
@@ -663,6 +734,7 @@ struct RoleRow {
     name: String,
     priority: i64,
     display_separately: bool,
+    mentionable: bool,
     created_at: i64,
     color: Option<String>,
     icon: Option<String>,

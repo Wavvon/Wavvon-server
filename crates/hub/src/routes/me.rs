@@ -41,6 +41,8 @@ pub fn parse_favorite_hubs(raw: &Option<String>) -> Vec<FavoriteHub> {
 }
 
 /// Validate a favorite-hubs list against the PATCH /me limits.
+const HIDDEN_BADGES_MAX: usize = 200;
+
 fn validate_favorite_hubs(hubs: &[FavoriteHub]) -> Result<(), (StatusCode, String)> {
     if hubs.len() > FAVORITE_HUBS_MAX {
         return Err((
@@ -189,6 +191,7 @@ pub async fn me(
     let roles = fetch_user_roles(&state.db, &user.public_key).await?;
 
     let (findable_by_allies, widget_hidden) = is_findable(&state.db, &user.public_key).await?;
+    let hidden_badges = fetch_hidden_badges(&state.db, &user.public_key).await?;
     Ok(Json(MeResponse {
         public_key: user.public_key,
         display_name,
@@ -207,7 +210,24 @@ pub async fn me(
         roles,
         birthday,
         name_color,
+        hidden_badges,
     }))
+}
+
+pub async fn fetch_hidden_badges(
+    db: &sqlx::PgPool,
+    pk: &str,
+) -> Result<Vec<String>, (StatusCode, String)> {
+    let raw: Option<Option<String>> =
+        sqlx::query_scalar("SELECT hidden_badges FROM users WHERE public_key = $1")
+            .bind(pk)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    Ok(raw
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default())
 }
 
 /// Update a single nullable text profile column with the shared "absent =
@@ -257,6 +277,9 @@ pub async fn update_me(
     }
     if let Some(ref avatar) = req.avatar {
         update_text_field(&state.db, pk, "avatar", avatar, usize::MAX, "avatar").await?;
+    }
+    if let Some(ref url) = req.crest_hub_url {
+        crate::routes::crest::set_worn(&state, pk, url).await?;
     }
     if let Some(ref bio) = req.bio {
         update_text_field(&state.db, pk, "bio", bio, BIO_MAX, "bio").await?;
@@ -344,6 +367,36 @@ pub async fn update_me(
             })?)
         };
         sqlx::query("UPDATE users SET favorite_hubs = $1 WHERE public_key = $2")
+            .bind(stored)
+            .bind(pk)
+            .execute(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    }
+    if let Some(ref ids) = req.hidden_badges {
+        if ids.len() > HIDDEN_BADGES_MAX || ids.iter().any(|i| i.is_empty() || i.len() > 128) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("hidden_badges must be {HIDDEN_BADGES_MAX} non-empty ids or fewer"),
+            ));
+        }
+        let mut unique: Vec<&String> = Vec::new();
+        for id in ids {
+            if !unique.contains(&id) {
+                unique.push(id);
+            }
+        }
+        let stored = if unique.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&unique).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("serialize error: {e}"),
+                )
+            })?)
+        };
+        sqlx::query("UPDATE users SET hidden_badges = $1 WHERE public_key = $2")
             .bind(stored)
             .bind(pk)
             .execute(&state.db)
@@ -451,6 +504,7 @@ pub async fn update_me(
     ));
 
     let (findable_by_allies, widget_hidden) = is_findable(&state.db, &user.public_key).await?;
+    let hidden_badges = fetch_hidden_badges(&state.db, pk).await?;
     Ok(Json(MeResponse {
         public_key: user.public_key,
         display_name,
@@ -469,6 +523,7 @@ pub async fn update_me(
         roles,
         birthday,
         name_color,
+        hidden_badges,
     }))
 }
 
@@ -483,7 +538,7 @@ async fn fetch_user_roles(
     public_key: &str,
 ) -> Result<Vec<RoleResponse>, (StatusCode, String)> {
     let roles = sqlx::query_as::<_, RoleRow>(
-        "SELECT r.id, r.name, r.priority, r.display_separately, r.created_at,
+        "SELECT r.id, r.name, r.priority, r.display_separately, r.mentionable, r.created_at,
                 r.color, r.icon, r.category_id
          FROM roles r
          INNER JOIN member_roles ur ON r.id = ur.role_id
@@ -510,6 +565,7 @@ async fn fetch_user_roles(
             permissions: perms,
             priority: role.priority,
             display_separately: role.display_separately,
+            mentionable: role.mentionable,
             created_at: role.created_at,
             color: role.color,
             icon: role.icon,
@@ -541,6 +597,9 @@ pub struct MeResponse {
     pub favorite_hubs: Vec<FavoriteHub>,
     #[serde(default)]
     pub show_hubs: bool,
+    /// Ids of badges hidden from other members on this card.
+    #[serde(default)]
+    pub hidden_badges: Vec<String>,
     /// Listed to allied hubs' members (alliance-member-discovery.md). Off by default.
     #[serde(default)]
     pub findable_by_allies: bool,
@@ -570,6 +629,10 @@ fn default_approval_status() -> String {
 pub struct UpdateMeRequest {
     #[serde(default)]
     pub display_name: Option<String>,
+    /// The hub whose crest this member wears here (hub-crest.md); empty
+    /// to wear none.
+    #[serde(default)]
+    pub crest_hub_url: Option<String>,
     #[serde(default)]
     pub avatar: Option<String>,
     #[serde(default)]
@@ -588,6 +651,9 @@ pub struct UpdateMeRequest {
     pub favorite_hubs: Option<Vec<FavoriteHub>>,
     #[serde(default)]
     pub show_hubs: Option<bool>,
+    /// Full replacement of the hidden-badge ids; `[]` unhides all.
+    #[serde(default)]
+    pub hidden_badges: Option<Vec<String>>,
     #[serde(default)]
     pub findable_by_allies: Option<bool>,
     #[serde(default)]
@@ -609,6 +675,7 @@ struct RoleRow {
     name: String,
     priority: i64,
     display_separately: bool,
+    mentionable: bool,
     created_at: i64,
     color: Option<String>,
     icon: Option<String>,
@@ -617,22 +684,13 @@ struct RoleRow {
 
 /// Leave this hub: `DELETE /me`.
 ///
-/// Removes what the hub was holding on this person's behalf — their profile
-/// and their membership — and nothing else. The `users` row itself stays as a
-/// bare pubkey, because twenty-two tables have a foreign key to it, including
-/// `bans`, `mutes` and `message_reports`: a departure that erased the ban on
-/// the departing person would not be a feature. Messages, reactions and RSVPs
-/// are the community's record and are untouched; the author simply becomes a
-/// pubkey with no name (decisions.md, "Leaving a hub clears the profile and
-/// the membership, and keeps the pubkey as an anchor").
+/// The same cleanup as a hub kick or a ban (`moderation::exit`): the name and
+/// what the person wrote stay, everything else the hub held for them goes.
+/// Self only; removing someone else is moderation's job.
 ///
-/// Self only. Removing *someone else* is moderation's job and means something
-/// different.
-///
-/// Note that clearing `is_member` (in the same transaction that drops the
-/// roles) re-arms the invite gate, so on an invite-only hub this makes the return that is
-/// free today require a new invite. That is intended, and the client says so
-/// before asking.
+/// Clearing `is_member` re-arms the invite gate, so on an invite-only hub a
+/// return needs a new invite. That is intended, and the client says so before
+/// asking.
 pub async fn leave_hub(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
@@ -657,38 +715,13 @@ pub async fn leave_hub(
         ));
     }
 
-    let mut tx = state.db.begin().await.map_err(db_err)?;
-
-    sqlx::query(
-        "UPDATE users SET
-            display_name = NULL, avatar = NULL, bio = NULL, pronouns = NULL,
-            interests = NULL, status_message = NULL, activities = NULL,
-            accent_color = NULL, cover = NULL, favorite_hubs = NULL,
-            show_hubs = NULL, findable_by_allies = FALSE, widget_hidden = FALSE, birthday = NULL, name_color = NULL,
-            presence_status = NULL, presence_custom = NULL,
-            approval_status = 'left',
-            is_member = FALSE
-         WHERE public_key = $1",
+    crate::routes::moderation::exit::end_membership(
+        &state,
+        pk,
+        crate::routes::moderation::exit::Exit::Left,
+        Some(pk),
     )
-    .bind(pk)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
-
-    sqlx::query("DELETE FROM user_roles WHERE user_public_key = $1")
-        .bind(pk)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-
-    sqlx::query("DELETE FROM sessions WHERE public_key = $1")
-        .bind(pk)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-
-    tx.commit().await.map_err(db_err)?;
-    state.close_sessions_of(pk).await;
+    .await?;
 
     crate::apps::events::publish_hub_event(
         &state,

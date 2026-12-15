@@ -127,10 +127,9 @@ pub fn verify_token(farm_pubkey_hex: &str, token_str: &str) -> Result<FarmTokenP
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
 
     fn make_keypair() -> SigningKey {
-        SigningKey::generate(&mut OsRng)
+        wavvon_identity::random_signing_key()
     }
 
     fn sample_payload(keypair: &SigningKey) -> FarmTokenPayload {

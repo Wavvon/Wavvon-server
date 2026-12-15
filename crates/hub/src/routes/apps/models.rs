@@ -10,6 +10,10 @@ use crate::routes::app_models::{AppCommandDef, AppSubscription};
 pub struct AuditLogQuery {
     pub event_type: Option<String>,
     pub actor: Option<String>,
+    /// Only what administrators and moderators did:
+    /// [`crate::apps::events::STAFF_EVENT_TYPES`].
+    #[serde(default)]
+    pub staff_only: bool,
     pub since: Option<i64>,
     pub until: Option<i64>,
     /// The `seq` of the last entry already shown: the page holds older ones.
@@ -26,6 +30,10 @@ pub struct AuditLogEntry {
     pub target_pubkey: Option<String>,
     pub channel_id: Option<String>,
     pub payload: serde_json::Value,
+    /// The allied hub a visitor acted from, for entries by someone who holds no
+    /// account on this hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_hub_pubkey: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -106,6 +114,7 @@ pub struct AppMeResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub homepage_url: Option<String>,
     pub commands: Vec<AppCommandDef>,
+    pub needs: Vec<super::needs::NeedStatus>,
 }
 
 #[derive(Deserialize)]

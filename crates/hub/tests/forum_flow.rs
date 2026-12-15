@@ -1016,7 +1016,10 @@ struct ForumAllianceSetup {
     client: reqwest::Client,
 }
 
-async fn setup_forum_alliance(forum_remote_write: Option<&str>) -> ForumAllianceSetup {
+/// `policy` names what the owning hub lets allies do in the forum, as the
+/// grants of the alliance's base role: `none` (nothing written),
+/// `replies_only` (what sharing gives by default) or `posts_and_replies`.
+async fn setup_forum_alliance(policy: Option<&str>) -> ForumAllianceSetup {
     let (hub_a_url, hub_a_state, hub_a_guard) = start_hub("hub-a").await;
     let (hub_b_url, hub_b_state, hub_b_guard) = start_hub("hub-b").await;
     let client = reqwest::Client::new();
@@ -1072,18 +1075,38 @@ async fn setup_forum_alliance(forum_remote_write: Option<&str>) -> ForumAlliance
         .await
         .unwrap();
 
-    let mut share_body = json!({ "channel_id": channel.id });
-    if let Some(policy) = forum_remote_write {
-        share_body["forum_remote_write"] = json!(policy);
-    }
     let resp = client
         .post(format!("{hub_b_url}/alliances/{}/channels", alliance.id))
         .bearer_auth(&token_b)
-        .json(&share_body)
+        .json(&json!({ "channel_id": channel.id }))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
+    let grants = match policy {
+        Some("none") => Some(json!({
+            "allow": ["messages.read"],
+            "deny": ["messages.send", "forum.posts.create"],
+        })),
+        Some("posts_and_replies") => Some(json!({
+            "allow": ["messages.read", "messages.send", "forum.posts.create"],
+            "deny": [],
+        })),
+        _ => None,
+    };
+    if let Some(grants) = grants {
+        let resp = client
+            .put(format!(
+                "{hub_b_url}/channels/{}/permissions/alleati-{}",
+                channel.id, alliance.id
+            ))
+            .bearer_auth(&token_b)
+            .json(&grants)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
+    }
 
     let post: PostDetail = client
         .post(format!("{hub_b_url}/channels/{}/posts", channel.id))
@@ -1178,7 +1201,156 @@ async fn alliance_forum_proxied_reply_carries_author_hub() {
     );
 }
 
-/// `forum_remote_write = "none"` rejects every federated write, including
+/// A member of the allied hub has no `users` row on the owning hub, and their
+/// reactions must still land there (#570: it was a foreign-key 500). They can
+/// also take a post reaction back and react to a reply (#565), and no other
+/// hub can remove what they placed.
+#[tokio::test]
+async fn alliance_forum_visitor_reactions_round_trip_on_owning_hub() {
+    let s = setup_forum_alliance(None).await;
+    let proxy = format!(
+        "{}/alliances/{}/channels/{}/posts/{}",
+        s.hub_a_url, s.alliance_id, s.channel_id, s.post_id
+    );
+    let detail = || async {
+        s.client
+            .get(format!(
+                "{}/channels/{}/posts/{}",
+                s.hub_b_url, s.channel_id, s.post_id
+            ))
+            .bearer_auth(&s.token_b)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+
+    let reply: Value = s
+        .client
+        .post(format!("{proxy}/replies"))
+        .bearer_auth(&s.token_a)
+        .json(&json!({ "body": "a reply to react to" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reply_id = reply["id"].as_str().unwrap().to_string();
+
+    for url in [
+        format!("{proxy}/reactions"),
+        format!("{proxy}/replies/{reply_id}/reactions"),
+    ] {
+        let resp = s
+            .client
+            .post(url)
+            .bearer_auth(&s.token_a)
+            .json(&json!({ "emoji": "👍" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+    }
+    let d = detail().await;
+    assert_eq!(d["reactions"][0]["emoji"].as_str(), Some("👍"), "{d}");
+    assert_eq!(d["reactions"][0]["count"].as_i64(), Some(1), "{d}");
+    assert_eq!(
+        d["replies"][0]["reactions"][0]["count"].as_i64(),
+        Some(1),
+        "{d}"
+    );
+
+    // Read back through the proxy, they are the visitor's own (#589): the
+    // owning hub answers `me` for the member hub A names, not for hub A.
+    let seen: Value = s
+        .client
+        .get(&proxy)
+        .bearer_auth(&s.token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(seen["reactions"][0]["me"].as_bool(), Some(true), "{seen}");
+    assert_eq!(
+        seen["replies"][0]["reactions"][0]["me"].as_bool(),
+        Some(true),
+        "{seen}"
+    );
+    let listed: Value = s
+        .client
+        .get(format!(
+            "{}/alliances/{}/channels/{}/posts",
+            s.hub_a_url, s.alliance_id, s.channel_id
+        ))
+        .bearer_auth(&s.token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        listed[0]["reactions"][0]["me"].as_bool(),
+        Some(true),
+        "{listed}"
+    );
+
+    // A hub outside the alliance cannot take them back.
+    let visitor = reply["author_pubkey"].as_str().unwrap().to_string();
+    let stranger = FederationClient::new();
+    let stranger_token = stranger
+        .authenticate(&s.hub_b_url, &Identity::generate())
+        .await
+        .unwrap();
+    let resp = stranger
+        .forum_reaction(
+            &s.hub_b_url,
+            &stranger_token,
+            &wavvon_hub::federation::client::Vouch {
+                alliance_id: &s.alliance_id,
+                roles: &[],
+                member: &visitor,
+            },
+            &s.channel_id,
+            &s.post_id,
+            None,
+            &visitor,
+            "👍",
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!resp.status().is_success(), "{}", resp.status());
+    assert_eq!(detail().await["reactions"][0]["count"].as_i64(), Some(1));
+
+    for url in [
+        format!("{proxy}/reactions/👍"),
+        format!("{proxy}/replies/{reply_id}/reactions/👍"),
+    ] {
+        let resp = s
+            .client
+            .delete(url)
+            .bearer_auth(&s.token_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 204, "{}", resp.text().await.unwrap());
+    }
+    let d = detail().await;
+    assert_eq!(d["reactions"].as_array().map(Vec::len), Some(0), "{d}");
+    assert_eq!(
+        d["replies"][0]["reactions"].as_array().map(Vec::len),
+        Some(0),
+        "{d}"
+    );
+}
+
+/// An alliance that may not write rejects every federated write, including
 /// replies.
 #[tokio::test]
 async fn alliance_forum_proxied_write_rejected_under_none_policy() {
@@ -1195,20 +1367,17 @@ async fn alliance_forum_proxied_write_rejected_under_none_policy() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 502, "{}", resp.text().await.unwrap());
-    // The requester's proxy surfaces the owning hub's 403 wrapped as a
-    // gateway error (`create_forum_reply` bubbles the HTTP status through
-    // `anyhow`, same shape as the other federation-client methods) --
-    // the underlying rejection reason is still visible in the body text.
+    // The owning hub's refusal reaches the requester as it was.
+    assert_eq!(resp.status(), 403, "{}", resp.text().await.unwrap());
     let body = resp.text().await.unwrap();
     assert!(
-        body.contains("forum_remote_write_disabled") || body.contains("403"),
-        "expected a forum_remote_write rejection, got: {body}"
+        body.contains("messages.send"),
+        "expected a missing-permission refusal, got: {body}"
     );
 }
 
-/// `forum_remote_write = "replies_only"` (the default) accepts a federated
-/// reply but rejects a federated post.
+/// What sharing grants by default accepts a federated reply but rejects a
+/// federated post.
 #[tokio::test]
 async fn alliance_forum_replies_only_allows_replies_blocks_posts() {
     let s = setup_forum_alliance(Some("replies_only")).await;
@@ -1237,15 +1406,15 @@ async fn alliance_forum_replies_only_allows_replies_blocks_posts() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 502, "{}", resp.text().await.unwrap());
+    assert_eq!(resp.status(), 403, "{}", resp.text().await.unwrap());
     let body = resp.text().await.unwrap();
     assert!(
-        body.contains("forum_remote_write_posts_disabled") || body.contains("403"),
-        "expected posts to be rejected under replies_only, got: {body}"
+        body.contains("forum.posts.create"),
+        "expected posts to be rejected without forum.posts.create, got: {body}"
     );
 }
 
-/// `forum_remote_write = "posts_and_replies"` accepts a federated post too.
+/// Granting `forum.posts.create` to the alliance accepts a federated post too.
 #[tokio::test]
 async fn alliance_forum_posts_and_replies_allows_posts() {
     let s = setup_forum_alliance(Some("posts_and_replies")).await;
@@ -1298,9 +1467,9 @@ async fn alliance_forum_proxied_write_rate_limited() {
             .unwrap();
         last_status = resp.status().as_u16();
     }
-    // The 31st call trips the limiter on the owning hub; the requester's
-    // proxy surfaces that as a gateway error same as any other rejection.
-    assert_eq!(last_status, 502);
+    // The 31st call trips the limiter on the owning hub, and the requester
+    // is told so.
+    assert_eq!(last_status, 429);
 }
 
 // ── Federation origin-hub retraction (forum.md section 9, phase 3) ─────────
@@ -1419,7 +1588,7 @@ async fn alliance_forum_retraction_rejects_different_user_same_hub() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 502, "{}", resp.text().await.unwrap());
+    assert_eq!(resp.status(), 403, "{}", resp.text().await.unwrap());
     let body = resp.text().await.unwrap();
     assert!(
         body.contains("not_your_content") || body.contains("403"),
@@ -1489,8 +1658,12 @@ async fn alliance_forum_retraction_rejects_wrong_origin_hub() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 403, "{}", resp.text().await.unwrap());
-    assert!(resp.text().await.unwrap().contains("not_your_content"));
+    assert_eq!(resp.status(), 403);
+    assert!(resp
+        .text()
+        .await
+        .unwrap()
+        .contains("channel_not_shared_with_caller"));
 
     // Untouched on the owning hub.
     let detail: PostDetail = s
@@ -1591,13 +1764,20 @@ async fn a_peer_cannot_react_as_a_member_of_the_owning_hub() {
         .await
         .unwrap();
     let resp = fed
-        .add_forum_post_reaction(
+        .forum_reaction(
             &s.hub_b_url,
             &token,
+            &wavvon_hub::federation::client::Vouch {
+                alliance_id: &s.alliance_id,
+                roles: &[],
+                member: &local_member,
+            },
             &s.channel_id,
             &s.post_id,
+            None,
             &local_member,
             "👍",
+            true,
         )
         .await
         .unwrap();

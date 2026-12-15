@@ -34,6 +34,19 @@ pub struct AppMeta {
     /// (`AppResponse.game`) -- this one lives on the profile, not a message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game: Option<GameLaunchCard>,
+    /// Permissions the program says it needs. A declaration only: nothing is
+    /// granted from it. Absent leaves the stored list as it is; an empty list
+    /// clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs: Option<Vec<AppNeed>>,
+}
+
+/// One permission a program needs, optionally in one channel.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AppNeed {
+    pub permission: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

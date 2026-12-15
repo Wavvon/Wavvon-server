@@ -126,9 +126,25 @@ pub fn create_router_full(
     let join_index_html = web_client.as_ref().map(|c| c.index_html.clone());
 
     // Rate-limited auth sub-router (strict, because anyone can hit these).
+    // `/join/{code}` answers "is this a live invite" to anyone, and an admin
+    // can choose a short code, so a guess costs what a sign-in costs (#471).
     let auth_routes = Router::new()
         .route("/auth/challenge", post(auth::handlers::challenge))
         .route("/auth/verify", post(auth::handlers::verify))
+        .route(
+            "/join/{code}",
+            get(
+                move |state: axum::extract::State<Arc<AppState>>,
+                      path: axum::extract::Path<String>,
+                      headers: axum::http::HeaderMap| {
+                    let index = join_index_html.clone();
+                    async move {
+                        routes::invites::get_join_page_or_info(state, path, headers, index).await
+                    }
+                },
+            )
+            .post(routes::invites::join_with_invite),
+        )
         .layer(from_fn(move |req, next| {
             let l = auth_limiter.clone();
             async move { rate_limit::enforce(l, req, next).await }
@@ -174,8 +190,7 @@ pub fn create_router_full(
 
     let widget_limiter = RateLimiter::new(Config::WIDGET, trusted_proxy);
     let widget_routes = Router::new()
-        .route("/public/widget.json", get(routes::widget::widget_json))
-        .route("/widget", get(routes::widget::widget_page))
+        .route("/widget/{id}", get(routes::widget::widget_public))
         .layer(from_fn(move |req, next| {
             let l = widget_limiter.clone();
             async move { rate_limit::enforce(l, req, next).await }
@@ -215,10 +230,24 @@ pub fn create_router_full(
                 .delete(routes::hub_icons::delete_icon),
         )
         .route(
-            "/hub/theme",
-            axum::routing::put(routes::hub_theme::put_theme)
+            "/hub/themes",
+            get(routes::hub_theme::list_themes)
+                .post(routes::hub_theme::create_theme)
+                .layer(DefaultBodyLimit::max(routes::hub_theme::BODY_LIMIT)),
+        )
+        .route(
+            "/hub/themes/{id}",
+            axum::routing::put(routes::hub_theme::replace_theme)
                 .delete(routes::hub_theme::delete_theme)
                 .layer(DefaultBodyLimit::max(routes::hub_theme::BODY_LIMIT)),
+        )
+        .route(
+            "/hub/themes/{id}/use",
+            axum::routing::put(routes::hub_theme::use_theme),
+        )
+        .route(
+            "/hub/themes/{id}/package",
+            get(routes::hub_theme::get_package),
         )
         .route("/hub/theme/{sha256}", get(routes::hub_theme::get_theme))
         .route(
@@ -226,10 +255,6 @@ pub fn create_router_full(
             get(routes::hub_languages::list_languages)
                 .put(routes::hub_languages::put_language)
                 .layer(DefaultBodyLimit::max(routes::hub_languages::BODY_LIMIT)),
-        )
-        .route(
-            "/hub/languages/default",
-            axum::routing::put(routes::hub_languages::put_default),
         )
         .route(
             "/hub/languages/{sha256}",
@@ -240,20 +265,20 @@ pub fn create_router_full(
             get(routes::hub_theme::get_theme_preview),
         )
         .route(
-            "/admin/settings/pow",
-            get(routes::hub::get_pow_settings).patch(routes::hub::patch_pow_settings),
-        )
-        .route(
             "/admin/settings/lockdown",
             get(routes::lockdown::get_lockdown).put(routes::lockdown::put_lockdown),
         )
         .route(
-            "/admin/settings/widget",
-            get(routes::widget::get_widget_settings).put(routes::widget::put_widget_settings),
+            "/admin/widgets",
+            get(routes::widget::list_widgets).post(routes::widget::create_widget),
         )
         .route(
-            "/admin/settings/moderation",
-            get(routes::hub::get_moderation_settings).patch(routes::hub::patch_moderation_settings),
+            "/admin/widgets/preview",
+            post(routes::widget::preview_widget),
+        )
+        .route(
+            "/admin/widgets/{id}",
+            axum::routing::put(routes::widget::update_widget).delete(routes::widget::delete_widget),
         )
         // ---- ME1: Federated ban list admin routes ----
         .route(
@@ -269,6 +294,16 @@ pub fn create_router_full(
         .route(
             "/moderation/history/{pubkey}",
             get(routes::banlist::user_history),
+        )
+        // Soft-flag matches, raised by the hub rather than asked one member at
+        // a time.
+        .route(
+            "/moderation/banlist-flags",
+            get(routes::banlist::list_flags),
+        )
+        .route(
+            "/moderation/banlist-flags/{id}/dismiss",
+            post(routes::banlist::dismiss_flag),
         )
         .route(
             "/admin/banlist/overrides",
@@ -364,6 +399,15 @@ pub fn create_router_full(
         .route("/admin/audit-log", get(routes::apps::admin_audit_log))
         // ---- Apps: the hub-wide listing, then self-service registration ----
         .route("/apps", get(routes::apps::list_apps))
+        .route("/admin/apps", get(routes::apps::admin_list_apps))
+        .route(
+            "/admin/apps/{pubkey}/needs/grant",
+            post(routes::apps::grant_need),
+        )
+        .route(
+            "/admin/apps/{pubkey}/needs/grant-all",
+            post(routes::apps::grant_all_needs),
+        )
         .route("/me/app", get(routes::apps::get_my_app))
         .route("/me/app/profile", put(routes::apps::put_my_app_profile))
         .route("/me/app/commands", put(routes::apps::put_my_app_commands))
@@ -373,16 +417,8 @@ pub fn create_router_full(
         )
         // ---- Event polling transport, for a client with no WebSocket ----
         .route("/me/events", get(routes::apps::poll_events))
-        // ---- Voice and screenshare over HTTP, same reason ----
+        // ---- Voice over HTTP, same reason ----
         .route("/voice/leave", delete(routes::apps::voice::voice_leave))
-        .route(
-            "/screenshare/start",
-            post(routes::apps::screenshare::screenshare_start),
-        )
-        .route(
-            "/screenshare/stop",
-            delete(routes::apps::screenshare::screenshare_stop),
-        )
         // ---- Incoming webhooks ----
         .route(
             "/admin/webhooks",
@@ -444,23 +480,7 @@ pub fn create_router_full(
             "/conversations/{conversation_id}/messages",
             get(routes::dms::list_dm_messages),
         )
-        .route(
-            "/conversations/{conversation_id}/sender-keys",
-            get(routes::dms::get_sender_keys).put(routes::dms::push_sender_keys),
-        )
-        .route(
-            "/conversations/{conversation_id}/members",
-            post(routes::dms::add_conversation_member),
-        )
-        .route(
-            "/conversations/{conversation_id}/members/{pubkey}",
-            delete(routes::dms::remove_conversation_member),
-        )
         .route("/federation/dm", post(routes::dms::receive_federated_dm))
-        .route(
-            "/federation/dm-member-change",
-            post(routes::dms::receive_member_change),
-        )
         .route(
             "/federation/badge-revocations",
             get(routes::badges::federation_badge_revocations),
@@ -533,30 +553,24 @@ pub fn create_router_full(
             "/invites/{code}",
             axum::routing::delete(routes::invites::revoke_invite),
         )
-        // ---- Join links (Feature 5) ----
-        .route(
-            "/join/{code}",
-            get(
-                move |state: axum::extract::State<Arc<AppState>>,
-                      path: axum::extract::Path<String>,
-                      headers: axum::http::HeaderMap| {
-                    let index = join_index_html.clone();
-                    async move {
-                        routes::invites::get_join_page_or_info(state, path, headers, index).await
-                    }
-                },
-            )
-            .post(routes::invites::join_with_invite),
-        )
         // ---- Unread counts (Feature 2) ----
         // Must be registered before /channels/{channel_id} to avoid "unread" being matched as a path param.
         .route("/channels/unread", get(routes::channels::get_unread_counts))
+        .route(
+            "/notifications",
+            get(routes::notifications::list_notifications),
+        )
         // ---- Web Push (push.rs) ----
         .route("/push/vapid-key", get(routes::push::get_vapid_key))
         .route(
             "/push/subscriptions",
             axum::routing::put(routes::push::put_subscription)
                 .delete(routes::push::delete_subscription),
+        )
+        .route(
+            "/channels/{channel_id}/visibility",
+            put(routes::channel_visibility::set_visibility)
+                .delete(routes::channel_visibility::reset_visibility),
         )
         .route(
             "/channels/{channel_id}/read",
@@ -630,6 +644,18 @@ pub fn create_router_full(
             post(routes::moderation::grant_talk),
         )
         .route(
+            "/channels/{channel_id}/voice-pins",
+            get(routes::moderation::list_voice_pins),
+        )
+        .route(
+            "/channels/{channel_id}/voice-pins/{pubkey}",
+            post(routes::moderation::pin_voice).delete(routes::moderation::unpin_voice),
+        )
+        .route(
+            "/channels/{channel_id}/voice-kick/{pubkey}",
+            post(routes::moderation::voice_kick),
+        )
+        .route(
             "/alliances",
             get(routes::alliances::list_alliances).post(routes::alliances::create_alliance),
         )
@@ -695,6 +721,30 @@ pub fn create_router_full(
             post(routes::alliances::mint_voice_grant),
         )
         .route(
+            "/alliances/{alliance_id}/roles",
+            get(routes::alliances::list_alliance_roles)
+                .post(routes::alliances::create_alliance_role),
+        )
+        .route(
+            "/alliances/{alliance_id}/roles/{role_id}",
+            axum::routing::put(routes::alliances::update_alliance_role)
+                .delete(routes::alliances::delete_alliance_role),
+        )
+        .route(
+            "/alliances/{alliance_id}/roles/{role_id}/holders",
+            get(routes::alliances::list_role_holders),
+        )
+        .route(
+            "/alliances/{alliance_id}/roles/{role_id}/holders/{pubkey}",
+            axum::routing::put(routes::alliances::add_role_holder)
+                .delete(routes::alliances::remove_role_holder),
+        )
+        .route(
+            "/federation/alliance-roles",
+            get(routes::alliances::serve_alliance_roles)
+                .post(routes::alliances::receive_alliance_roles),
+        )
+        .route(
             "/alliances/{alliance_id}/channels/{channel_id}",
             axum::routing::delete(routes::alliances::unshare_channel),
         )
@@ -702,6 +752,10 @@ pub fn create_router_full(
             "/alliances/{alliance_id}/channels/{channel_id}/messages",
             get(routes::alliances::get_alliance_channel_messages)
                 .post(routes::alliances::post_alliance_channel_message),
+        )
+        .route(
+            "/alliances/{alliance_id}/channels/{channel_id}/messages/{message_id}",
+            axum::routing::delete(routes::alliances::delete_alliance_message),
         )
         .route(
             "/alliances/{alliance_id}/channels/{channel_id}/posts",
@@ -726,6 +780,18 @@ pub fn create_router_full(
             post(routes::alliances::react_alliance_forum),
         )
         .route(
+            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/reactions/{emoji}",
+            delete(routes::alliances::unreact_alliance_forum),
+        )
+        .route(
+            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/replies/{reply_id}/reactions",
+            post(routes::alliances::react_alliance_forum_reply),
+        )
+        .route(
+            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/replies/{reply_id}/reactions/{emoji}",
+            delete(routes::alliances::unreact_alliance_forum_reply),
+        )
+        .route(
             "/federation/forum/channels/{channel_id}/posts",
             post(routes::posts::federated_create_post),
         )
@@ -744,6 +810,18 @@ pub fn create_router_full(
         .route(
             "/federation/forum/channels/{channel_id}/posts/{post_id}/reactions",
             post(routes::posts::federated_add_post_reaction),
+        )
+        .route(
+            "/federation/forum/channels/{channel_id}/posts/{post_id}/reactions/{emoji}",
+            delete(routes::posts::federated_remove_post_reaction),
+        )
+        .route(
+            "/federation/forum/channels/{channel_id}/posts/{post_id}/replies/{reply_id}/reactions",
+            post(routes::posts::federated_add_reply_reaction),
+        )
+        .route(
+            "/federation/forum/channels/{channel_id}/posts/{post_id}/replies/{reply_id}/reactions/{emoji}",
+            delete(routes::posts::federated_remove_reply_reaction),
         )
         .route(
             "/federation/alliance-member",
@@ -798,7 +876,59 @@ pub fn create_router_full(
             "/identity/{pubkey}/certs",
             get(routes::certs::list_user_certs),
         )
-        .route("/certs/revocations", get(routes::certs::get_revocations))
+        .route("/certs/types", get(routes::certs::list_cert_types))
+        // ---- Hub crest (hub-crest.md) ----
+        .route("/crest", get(routes::crest::get_crest))
+        .route("/crest/image/{level}", get(routes::crest::get_image))
+        .route("/crest/{pubkey}", get(routes::crest::get_held))
+        .route("/crests/image/{hash}", get(routes::crest::get_cached_image))
+        .route("/admin/crest", axum::routing::put(routes::crest::put_crest))
+        .route(
+            "/admin/crest/policy",
+            get(routes::crest::get_policy).put(routes::crest::put_policy),
+        )
+        // ---- Badge catalogue (achievement-badges.md) ----
+        .route("/badges/defs", get(routes::badge_defs::list_defs))
+        .route("/admin/badge-defs", post(routes::badge_defs::create_def))
+        .route(
+            "/admin/badge-defs/preview",
+            post(routes::badge_defs::preview_def),
+        )
+        .route(
+            "/admin/badge-defs/{id}",
+            axum::routing::patch(routes::badge_defs::patch_def)
+                .delete(routes::badge_defs::delete_def),
+        )
+        .route(
+            "/admin/badge-defs/{id}/awards",
+            get(routes::badge_defs::list_awards),
+        )
+        .route(
+            "/admin/badge-defs/{id}/grant",
+            post(routes::badge_defs::grant_manual),
+        )
+        .route(
+            "/admin/badge-defs/{id}/awards/{pubkey}",
+            axum::routing::delete(routes::badge_defs::revoke_manual),
+        )
+        .route("/badges/programs", post(routes::badge_defs::program_create))
+        .route(
+            "/badges/programs/{id}",
+            axum::routing::delete(routes::badge_defs::program_delete),
+        )
+        .route(
+            "/badges/programs/{id}/grant",
+            post(routes::badge_defs::program_grant),
+        )
+        .route(
+            "/badges/programs/{id}/awards/{pubkey}",
+            axum::routing::delete(routes::badge_defs::program_revoke),
+        )
+        .route("/admin/cert-types", post(routes::certs::create_cert_type))
+        .route(
+            "/admin/cert-types/{id}",
+            axum::routing::delete(routes::certs::delete_cert_type),
+        )
         // ---- Badge admin routes ----
         .route("/badges/pending", get(routes::badges::list_pending))
         .route(
@@ -983,7 +1113,7 @@ pub fn create_router_full(
         .route("/admin/emojis", post(routes::emojis::create_emoji))
         .route(
             "/admin/emojis/{id}",
-            axum::routing::delete(routes::emojis::delete_emoji),
+            axum::routing::patch(routes::emojis::rename_emoji).delete(routes::emojis::delete_emoji),
         )
         // ---- Events / calendar (Task #30) ----
         .route(
@@ -1031,11 +1161,18 @@ pub fn create_router_full(
         // ---- Soundboard (soundboard.md §1) ----
         .route(
             "/soundboard",
-            get(routes::soundboard::list_clips).post(routes::soundboard::upload_clip),
+            get(routes::soundboard::list_clips)
+                .post(routes::soundboard::upload_clip)
+                .layer(DefaultBodyLimit::max(routes::soundboard::BODY_LIMIT)),
+        )
+        .route(
+            "/soundboard/settings",
+            get(routes::soundboard::get_settings).patch(routes::soundboard::update_settings),
         )
         .route(
             "/soundboard/{id}",
-            axum::routing::delete(routes::soundboard::delete_clip),
+            axum::routing::patch(routes::soundboard::update_clip)
+                .delete(routes::soundboard::delete_clip),
         )
         .route(
             "/soundboard/{id}/audio",
@@ -1062,8 +1199,10 @@ pub fn create_router_full(
         )
         .route(
             "/stickers/packs/{pack_id}/stickers/{sticker_id}",
-            delete(routes::stickers::remove_pack_sticker),
+            axum::routing::patch(routes::stickers::rename_pack_sticker)
+                .delete(routes::stickers::remove_pack_sticker),
         )
+        .route("/stickers/limits", get(routes::stickers::limits))
         .route("/stickers/{sha256}", get(routes::stickers::serve_sticker))
         .route(
             "/channels/{channel_id}/stickers",

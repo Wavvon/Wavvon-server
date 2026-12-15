@@ -364,3 +364,63 @@ async fn a_failed_challenge_admits_nobody() {
         assert_ne!(member, Some(true), "attempt {attempt} admitted the key");
     }
 }
+
+/// The settings page shows what is stored, so `GET /hub/settings` serves the
+/// waiting-room switch and the difficulty back, defaults included.
+#[tokio::test]
+async fn hub_settings_serves_lobby_and_challenge_difficulty_back() {
+    let server = common::setup().await;
+    let owner = Identity::generate();
+    let owner_token = common::authenticate(&server, &owner).await;
+
+    let settings: Value = server
+        .get("/hub/settings")
+        .authorization_bearer(&owner_token)
+        .await
+        .json();
+    assert_eq!(settings["lobby_enabled"], true);
+    assert_eq!(settings["challenge_difficulty"], "easy");
+
+    server
+        .patch("/admin/settings/lobby")
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "lobby_enabled": false }))
+        .await
+        .assert_status_ok();
+    server
+        .patch("/admin/settings/challenge")
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "challenge_difficulty": "medium" }))
+        .await
+        .assert_status_ok();
+
+    let settings: Value = server
+        .get("/hub/settings")
+        .authorization_bearer(&owner_token)
+        .await
+        .json();
+    assert_eq!(settings["lobby_enabled"], false);
+    assert_eq!(settings["challenge_difficulty"], "medium");
+
+    let info: Value = server.get("/info").await.json();
+    assert!(info["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c == "settings.readback"));
+}
+
+#[tokio::test]
+async fn non_admin_cannot_read_lobby_and_challenge_settings() {
+    let server = common::setup().await;
+    let owner = Identity::generate();
+    let _owner_token = common::authenticate(&server, &owner).await;
+    let user = Identity::generate();
+    let user_token = common::authenticate(&server, &user).await;
+
+    server
+        .get("/hub/settings")
+        .authorization_bearer(&user_token)
+        .await
+        .assert_status_forbidden();
+}

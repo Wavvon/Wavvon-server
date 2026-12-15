@@ -444,3 +444,68 @@ async fn min_security_level_still_hard_rejects_when_lobby_disabled() {
         .await;
     resp.assert_status(axum::http::StatusCode::FORBIDDEN);
 }
+
+/// Raises the floor to `level` with the lobby on or off.
+async fn set_floor(server: &TestServer, owner_token: &str, level: u32, lobby: bool) {
+    server
+        .patch("/hub")
+        .authorization_bearer(owner_token)
+        .json(&json!({ "min_security_level": level }))
+        .await
+        .assert_status_ok();
+    server
+        .patch("/admin/settings/lobby")
+        .authorization_bearer(owner_token)
+        .json(&json!({ "lobby_enabled": lobby }))
+        .await
+        .assert_status_ok();
+}
+
+/// #484: proof-of-work is the price of the door, paid once. A member who came
+/// in before the floor was raised is not sent back to the lobby, or refused,
+/// at their next login.
+#[tokio::test]
+async fn a_seated_member_is_not_regated_by_a_raised_floor() {
+    let server = common::setup().await;
+    let owner_token = common::authenticate(&server, &Identity::generate()).await;
+    let member = Identity::generate();
+    assert_eq!(auth_verify_raw(&server, &member).await["scope"], "member");
+
+    set_floor(&server, &owner_token, 8, true).await;
+    assert_eq!(auth_verify_raw(&server, &member).await["scope"], "member");
+
+    set_floor(&server, &owner_token, 8, false).await;
+    assert_eq!(auth_verify_raw(&server, &member).await["scope"], "member");
+}
+
+/// A newcomer confined to the lobby has not passed the door yet: a second
+/// login does not let them out.
+#[tokio::test]
+async fn a_lobby_member_stays_in_the_lobby_at_the_next_login() {
+    let server = common::setup().await;
+    let owner_token = common::authenticate(&server, &Identity::generate()).await;
+    set_floor(&server, &owner_token, 8, true).await;
+    let newcomer = Identity::generate();
+    assert_eq!(auth_verify_raw(&server, &newcomer).await["scope"], "lobby");
+    assert_eq!(auth_verify_raw(&server, &newcomer).await["scope"], "lobby");
+}
+
+/// Leaving ends membership, and coming back is the front door again.
+#[tokio::test]
+async fn a_member_who_left_meets_the_floor_again() {
+    let server = common::setup().await;
+    let owner_token = common::authenticate(&server, &Identity::generate()).await;
+    let member = Identity::generate();
+    let token = auth_verify_raw(&server, &member).await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    server
+        .delete("/me")
+        .authorization_bearer(&token)
+        .await
+        .assert_status_success();
+
+    set_floor(&server, &owner_token, 8, true).await;
+    assert_eq!(auth_verify_raw(&server, &member).await["scope"], "lobby");
+}

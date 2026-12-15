@@ -31,6 +31,10 @@ pub fn spawn(state: Arc<AppState>) {
 
 /// Run a single issuance sweep. Public for tests.
 pub async fn tick(state: &AppState) -> anyhow::Result<()> {
+    // Rule badges ride the same tick, whatever automatic certificates do.
+    crate::routes::badge_defs::evaluate_all(state).await?;
+    crate::routes::crest::refresh_stale(state).await?;
+
     // Check auto-issue setting
     let auto_issue: bool = sqlx::query_scalar::<_, String>(
         "SELECT value FROM hub_settings WHERE key = 'cert_auto_issue'",
@@ -77,6 +81,9 @@ pub async fn tick(state: &AppState) -> anyhow::Result<()> {
            AND NOT EXISTS (
                SELECT 1 FROM cert_issuances ci
                WHERE ci.subject_pubkey = u.public_key
+                 -- A badge is a labelled cert, not a membership one: a member
+                 -- holding a badge was otherwise never issued theirs.
+                 AND ci.payload_json::jsonb ->> 'label' IS NULL
                  AND ci.standing = 'good'
                  AND ci.revoked_at IS NULL
                  AND ci.expires_at > $3
@@ -113,7 +120,7 @@ pub async fn tick(state: &AppState) -> anyhow::Result<()> {
         if banned.contains(&pubkey) {
             continue;
         }
-        match issue_cert_for(state, &pubkey).await {
+        match issue_cert_for(state, &pubkey, None).await {
             Ok(_) => {
                 issued += 1;
             }

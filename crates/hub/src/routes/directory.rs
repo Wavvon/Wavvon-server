@@ -32,22 +32,24 @@ fn nonce_at(secs: u64) -> String {
 
 /// Build the canonical JSON payload exactly as the discovery API expects.
 ///
-/// Keys are in alphabetical order: bio, hub_url, [invite_code,] language,
-/// nonce, tags[, theme_preview_url]. Tags are sorted alphabetically for
-/// determinism. The invite is signed when present so nobody else can rewrite a
+/// Keys are in alphabetical order: bio, hub_url, [invite_code,] languages,
+/// nonce, tags[, theme_preview_url]. Tags and languages are sorted
+/// alphabetically for determinism. The invite is signed when present so nobody else can rewrite a
 /// listing's invite link; the theme preview (themes.md §4) when the hub has a
 /// theme with one.
 fn build_canonical_payload(
     bio: &str,
     hub_url: &str,
     invite_code: Option<&str>,
-    language: &str,
+    languages: &[String],
     nonce: &str,
     tags: &[String],
     theme_preview_url: Option<&str>,
 ) -> String {
     let mut sorted_tags = tags.to_vec();
     sorted_tags.sort();
+    let mut sorted_languages = languages.to_vec();
+    sorted_languages.sort();
 
     // Build JSON with manually ordered keys to guarantee alphabetical order
     // regardless of serde_json's internal map ordering.
@@ -59,7 +61,7 @@ fn build_canonical_payload(
     let mut obj = serde_json::json!({
         "bio": bio,
         "hub_url": hub_url,
-        "language": language,
+        "languages": sorted_languages,
         "nonce": nonce,
         "tags": tags_json,
     });
@@ -81,7 +83,7 @@ fn build_canonical_payload(
 pub struct DirectorySignRequest {
     pub hub_url: String,
     pub tags: Vec<String>,
-    pub language: String,
+    pub languages: Vec<String>,
     pub bio: String,
     #[serde(default)]
     pub invite_code: Option<String>,
@@ -108,6 +110,12 @@ pub async fn sign_for_directory(
 ) -> Result<Json<DirectorySignResponse>, (StatusCode, String)> {
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(DIRECTORY_PUBLISH)?;
+    if !crate::routes::hub::valid_language_codes(&req.languages) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "languages holds up to 5 language codes".to_string(),
+        ));
+    }
 
     let nonce = current_nonce();
     let theme_preview_url = crate::routes::hub_theme::read_theme_info(&state.db)
@@ -124,7 +132,7 @@ pub async fn sign_for_directory(
         &req.bio,
         &req.hub_url,
         req.invite_code.as_deref(),
-        &req.language,
+        &req.languages,
         &nonce,
         &req.tags,
         theme_preview_url.as_deref(),
@@ -144,6 +152,10 @@ pub async fn sign_for_directory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn langs(l: &[&str]) -> Vec<String> {
+        l.iter().map(|s| s.to_string()).collect()
+    }
 
     #[test]
     fn nonce_at_pins_format() {
@@ -167,7 +179,7 @@ mod tests {
             "A community hub",
             "https://hub.example.com",
             None,
-            "en",
+            &langs(&["it", "en"]),
             "2026-05-10T20:15Z",
             &["rust".to_string(), "gaming".to_string(), "art".to_string()],
             None,
@@ -179,7 +191,7 @@ mod tests {
 
         // Keys in the serialized JSON must be alphabetical.
         let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
-        assert_eq!(keys, vec!["bio", "hub_url", "language", "nonce", "tags"]);
+        assert_eq!(keys, vec!["bio", "hub_url", "languages", "nonce", "tags"]);
 
         // Tags must be sorted.
         let tags: Vec<&str> = obj["tags"]
@@ -193,22 +205,38 @@ mod tests {
 
     #[test]
     fn canonical_payload_signs_the_invite_when_present() {
-        let with = build_canonical_payload("", "https://h", Some("abc"), "en", "n", &[], None);
-        assert_eq!(
-            with,
-            r#"{"bio":"","hub_url":"https://h","invite_code":"abc","language":"en","nonce":"n","tags":[]}"#
+        let with = build_canonical_payload(
+            "",
+            "https://h",
+            Some("abc"),
+            &langs(&["en"]),
+            "n",
+            &[],
+            None,
         );
         assert_eq!(
-            build_canonical_payload("", "https://h", Some(""), "en", "n", &[], None),
-            build_canonical_payload("", "https://h", None, "en", "n", &[], None),
+            with,
+            r#"{"bio":"","hub_url":"https://h","invite_code":"abc","languages":["en"],"nonce":"n","tags":[]}"#
+        );
+        assert_eq!(
+            build_canonical_payload("", "https://h", Some(""), &langs(&["en"]), "n", &[], None),
+            build_canonical_payload("", "https://h", None, &langs(&["en"]), "n", &[], None),
         );
     }
 
     #[test]
     fn canonical_payload_signs_the_theme_preview_last() {
         assert_eq!(
-            build_canonical_payload("", "https://h", None, "en", "n", &[], Some("https://h/p")),
-            r#"{"bio":"","hub_url":"https://h","language":"en","nonce":"n","tags":[],"theme_preview_url":"https://h/p"}"#
+            build_canonical_payload(
+                "",
+                "https://h",
+                None,
+                &langs(&["en"]),
+                "n",
+                &[],
+                Some("https://h/p")
+            ),
+            r#"{"bio":"","hub_url":"https://h","languages":["en"],"nonce":"n","tags":[],"theme_preview_url":"https://h/p"}"#
         );
     }
 

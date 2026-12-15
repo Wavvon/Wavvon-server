@@ -11,6 +11,7 @@
 //! - `worker` — subscription lookup, rate cap, retry scheduling, auto-disable.
 
 pub mod delivery;
+pub mod disclosure;
 pub mod models;
 pub mod routes;
 pub mod worker;

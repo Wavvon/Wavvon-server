@@ -112,37 +112,38 @@ pub struct PushPayload {
     pub conversation_id: Option<String>,
 }
 
-/// After a channel message is stored: push to members it mentions (`@name`
-/// or their public key) and to the author of the message it replies to.
-pub fn notify_channel_message(
-    state: Arc<AppState>,
-    channel_id: String,
-    sender: String,
-    content: String,
-    reply_to_sender: Option<String>,
-) {
+/// What `notify_channel_message` needs of a stored message.
+pub struct StoredMessage {
+    pub channel_id: String,
+    pub message_id: String,
+    pub created_at: i64,
+    pub sender: String,
+    pub content: String,
+    pub reply_to_sender: Option<String>,
+}
+
+/// After a channel message is stored: for members it mentions (`@name`, the
+/// whole display name, or their public key), the author of the message it replies to, holders of a
+/// role it mentions and, from a sender allowed to, everyone, record a
+/// notification in their inbox and push to them.
+pub fn notify_channel_message(state: Arc<AppState>, msg: StoredMessage) {
+    let StoredMessage {
+        channel_id,
+        message_id,
+        created_at,
+        sender,
+        content,
+        reply_to_sender,
+    } = msg;
     tokio::spawn(async move {
-        let (names, keys) = mention_tokens(&content);
-        let mentioned: Vec<String> = if names.is_empty() && keys.is_empty() {
-            Vec::new()
-        } else {
-            sqlx::query_scalar(
-                "SELECT public_key FROM users
-                 WHERE LOWER(display_name) = ANY($1) OR public_key = ANY($2)",
-            )
-            .bind(&names)
-            .bind(&keys)
-            .fetch_all(&state.db)
-            .await
-            .unwrap_or_default()
-        };
-        let mut targets: Vec<(String, &'static str)> =
-            mentioned.into_iter().map(|pk| (pk, "mention")).collect();
-        if let Some(r) = reply_to_sender {
-            if !targets.iter().any(|(pk, _)| *pk == r) {
-                targets.push((r, "reply"));
-            }
-        }
+        let targets = notification_targets(
+            &state,
+            &channel_id,
+            &sender,
+            &content,
+            reply_to_sender.as_deref(),
+        )
+        .await;
         for (pk, kind) in targets {
             if pk == sender {
                 continue;
@@ -154,6 +155,25 @@ pub fn notify_channel_message(
             if !readable {
                 continue;
             }
+            // A role or @everyone mention in a channel the member hid does not
+            // reach them: they said they do not follow it. A mention by name
+            // or a reply still does (channel-browse.md).
+            let broad = kind == "role" || kind == "everyone";
+            if broad
+                && !crate::routes::channel_visibility::is_shown(&state.db, &pk, &channel_id).await
+            {
+                continue;
+            }
+            crate::routes::notifications::record(
+                &state.db,
+                &pk,
+                kind,
+                &channel_id,
+                &message_id,
+                &sender,
+                created_at,
+            )
+            .await;
             let payload = PushPayload {
                 hub: state.hub_identity.public_key_hex(),
                 kind,
@@ -163,6 +183,139 @@ pub fn notify_channel_message(
             push_to(&state, &pk, Some(&channel_id), &payload).await;
         }
     });
+}
+
+/// Who a channel message notifies, one kind per member: the most personal
+/// reason wins (a mention by name, then a reply, then a role, then
+/// `@everyone`), since the inbox keeps one row per member and message.
+async fn notification_targets(
+    state: &AppState,
+    channel_id: &str,
+    sender: &str,
+    content: &str,
+    reply_to_sender: Option<&str>,
+) -> Vec<(String, &'static str)> {
+    fn add(targets: &mut Vec<(String, &'static str)>, pks: Vec<String>, kind: &'static str) {
+        for pk in pks {
+            if !targets.iter().any(|(t, _)| *t == pk) {
+                targets.push((pk, kind));
+            }
+        }
+    }
+    let mut targets: Vec<(String, &'static str)> = Vec::new();
+
+    // A display name may hold spaces, so a name is matched whole, the way a
+    // role is: the query only narrows the candidates to names that follow an
+    // `@` somewhere, and `mentioned_names` decides.
+    if content.contains('@') {
+        let named: Vec<(String, String)> = sqlx::query_as(
+            "SELECT public_key, display_name FROM users
+             WHERE display_name <> ''
+               AND strpos(LOWER($1), '@' || LOWER(display_name)) > 0",
+        )
+        .bind(content)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+        add(&mut targets, mentioned_names(content, &named), "mention");
+    }
+    let keys = mentioned_keys(content);
+    if !keys.is_empty() {
+        let mentioned: Vec<String> =
+            sqlx::query_scalar("SELECT public_key FROM users WHERE public_key = ANY($1)")
+                .bind(&keys)
+                .fetch_all(&state.db)
+                .await
+                .unwrap_or_default();
+        add(&mut targets, mentioned, "mention");
+    }
+    if let Some(r) = reply_to_sender {
+        add(&mut targets, vec![r.to_string()], "reply");
+    }
+    if !content.contains('@') {
+        return targets;
+    }
+
+    let may_mention_all = crate::permissions::channel_permissions(&state.db, sender, channel_id)
+        .await
+        .map(|p| p.has(crate::permissions::MESSAGES_MENTION_EVERYONE))
+        .unwrap_or(false);
+
+    let roles: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, name FROM roles
+         WHERE id <> 'builtin-everyone' AND (mentionable OR $1)",
+    )
+    .bind(may_mention_all)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let role_ids = mentioned_names(content, &roles);
+    if !role_ids.is_empty() {
+        let holders: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT user_public_key FROM member_roles WHERE role_id = ANY($1)",
+        )
+        .bind(&role_ids)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+        add(&mut targets, holders, "role");
+    }
+
+    let everyone = [("everyone".to_string(), "everyone".to_string())];
+    if may_mention_all && !mentioned_names(content, &everyone).is_empty() {
+        let members: Vec<String> = sqlx::query_scalar(
+            "SELECT u.public_key FROM users u
+             WHERE u.is_member
+               AND NOT EXISTS (SELECT 1 FROM bans b WHERE b.target_public_key = u.public_key)",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+        add(&mut targets, members, "everyone");
+    }
+    targets
+}
+
+/// The ids of the `(id, name)` pairs (roles, or members by display name)
+/// written right after an `@`, matched on the whole name (spaces included) and
+/// case-insensitively, so `@Tournament Staff` reads as written. Where two
+/// names fit, the longer wins, and a name must end where a word does:
+/// `@Staffing` is not `@Staff`. Every id carrying the winning name is
+/// mentioned, since two members may share one.
+pub(crate) fn mentioned_names(content: &str, named: &[(String, String)]) -> Vec<String> {
+    // `.` and `-` continue a word only before another word character, so
+    // `@Staff.` ends a sentence while `@Staff-room` names something else.
+    let continues = |after: &str| {
+        let mut chars = after.chars();
+        let letter = |c: char| c.is_alphanumeric() || c == '_';
+        match chars.next() {
+            Some(c) if letter(c) => true,
+            Some('.' | '-') => chars.next().is_some_and(letter),
+            _ => false,
+        }
+    };
+    let mut by_length: Vec<(String, &str)> = named
+        .iter()
+        .filter(|(_, name)| !name.trim().is_empty())
+        .map(|(id, name)| (name.to_lowercase(), id.as_str()))
+        .collect();
+    by_length.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+
+    let lower = content.to_lowercase();
+    let mut found: Vec<String> = Vec::new();
+    for (at, _) in lower.match_indices('@') {
+        let rest = &lower[at + 1..];
+        let hit = by_length
+            .iter()
+            .find(|(name, _)| rest.starts_with(name.as_str()) && !continues(&rest[name.len()..]));
+        let Some((hit, _)) = hit else { continue };
+        for (_, id) in by_length.iter().filter(|(name, _)| name == hit) {
+            if !found.iter().any(|f| f == id) {
+                found.push(id.to_string());
+            }
+        }
+    }
+    found
 }
 
 /// After a DM is stored here: push to its other members who subscribed here.
@@ -188,23 +341,14 @@ pub fn notify_dm(
     });
 }
 
-/// `@name` tokens (lowercased, the client's `mentionsName` rule) and public
-/// keys written out in full.
-fn mention_tokens(content: &str) -> (Vec<String>, Vec<String>) {
-    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
-    let mut names = HashSet::new();
-    for part in content.split('@').skip(1) {
-        let name: String = part.chars().take_while(|c| word(*c)).collect();
-        if !name.is_empty() {
-            names.insert(name.to_lowercase());
-        }
-    }
+/// Public keys written out in full.
+fn mentioned_keys(content: &str) -> Vec<String> {
     let keys: HashSet<String> = content
         .split(|c: char| !c.is_ascii_hexdigit())
         .filter(|t| t.len() == 64)
         .map(str::to_lowercase)
         .collect();
-    (names.into_iter().collect(), keys.into_iter().collect())
+    keys.into_iter().collect()
 }
 
 /// Is this identity over its push budget? Counts the attempt.
@@ -377,13 +521,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mention_tokens_follow_the_client_rule() {
+    fn mentioned_keys_are_full_public_keys() {
         let pk = "ab".repeat(32);
-        let (mut names, keys) = mention_tokens(&format!("hi @Alice and @bob.s, see {pk}!"));
-        names.sort();
-        assert_eq!(names, vec!["alice", "bob.s"]);
-        assert_eq!(keys, vec![pk]);
-        assert_eq!(mention_tokens("mail me at x@ y"), (vec![], vec![]));
+        assert_eq!(mentioned_keys(&format!("hi @Alice, see {pk}!")), vec![pk]);
+        assert!(mentioned_keys("mail me at x@ y, deadbeef").is_empty());
+    }
+
+    #[test]
+    fn member_names_match_whole_with_spaces_and_shared_names() {
+        let users = vec![
+            ("owner".to_string(), "Owner".to_string()),
+            ("oe2e".to_string(), "Owner E2E".to_string()),
+            ("bob1".to_string(), "bob.s".to_string()),
+            ("bob2".to_string(), "Bob.S".to_string()),
+        ];
+        let ids = |s: &str| mentioned_names(s, &users);
+        assert_eq!(ids("@Owner E2E hello"), vec!["oe2e"]);
+        assert_eq!(ids("@owner, hello"), vec!["owner"]);
+        assert_eq!(ids("hi @bob.s."), vec!["bob1", "bob2"]);
+        assert_eq!(ids("@Owners"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn mentioned_roles_match_whole_names_longest_first() {
+        let roles = vec![
+            ("staff".to_string(), "Staff".to_string()),
+            ("ts".to_string(), "Tournament Staff".to_string()),
+            ("t".to_string(), "Tournament".to_string()),
+            ("blank".to_string(), "  ".to_string()),
+        ];
+        let ids = |s: &str| mentioned_names(s, &roles);
+        assert_eq!(ids("@Tournament Staff, help"), vec!["ts"]);
+        assert_eq!(ids("@tournament tonight"), vec!["t"]);
+        assert_eq!(ids("@Staffing and @staff."), vec!["staff"]);
+        assert_eq!(ids("@staff @Staff @STAFF"), vec!["staff"]);
+        assert_eq!(ids("@Staff-room"), Vec::<String>::new());
+        assert_eq!(ids("no at sign, Staff"), Vec::<String>::new());
+        assert_eq!(ids("trailing @"), Vec::<String>::new());
+        assert_eq!(ids("@Èquipe"), Vec::<String>::new());
     }
 
     #[test]

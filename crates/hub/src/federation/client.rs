@@ -8,8 +8,62 @@ use crate::routes::health::InfoResponse;
 use crate::routes::post_models::{PostDetail, PostSummary, ReplyView};
 use wavvon_identity::Identity;
 
+/// A peer answered a relayed write with a refusal. Kept as a type so the
+/// caller can pass a 4xx on to the person who asked, instead of reporting a
+/// permission the owning hub withheld as a gateway failure.
+#[derive(Debug)]
+pub struct PeerRefused {
+    pub status: u16,
+    pub body: String,
+}
+
+impl std::fmt::Display for PeerRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Peer returned HTTP {}: {}", self.status, self.body)
+    }
+}
+
+impl std::error::Error for PeerRefused {}
+
+/// A relayed read's answer, with a refusal turned into [`PeerRefused`] before
+/// anything parses the body: a 403 read as JSON is an "invalid response",
+/// which reports a permission the owning hub withheld as a broken peer.
+async fn accepted(resp: reqwest::Response) -> Result<reqwest::Response> {
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    Err(PeerRefused { status, body }.into())
+}
+
 pub struct FederationClient {
     http: reqwest::Client,
+}
+
+/// What a hub says about the member it speaks for when it relays a call into an
+/// allied hub: the alliance, and the alliance roles the member holds here. The
+/// owning hub computes the visitor's permissions from it and from nothing the
+/// member sent. `member` is who the call is for: the owning hub answers `me`
+/// on reactions for them, not for the relaying hub.
+pub struct Vouch<'a> {
+    pub alliance_id: &'a str,
+    pub roles: &'a [String],
+    pub member: &'a str,
+}
+
+impl Vouch<'_> {
+    fn apply(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        rb.header(
+            crate::routes::alliances::VOUCH_ALLIANCE_HEADER,
+            self.alliance_id,
+        )
+        .header(
+            crate::routes::alliances::VOUCH_ROLES_HEADER,
+            self.roles.join(","),
+        )
+        .header(crate::routes::alliances::VOUCH_MEMBER_HEADER, self.member)
+    }
 }
 
 impl Default for FederationClient {
@@ -107,46 +161,57 @@ impl FederationClient {
         &self,
         base_url: &str,
         token: &str,
-        alliance_id: &str,
+        vouch: &Vouch<'_>,
         channel_id: &str,
         content: &str,
     ) -> Result<MessageResponse> {
-        self.http
-            .post(format!(
+        let alliance_id = vouch.alliance_id;
+        let resp = vouch
+            .apply(self.http.post(format!(
                 "{base_url}/alliances/{alliance_id}/channels/{channel_id}/messages"
-            ))
+            )))
             .bearer_auth(token)
             .json(&serde_json::json!({ "content": content }))
             .send()
             .await
-            .context("Failed to send message to peer")?
-            .json()
-            .await
-            .context("Invalid message response")
+            .context("Failed to send message to peer")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(PeerRefused {
+                status: status.as_u16(),
+                body,
+            }
+            .into());
+        }
+        resp.json().await.context("Invalid message response")
     }
 
     pub async fn get_messages(
         &self,
         base_url: &str,
         token: &str,
-        alliance_id: &str,
+        vouch: &Vouch<'_>,
         channel_id: &str,
         limit: i64,
         cursor: Option<&str>,
     ) -> Result<Vec<MessageResponse>> {
+        let alliance_id = vouch.alliance_id;
         let mut query = vec![("limit", limit.to_string())];
         if let Some(cursor) = cursor {
             query.push(("cursor", cursor.to_string()));
         }
-        self.http
-            .get(format!(
+        let resp = vouch
+            .apply(self.http.get(format!(
                 "{base_url}/alliances/{alliance_id}/channels/{channel_id}/messages"
-            ))
+            )))
             .query(&query)
             .bearer_auth(token)
             .send()
             .await
-            .context("Failed to fetch messages from peer")?
+            .context("Failed to fetch messages from peer")?;
+        accepted(resp)
+            .await?
             .json()
             .await
             .context("Invalid messages response")
@@ -161,12 +226,13 @@ impl FederationClient {
         &self,
         base_url: &str,
         token: &str,
-        alliance_id: &str,
+        vouch: &Vouch<'_>,
         channel_id: &str,
         cursor: Option<&str>,
         limit: Option<i64>,
         tag: Option<&str>,
     ) -> Result<Vec<PostSummary>> {
+        let alliance_id = vouch.alliance_id;
         let mut query: Vec<(&str, String)> = Vec::new();
         if let Some(c) = cursor {
             query.push(("cursor", c.to_string()));
@@ -177,15 +243,17 @@ impl FederationClient {
         if let Some(t) = tag {
             query.push(("tag", t.to_string()));
         }
-        self.http
-            .get(format!(
+        let resp = vouch
+            .apply(self.http.get(format!(
                 "{base_url}/alliances/{alliance_id}/channels/{channel_id}/posts"
-            ))
+            )))
             .bearer_auth(token)
             .query(&query)
             .send()
             .await
-            .context("Failed to fetch forum posts from peer")?
+            .context("Failed to fetch forum posts from peer")?;
+        accepted(resp)
+            .await?
             .json()
             .await
             .context("Invalid forum posts response")
@@ -198,12 +266,13 @@ impl FederationClient {
         &self,
         base_url: &str,
         token: &str,
-        alliance_id: &str,
+        vouch: &Vouch<'_>,
         channel_id: &str,
         post_id: &str,
         after: Option<&str>,
         limit: Option<i64>,
     ) -> Result<PostDetail> {
+        let alliance_id = vouch.alliance_id;
         let mut query: Vec<(&str, String)> = Vec::new();
         if let Some(a) = after {
             query.push(("after", a.to_string()));
@@ -211,15 +280,17 @@ impl FederationClient {
         if let Some(l) = limit {
             query.push(("limit", l.to_string()));
         }
-        self.http
-            .get(format!(
+        let resp = vouch
+            .apply(self.http.get(format!(
                 "{base_url}/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}"
-            ))
+            )))
             .bearer_auth(token)
             .query(&query)
             .send()
             .await
-            .context("Failed to fetch forum post from peer")?
+            .context("Failed to fetch forum post from peer")?;
+        accepted(resp)
+            .await?
             .json()
             .await
             .context("Invalid forum post response")
@@ -229,23 +300,24 @@ impl FederationClient {
     /// "Proxied writes"). Hits the owning hub's dedicated
     /// `/federation/forum/...` endpoint (NOT the plain
     /// `/channels/:cid/posts` route the read-through siblings above use for
-    /// reads) -- the owning hub gates this write by its `forum_remote_write`
-    /// policy rather than the caller's own (non-existent, on that hub)
-    /// channel permissions.
+    /// reads) -- the owning hub gates this write by what the channel grants the
+    /// alliance roles named in `vouch`, not by the caller's own (non-existent,
+    /// on that hub) channel permissions.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_forum_post(
         &self,
         base_url: &str,
         token: &str,
+        vouch: &Vouch<'_>,
         channel_id: &str,
         author_pubkey: &str,
         title: &str,
         body: &str,
     ) -> Result<PostDetail> {
-        let resp = self
-            .http
-            .post(format!(
+        let resp = vouch
+            .apply(self.http.post(format!(
                 "{base_url}/federation/forum/channels/{channel_id}/posts"
-            ))
+            )))
             .bearer_auth(token)
             .json(&serde_json::json!({
                 "author_pubkey": author_pubkey,
@@ -258,7 +330,11 @@ impl FederationClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Peer returned HTTP {status}: {body}");
+            return Err(PeerRefused {
+                status: status.as_u16(),
+                body,
+            }
+            .into());
         }
         resp.json()
             .await
@@ -271,17 +347,17 @@ impl FederationClient {
         &self,
         base_url: &str,
         token: &str,
+        vouch: &Vouch<'_>,
         channel_id: &str,
         post_id: &str,
         author_pubkey: &str,
         body: &str,
         reply_to_id: Option<&str>,
     ) -> Result<ReplyView> {
-        let resp = self
-            .http
-            .post(format!(
+        let resp = vouch
+            .apply(self.http.post(format!(
                 "{base_url}/federation/forum/channels/{channel_id}/posts/{post_id}/replies"
-            ))
+            )))
             .bearer_auth(token)
             .json(&serde_json::json!({
                 "author_pubkey": author_pubkey,
@@ -294,35 +370,69 @@ impl FederationClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Peer returned HTTP {status}: {body}");
+            return Err(PeerRefused {
+                status: status.as_u16(),
+                body,
+            }
+            .into());
         }
         resp.json()
             .await
             .context("Invalid forum reply create response")
     }
 
-    /// Proxied post reaction, sibling of [`Self::create_forum_post`].
-    pub async fn add_forum_post_reaction(
+    /// Adds (`add`) or removes a reaction on a post, or on one of its
+    /// replies, on the hub that owns the forum.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forum_reaction(
         &self,
         base_url: &str,
         token: &str,
+        vouch: &Vouch<'_>,
         channel_id: &str,
         post_id: &str,
+        reply_id: Option<&str>,
         author_pubkey: &str,
         emoji: &str,
+        add: bool,
     ) -> Result<reqwest::Response> {
-        self.http
-            .post(format!(
-                "{base_url}/federation/forum/channels/{channel_id}/posts/{post_id}/reactions"
-            ))
-            .bearer_auth(token)
-            .json(&serde_json::json!({
+        let mut url = reqwest::Url::parse(base_url).context("Invalid peer hub URL")?;
+        {
+            let mut path = url
+                .path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("Peer hub URL cannot carry a path"))?;
+            path.pop_if_empty().extend([
+                "federation",
+                "forum",
+                "channels",
+                channel_id,
+                "posts",
+                post_id,
+            ]);
+            if let Some(reply_id) = reply_id {
+                path.extend(["replies", reply_id]);
+            }
+            path.push("reactions");
+            if !add {
+                path.push(emoji);
+            }
+        }
+        let request = if add {
+            self.http.post(url).json(&serde_json::json!({
                 "author_pubkey": author_pubkey,
                 "emoji": emoji,
             }))
+        } else {
+            self.http
+                .delete(url)
+                .json(&serde_json::json!({ "author_pubkey": author_pubkey }))
+        };
+        vouch
+            .apply(request)
+            .bearer_auth(token)
             .send()
             .await
-            .context("Failed to add forum reaction on peer")
+            .context("Failed to relay forum reaction to peer")
     }
 
     /// Proxied post retraction (forum.md §9 "Origin-hub retraction"). Hits
@@ -333,15 +443,15 @@ impl FederationClient {
         &self,
         base_url: &str,
         token: &str,
+        vouch: &Vouch<'_>,
         channel_id: &str,
         post_id: &str,
         author_pubkey: &str,
     ) -> Result<()> {
-        let resp = self
-            .http
-            .delete(format!(
+        let resp = vouch
+            .apply(self.http.delete(format!(
                 "{base_url}/federation/forum/channels/{channel_id}/posts/{post_id}"
-            ))
+            )))
             .bearer_auth(token)
             .json(&serde_json::json!({ "author_pubkey": author_pubkey }))
             .send()
@@ -350,26 +460,31 @@ impl FederationClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Peer returned HTTP {status}: {body}");
+            return Err(PeerRefused {
+                status: status.as_u16(),
+                body,
+            }
+            .into());
         }
         Ok(())
     }
 
     /// Proxied reply retraction, sibling of [`Self::delete_forum_post`].
+    #[allow(clippy::too_many_arguments)]
     pub async fn delete_forum_reply(
         &self,
         base_url: &str,
         token: &str,
+        vouch: &Vouch<'_>,
         channel_id: &str,
         post_id: &str,
         reply_id: &str,
         author_pubkey: &str,
     ) -> Result<()> {
-        let resp = self
-            .http
-            .delete(format!(
+        let resp = vouch
+            .apply(self.http.delete(format!(
                 "{base_url}/federation/forum/channels/{channel_id}/posts/{post_id}/replies/{reply_id}"
-            ))
+            )))
             .bearer_auth(token)
             .json(&serde_json::json!({ "author_pubkey": author_pubkey }))
             .send()
@@ -378,7 +493,42 @@ impl FederationClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Peer returned HTTP {status}: {body}");
+            return Err(PeerRefused {
+                status: status.as_u16(),
+                body,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Deletes a message in a channel the peer shares into the alliance, on
+    /// the strength of a moderation grant its owner gave the member's roles.
+    pub async fn delete_message(
+        &self,
+        base_url: &str,
+        token: &str,
+        vouch: &Vouch<'_>,
+        channel_id: &str,
+        message_id: &str,
+    ) -> Result<()> {
+        let alliance_id = vouch.alliance_id;
+        let resp = vouch
+            .apply(self.http.delete(format!(
+                "{base_url}/alliances/{alliance_id}/channels/{channel_id}/messages/{message_id}"
+            )))
+            .bearer_auth(token)
+            .send()
+            .await
+            .context("Failed to delete message on peer")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(PeerRefused {
+                status: status.as_u16(),
+                body,
+            }
+            .into());
         }
         Ok(())
     }
@@ -509,24 +659,6 @@ impl FederationClient {
             .context("Failed to deliver DM to peer")
     }
 
-    /// POST a queued group membership change, already serialized when it was
-    /// queued, to a peer's `/federation/dm-member-change`.
-    pub async fn post_member_change(
-        &self,
-        base_url: &str,
-        token: &str,
-        payload: &str,
-    ) -> Result<reqwest::Response> {
-        self.http
-            .post(format!("{base_url}/federation/dm-member-change"))
-            .bearer_auth(token)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(payload.to_string())
-            .send()
-            .await
-            .context("Failed to deliver member change to peer")
-    }
-
     /// POST a badge offer to a remote hub's unauthenticated
     /// `/federation/badge-offer` endpoint.
     #[allow(clippy::too_many_arguments)]
@@ -535,6 +667,7 @@ impl FederationClient {
         base_url: &str,
         from_hub_pubkey: &str,
         from_hub_url: &str,
+        from_hub_name: &str,
         label: &str,
         note: Option<&str>,
         payload: &str,
@@ -546,6 +679,7 @@ impl FederationClient {
             .json(&serde_json::json!({
                 "from_hub_pubkey": from_hub_pubkey,
                 "from_hub_url": from_hub_url,
+                "from_hub_name": from_hub_name,
                 "label": label,
                 "note": note,
                 "payload": payload,

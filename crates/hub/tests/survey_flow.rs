@@ -164,7 +164,7 @@ async fn survey_submit_happy_path_choice_only() {
 }
 
 #[tokio::test]
-async fn survey_submit_text_answer_sets_pending() {
+async fn a_text_answer_keeps_the_member_in() {
     let server = common::setup().await;
     let owner = Identity::generate();
     let owner_token = common::authenticate(&server, &owner).await;
@@ -193,8 +193,13 @@ async fn survey_submit_text_answer_sets_pending() {
         .await;
     resp.assert_status_ok();
     let body: Value = resp.json();
-    // Has text answer ? should be pending
-    assert_eq!(body["next_state"], "pending");
+    // The survey runs after joining and decides nothing about admission.
+    assert_eq!(body["next_state"], "approved");
+    server
+        .get("/channels")
+        .authorization_bearer(&user_token)
+        .await
+        .assert_status_ok();
 }
 
 #[tokio::test]
@@ -228,44 +233,6 @@ async fn survey_submit_required_question_missing_returns_error() {
 }
 
 #[tokio::test]
-async fn survey_cannot_be_submitted_twice() {
-    let server = common::setup().await;
-    let owner = Identity::generate();
-    let owner_token = common::authenticate(&server, &owner).await;
-
-    let survey_id = "survey-dedup-1";
-    server
-        .put("/admin/survey")
-        .authorization_bearer(&owner_token)
-        .json(&sample_survey(survey_id, true))
-        .await
-        .assert_status_ok();
-
-    let user = Identity::generate();
-    let user_token = common::authenticate(&server, &user).await;
-
-    let answers = json!({
-        "survey_id": survey_id,
-        "answers": [{ "question_id": "q1", "choice_id": "c1" }]
-    });
-
-    server
-        .post("/survey/submit")
-        .authorization_bearer(&user_token)
-        .json(&answers)
-        .await
-        .assert_status_ok();
-
-    // Second attempt should fail
-    let resp = server
-        .post("/survey/submit")
-        .authorization_bearer(&user_token)
-        .json(&answers)
-        .await;
-    assert!(!resp.status_code().is_success());
-}
-
-#[tokio::test]
 async fn admin_can_list_survey_responses() {
     let server = common::setup().await;
     let owner = Identity::generate();
@@ -292,10 +259,10 @@ async fn admin_can_list_survey_responses() {
         .await
         .assert_status_ok();
 
+    // No status: the default lists every answer, as the web client asks (#582).
     let resp = server
         .get("/admin/survey/responses")
         .authorization_bearer(&owner_token)
-        .add_query_param("status", "all")
         .await;
     resp.assert_status_ok();
     let responses: Value = resp.json();
@@ -584,7 +551,7 @@ async fn survey_mapping_cannot_hand_out_ownership() {
 }
 
 #[tokio::test]
-async fn survey_free_text_path_does_not_auto_assign_roles() {
+async fn a_choice_gives_its_role_beside_free_text() {
     let server = common::setup().await;
     let owner = Identity::generate();
     let owner_token = common::authenticate(&server, &owner).await;
@@ -627,9 +594,8 @@ async fn survey_free_text_path_does_not_auto_assign_roles() {
     let user_token = common::authenticate(&server, &user).await;
 
     // Answers a multiple-choice question (mapped to a role) *and* a
-    // free-text question. Per the doc's Feature 3 decisions, free-text
-    // always routes to manual review, so no role is auto-assigned even
-    // though the choice answer alone would have earned one.
+    // free-text question: the text is for moderators to read, the choice
+    // still gives its role.
     let resp = server
         .post("/survey/submit")
         .authorization_bearer(&user_token)
@@ -643,20 +609,63 @@ async fn survey_free_text_path_does_not_auto_assign_roles() {
         .await;
     resp.assert_status_ok();
     let body: Value = resp.json();
-    assert_eq!(body["next_state"], "pending");
+    assert_eq!(body["next_state"], "approved");
     let applied: &Vec<Value> = body["applied_roles"].as_array().unwrap();
-    assert!(
-        applied.is_empty(),
-        "roles must not auto-assign when a free-text question was answered"
-    );
+    assert_eq!(applied, &vec![json!(role.id)]);
 
     let me: MeResponse = server
         .get("/me")
         .authorization_bearer(&user_token)
         .await
         .json();
-    assert!(
-        !me.roles.iter().any(|r| r.id == role.id),
-        "mapped role must not land on the user when the submission includes free text"
-    );
+    assert!(me.roles.iter().any(|r| r.id == role.id));
+}
+
+/// `GET /survey/current` tells the caller whether it has answered, so a
+/// client prompts only those who have not (Wavvon-clients#745).
+#[tokio::test]
+async fn the_current_survey_says_whether_the_caller_answered() {
+    let server = common::setup().await;
+    let owner = Identity::generate();
+    let owner_token = common::authenticate(&server, &owner).await;
+    let survey_id = "survey-answered-1";
+    server
+        .put("/admin/survey")
+        .authorization_bearer(&owner_token)
+        .json(&sample_survey(survey_id, true))
+        .await
+        .assert_status_ok();
+
+    let user = Identity::generate();
+    let user_token = common::authenticate(&server, &user).await;
+    let before: Value = server
+        .get("/survey/current")
+        .authorization_bearer(&user_token)
+        .await
+        .json();
+    assert_eq!(before["answered"], false, "{before}");
+
+    server
+        .post("/survey/submit")
+        .authorization_bearer(&user_token)
+        .json(&json!({
+            "survey_id": survey_id,
+            "answers": [{ "question_id": "q1", "choice_id": "c1" }]
+        }))
+        .await
+        .assert_status_ok();
+    let after: Value = server
+        .get("/survey/current")
+        .authorization_bearer(&user_token)
+        .await
+        .json();
+    assert_eq!(after["answered"], true, "{after}");
+
+    // Someone else's answer is not the owner's.
+    let owner_view: Value = server
+        .get("/survey/current")
+        .authorization_bearer(&owner_token)
+        .await
+        .json();
+    assert_eq!(owner_view["answered"], false, "{owner_view}");
 }

@@ -62,7 +62,7 @@ async fn directory_sign_returns_valid_signature() {
         .json(&json!({
             "hub_url": "https://hub.example.com",
             "tags": ["rust", "gaming", "art"],
-            "language": "en",
+            "languages": ["en"],
             "bio": "A friendly community hub",
         }))
         .await;
@@ -78,7 +78,7 @@ async fn directory_sign_returns_valid_signature() {
     let parsed: serde_json::Value = serde_json::from_str(canonical).unwrap();
     assert_eq!(parsed["bio"], "A friendly community hub");
     assert_eq!(parsed["hub_url"], "https://hub.example.com");
-    assert_eq!(parsed["language"], "en");
+    assert_eq!(parsed["languages"], json!(["en"]));
 
     // Tags must be sorted alphabetically in the payload.
     let tags: Vec<&str> = parsed["tags"]
@@ -89,14 +89,14 @@ async fn directory_sign_returns_valid_signature() {
         .collect();
     assert_eq!(tags, vec!["art", "gaming", "rust"]);
 
-    // JSON keys must be alphabetically ordered (bio < hub_url < language < nonce < tags).
+    // JSON keys must be alphabetically ordered (bio < hub_url < languages < nonce < tags).
     let keys: Vec<&str> = parsed
         .as_object()
         .unwrap()
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(keys, vec!["bio", "hub_url", "language", "nonce", "tags"]);
+    assert_eq!(keys, vec!["bio", "hub_url", "languages", "nonce", "tags"]);
 
     // The signature must verify against the hub's public key.
     let sig_bytes = hex::decode(sig_hex).unwrap();
@@ -114,7 +114,7 @@ async fn directory_sign_rejects_unauthenticated() {
         .json(&json!({
             "hub_url": "https://hub.example.com",
             "tags": [],
-            "language": "en",
+            "languages": ["en"],
             "bio": "bio",
         }))
         .await;
@@ -139,10 +139,30 @@ async fn directory_sign_rejects_non_admin() {
         .json(&json!({
             "hub_url": "https://hub.example.com",
             "tags": [],
-            "language": "en",
+            "languages": ["en"],
             "bio": "bio",
         }))
         .await;
 
     resp.assert_status_forbidden();
+}
+
+/// Rejection: more than five language codes is refused, as on the hub card.
+#[tokio::test]
+async fn directory_sign_rejects_too_many_languages() {
+    let (server, owner) = setup().await;
+    let token = authenticate(&server, &owner).await;
+
+    let resp = server
+        .post("/admin/directory-sign")
+        .authorization_bearer(&token)
+        .json(&json!({
+            "hub_url": "https://hub.example.com",
+            "tags": [],
+            "languages": ["en", "it", "de", "es", "fr", "pt"],
+            "bio": "bio",
+        }))
+        .await;
+
+    resp.assert_status_bad_request();
 }

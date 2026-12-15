@@ -313,16 +313,19 @@ async fn upload_rejects_bad_format() {
     assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
 }
 
+/// There is no count cap: how many clips a hub holds is its operator's call
+/// (#448). The list pages in the hub's dialect, by name, without gaps or
+/// repeats.
 #[tokio::test]
-async fn upload_rejects_fifty_first_clip() {
+async fn no_clip_cap_and_the_list_pages() {
     let (base, _state, _guard) = start_hub().await;
     let owner_token = authenticate_http(&base, &Identity::generate()).await;
 
-    for i in 0..50 {
+    for i in 0..51 {
         let resp = upload_clip(
             &base,
             &owner_token,
-            &format!("clip-{i}"),
+            &format!("clip-{i:02}"),
             None,
             build_ogg_opus(500),
         )
@@ -330,12 +333,35 @@ async fn upload_rejects_fifty_first_clip() {
         assert_eq!(
             resp.status(),
             reqwest::StatusCode::CREATED,
-            "clip {i} should upload successfully"
+            "clip {i} should upload"
         );
     }
 
-    let resp = upload_clip(&base, &owner_token, "clip-51", None, build_ogg_opus(500)).await;
-    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let client = reqwest::Client::new();
+    let mut names = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut url = format!("{base}/soundboard?limit=20");
+        if let Some(c) = &cursor {
+            url.push_str(&format!("&cursor={c}"));
+        }
+        let page: Vec<Value> = client
+            .get(url)
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        cursor = page.last().map(|c| c["id"].as_str().unwrap().to_string());
+        names.extend(page.iter().map(|c| c["name"].as_str().unwrap().to_string()));
+    }
+    let expected: Vec<String> = (0..51).map(|i| format!("clip-{i:02}")).collect();
+    assert_eq!(names, expected);
 }
 
 // ---------------------------------------------------------------------------
@@ -429,7 +455,14 @@ async fn played_broadcasts_soundboard_played_to_channel() {
     let role_id = create_role(&base, &owner_token, "Speaker", &["voice.soundboard.use"]).await;
     assign_role(&base, &owner_token, &member.public_key_hex(), &role_id).await;
 
-    let resp = upload_clip(&base, &owner_token, "Airhorn", None, build_ogg_opus(1_000)).await;
+    let resp = upload_clip(
+        &base,
+        &owner_token,
+        "Airhorn",
+        Some("📯"),
+        build_ogg_opus(1_000),
+    )
+    .await;
     let clip: Value = resp.json().await.unwrap();
     let clip_id = clip["id"].as_str().unwrap().to_string();
 
@@ -477,6 +510,7 @@ async fn played_broadcasts_soundboard_played_to_channel() {
     assert_eq!(event["channel_id"], ch.id);
     assert_eq!(event["clip_id"], clip_id);
     assert_eq!(event["clip_name"], "Airhorn");
+    assert_eq!(event["emoji"], "📯");
     assert_eq!(event["public_key"], member.public_key_hex());
 }
 
@@ -535,4 +569,240 @@ async fn played_rejects_member_without_use_soundboard() {
         .await
         .unwrap();
     assert_eq!(played.status(), reqwest::StatusCode::FORBIDDEN);
+}
+
+/// A hub starts with a default soundboard, installed once (#447): six clips
+/// with an emoji and no uploader, reported as "". A deleted default does not
+/// come back on the next start.
+#[tokio::test]
+async fn default_soundboard_is_installed_once() {
+    let (base, state, _guard) = start_hub().await;
+    let owner_token = authenticate_http(&base, &Identity::generate()).await;
+    let client = reqwest::Client::new();
+    let list = |client: reqwest::Client, token: String| {
+        let base = base.clone();
+        async move {
+            client
+                .get(format!("{base}/soundboard"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .json::<Vec<Value>>()
+                .await
+                .unwrap()
+        }
+    };
+
+    wavvon_hub::routes::soundboard::seed_default_clips(&state.db)
+        .await
+        .unwrap();
+    let clips = list(client.clone(), owner_token.clone()).await;
+    assert_eq!(clips.len(), 6);
+    assert!(clips
+        .iter()
+        .all(|c| c["uploader"] == "" && c["emoji"].is_string()));
+
+    let first = clips[0]["id"].as_str().unwrap().to_string();
+    let deleted = client
+        .delete(format!("{base}/soundboard/{first}"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), reqwest::StatusCode::NO_CONTENT);
+
+    wavvon_hub::routes::soundboard::seed_default_clips(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(list(client, owner_token).await.len(), 5);
+}
+
+async fn patch_clip_secs(base: &str, token: &str, secs: i64) -> reqwest::Response {
+    reqwest::Client::new()
+        .patch(format!("{base}/soundboard/settings"))
+        .bearer_auth(token)
+        .json(&json!({ "max_clip_secs": secs }))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn clip_limit_defaults_and_follows_the_setting() {
+    let (base, _state, _guard) = start_hub().await;
+    let owner = authenticate_http(&base, &Identity::generate()).await;
+    let member = authenticate_http(&base, &Identity::generate()).await;
+
+    let get = |token: String| {
+        let base = base.clone();
+        async move {
+            reqwest::Client::new()
+                .get(format!("{base}/soundboard/settings"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let s = get(member.clone()).await;
+    assert_eq!(s["max_clip_secs"], 10);
+    assert_eq!(s["max_clip_bytes"], 512 * 1024);
+
+    assert_eq!(
+        upload_clip(&base, &owner, "Long", None, build_ogg_opus(30_000))
+            .await
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    assert!(patch_clip_secs(&base, &owner, 40)
+        .await
+        .status()
+        .is_success());
+    let s = get(member).await;
+    assert_eq!(s["max_clip_secs"], 40);
+    assert_eq!(s["max_clip_bytes"], 4 * 512 * 1024);
+    assert_eq!(
+        upload_clip(&base, &owner, "Long", None, build_ogg_opus(30_000))
+            .await
+            .status(),
+        reqwest::StatusCode::CREATED
+    );
+    assert_eq!(
+        upload_clip(&base, &owner, "Longer", None, build_ogg_opus(45_000))
+            .await
+            .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    assert!(patch_clip_secs(&base, &owner, 2)
+        .await
+        .status()
+        .is_success());
+    let list: Value = reqwest::Client::new()
+        .get(format!("{base}/soundboard"))
+        .bearer_auth(&owner)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(list
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["name"] == "Long" && c["duration_ms"] == 30_000));
+}
+
+#[tokio::test]
+async fn clip_limit_setting_is_bounded_and_manager_only() {
+    let (base, _state, _guard) = start_hub().await;
+    let owner = authenticate_http(&base, &Identity::generate()).await;
+    let member = authenticate_http(&base, &Identity::generate()).await;
+
+    for bad in [0, 61, -5] {
+        assert_eq!(
+            patch_clip_secs(&base, &owner, bad).await.status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        patch_clip_secs(&base, &member, 20).await.status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PATCH /soundboard/:id — the clip's icon
+// ---------------------------------------------------------------------------
+
+async fn patch_clip(base: &str, token: &str, id: &str, body: Value) -> reqwest::Response {
+    reqwest::Client::new()
+        .patch(format!("{base}/soundboard/{id}"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_clip_icon_is_changed_and_cleared_in_place() {
+    let (base, _state, _guard) = start_hub().await;
+    let owner_token = authenticate_http(&base, &Identity::generate()).await;
+    let clip: Value = upload_clip(
+        &base,
+        &owner_token,
+        "Horn",
+        Some("📯"),
+        build_ogg_opus(1_000),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let id = clip["id"].as_str().unwrap();
+
+    let r = patch_clip(&base, &owner_token, id, json!({ "emoji": "🚀" })).await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    let updated: Value = r.json().await.unwrap();
+    assert_eq!(updated["id"], clip["id"]);
+    assert_eq!(updated["name"], "Horn");
+    assert_eq!(updated["emoji"], "🚀");
+    assert_eq!(updated["duration_ms"], clip["duration_ms"]);
+
+    let r = patch_clip(&base, &owner_token, id, json!({ "emoji": null })).await;
+    assert_eq!(r.json::<Value>().await.unwrap()["emoji"], Value::Null);
+    let r = patch_clip(&base, &owner_token, id, json!({ "emoji": "🎉" })).await;
+    assert_eq!(r.json::<Value>().await.unwrap()["emoji"], "🎉");
+    let r = patch_clip(&base, &owner_token, id, json!({ "emoji": "" })).await;
+    assert_eq!(r.json::<Value>().await.unwrap()["emoji"], Value::Null);
+
+    let list: Vec<Value> = reqwest::Client::new()
+        .get(format!("{base}/soundboard"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listed = list.iter().find(|c| c["id"] == clip["id"]).unwrap();
+    assert_eq!(listed["emoji"], Value::Null);
+
+    let r = patch_clip(
+        &base,
+        &owner_token,
+        "no-such-clip",
+        json!({ "emoji": "🚀" }),
+    )
+    .await;
+    assert_eq!(r.status(), reqwest::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn changing_a_clip_icon_needs_manage_soundboard() {
+    let (base, _state, _guard) = start_hub().await;
+    let owner_token = authenticate_http(&base, &Identity::generate()).await;
+    let member_token = authenticate_http(&base, &Identity::generate()).await;
+    let clip: Value = upload_clip(
+        &base,
+        &owner_token,
+        "Horn",
+        Some("📯"),
+        build_ogg_opus(1_000),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let id = clip["id"].as_str().unwrap();
+
+    let r = patch_clip(&base, &member_token, id, json!({ "emoji": "🚀" })).await;
+    assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
 }

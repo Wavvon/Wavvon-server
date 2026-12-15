@@ -260,6 +260,12 @@ pub async fn run(
         .await?;
     }
 
+    // A new hub starts with a soundboard (#447). Non-fatal: a hub that cannot
+    // write its uploads directory still serves, with an empty soundboard.
+    if let Err(e) = wavvon_hub::routes::soundboard::seed_default_clips(&db).await {
+        tracing::warn!("default soundboard not installed: {e}");
+    }
+
     // If owner_pubkey is configured, seed that key as the hub owner before
     // serving any traffic. Idempotent: skipped if the key is already owner.
     // The farm sets this when spawning a hub created by a specific user.
@@ -379,7 +385,6 @@ pub async fn run(
     )>(4096);
     let (voice_event_tx, _) = broadcast::channel(1024);
     let (dm_tx, _) = broadcast::channel(1024);
-    let (screen_share_tx, _) = broadcast::channel(1024);
 
     // Farm integration: fetch the farm pubkey from farm_url if set.
     let farm_url = settings.farm_url.clone();
@@ -452,6 +457,7 @@ pub async fn run(
         http_client,
         voice_channels: RwLock::new(HashMap::new()),
         voice_last_active: RwLock::new(HashMap::new()),
+        voice_self_state: RwLock::new(HashMap::new()),
         voice_sender_ids: RwLock::new(HashMap::new()),
         voice_next_sender_id: RwLock::new(HashMap::new()),
         voice_udp_port,
@@ -465,7 +471,6 @@ pub async fn run(
         online_users: RwLock::new(HashMap::new()),
         screen_shares: RwLock::new(HashMap::new()),
         federated_masters: RwLock::new(HashMap::new()),
-        screen_share_tx,
         app_sessions: RwLock::new(HashMap::new()),
         farm_url,
         cached_farm_pubkey,
@@ -481,6 +486,7 @@ pub async fn run(
         voice_outbound_loss: RwLock::new(HashMap::new()),
         staging_voice_grants: RwLock::new(HashMap::new()),
         voice_talk_blocked: RwLock::new(std::collections::HashSet::new()),
+        voice_pins: RwLock::new(HashMap::new()),
         voice_pending_binds: RwLock::new(HashMap::new()),
         ws_key_senders: RwLock::new(HashMap::new()),
         rate_limiters: Default::default(),
@@ -492,10 +498,6 @@ pub async fn run(
         allow_private_webhooks: settings.allow_private_webhooks,
         accept_unbound_auth: false,
         metrics_enabled: settings.metrics,
-        http_video_stream_budget: settings.http_video_stream_budget as usize,
-        webhook_circuit: Arc::new(tokio::sync::Mutex::new(
-            wavvon_hub::state::WebhookCircuit::default(),
-        )),
         lan_mode: settings.lan_mode,
         lan_tls_mode: lan_tls_tier.clone(),
         lan_fingerprint: lan_fingerprint.clone(),
@@ -571,9 +573,6 @@ pub async fn run(
 
     // Sync federated ban lists from subscribed sources every 6 hours.
     wavvon_hub::banlist_worker::spawn(state.clone());
-
-    // Poll known cert issuers for revocations every 6 hours.
-    wavvon_hub::cert_revocation_worker::spawn(state.clone());
 
     // Poll known subkey issuers for revocations every 6 hours.
     wavvon_hub::subkey_revocation_worker::spawn(state.clone());

@@ -161,6 +161,87 @@ async fn patch_tags_rejects_invalid_chars() {
 }
 
 #[tokio::test]
+async fn tag_emoji_set_kept_and_cleared() {
+    let (server, owner) = setup().await;
+    let token = authenticate(&server, &owner).await;
+
+    let body: Value = server
+        .patch("/admin/settings/tags")
+        .authorization_bearer(&token)
+        .json(&json!({ "tags": ["boardgames", "rust"], "emoji": { "BoardGames": "🎲" } }))
+        .await
+        .json();
+    assert_eq!(body["tags"], json!(["boardgames", "rust"]));
+    assert_eq!(body["emoji"], json!({ "boardgames": "🎲" }));
+
+    let info: Value = server.get("/info").await.json();
+    assert_eq!(info["self_tags"], json!(["boardgames", "rust"]));
+    assert_eq!(info["self_tag_emoji"], json!({ "boardgames": "🎲" }));
+
+    // A PATCH without `emoji` keeps the emoji of the tags that stay.
+    let body: Value = server
+        .patch("/admin/settings/tags")
+        .authorization_bearer(&token)
+        .json(&json!({ "tags": ["boardgames"] }))
+        .await
+        .json();
+    assert_eq!(body["emoji"], json!({ "boardgames": "🎲" }));
+
+    // Dropping a tag drops its emoji.
+    server
+        .patch("/admin/settings/tags")
+        .authorization_bearer(&token)
+        .json(&json!({ "tags": ["rust"] }))
+        .await
+        .assert_status_ok();
+    let body: Value = server
+        .patch("/admin/settings/tags")
+        .authorization_bearer(&token)
+        .json(&json!({ "tags": ["rust", "boardgames"] }))
+        .await
+        .json();
+    assert_eq!(body["emoji"], json!({}));
+
+    // An empty value clears it.
+    server
+        .patch("/admin/settings/tags")
+        .authorization_bearer(&token)
+        .json(&json!({ "tags": ["rust"], "emoji": { "rust": "🦀" } }))
+        .await
+        .assert_status_ok();
+    let body: Value = server
+        .patch("/admin/settings/tags")
+        .authorization_bearer(&token)
+        .json(&json!({ "tags": ["rust"], "emoji": { "rust": "" } }))
+        .await
+        .json();
+    assert_eq!(body["emoji"], json!({}));
+    let info: Value = server.get("/info").await.json();
+    assert_eq!(info["self_tag_emoji"], json!({}));
+}
+
+#[tokio::test]
+async fn tag_emoji_rejects_text_and_unknown_tags() {
+    let (server, owner) = setup().await;
+    let token = authenticate(&server, &owner).await;
+
+    for bad in ["x", "🎲🎲", "ok 🎲"] {
+        server
+            .patch("/admin/settings/tags")
+            .authorization_bearer(&token)
+            .json(&json!({ "tags": ["games"], "emoji": { "games": bad } }))
+            .await
+            .assert_status_bad_request();
+    }
+    server
+        .patch("/admin/settings/tags")
+        .authorization_bearer(&token)
+        .json(&json!({ "tags": ["games"], "emoji": { "other": "🎲" } }))
+        .await
+        .assert_status_bad_request();
+}
+
+#[tokio::test]
 async fn tags_appear_in_info() {
     let (server, owner) = setup().await;
     let token = authenticate(&server, &owner).await;
@@ -248,6 +329,7 @@ async fn badge_offer_happy_path() {
         .json(&json!({
             "from_hub_pubkey": issuer.public_key_hex(),
             "from_hub_url": "https://issuer.example.com",
+            "from_hub_name": "Tavola Rotonda",
             "label": "alliance-member",
             "note": "Welcome to the alliance",
             "payload": payload_json,
@@ -267,6 +349,7 @@ async fn badge_offer_happy_path() {
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0]["label"], "alliance-member");
     assert_eq!(arr[0]["from_hub_url"], "https://issuer.example.com");
+    assert_eq!(arr[0]["from_hub_name"], "Tavola Rotonda");
 }
 
 #[tokio::test]
@@ -348,6 +431,7 @@ async fn accept_badge_moves_to_held() {
         .json(&json!({
             "from_hub_pubkey": issuer.public_key_hex(),
             "from_hub_url": "https://issuer.example.com",
+            "from_hub_name": "Orbita 7",
             "label": "raid-certified",
             "note": null,
             "payload": payload_json,
@@ -391,6 +475,7 @@ async fn accept_badge_moves_to_held() {
     let held_arr = held.as_array().unwrap();
     assert_eq!(held_arr.len(), 1);
     assert_eq!(held_arr[0]["label"], "raid-certified");
+    assert_eq!(held_arr[0]["issuer_name"], "Orbita 7");
 
     // Badge should appear in /info.
     let info_after: Value = server.get("/info").await.json();
@@ -550,4 +635,65 @@ async fn badge_admin_routes_require_auth() {
         .delete("/badges/fake-id")
         .await
         .assert_status_unauthorized();
+}
+
+/// #536: an offer from an issuer that predates the name lists it as null, and
+/// a name past the bound is refused.
+#[tokio::test]
+async fn badge_offer_issuer_name_is_optional_and_bounded() {
+    let (server, owner) = setup().await;
+    let token = authenticate(&server, &owner).await;
+    let info: Value = server.get("/info").await.json();
+    let hub_pubkey = info["public_key"].as_str().unwrap().to_string();
+    let issuer = Identity::generate();
+
+    let (payload_json, sig_hex) =
+        build_badge_offer(&issuer, "https://issuer.example.com", &hub_pubkey, "long");
+    server
+        .post("/federation/badge-offer")
+        .json(&json!({
+            "from_hub_pubkey": issuer.public_key_hex(),
+            "from_hub_url": "https://issuer.example.com",
+            "from_hub_name": "x".repeat(201),
+            "label": "long",
+            "payload": payload_json,
+            "signature": sig_hex,
+        }))
+        .await
+        .assert_status(axum::http::StatusCode::BAD_REQUEST);
+
+    let (payload_json, sig_hex) =
+        build_badge_offer(&issuer, "https://issuer.example.com", &hub_pubkey, "old");
+    server
+        .post("/federation/badge-offer")
+        .json(&json!({
+            "from_hub_pubkey": issuer.public_key_hex(),
+            "from_hub_url": "https://issuer.example.com",
+            "label": "old",
+            "payload": payload_json,
+            "signature": sig_hex,
+        }))
+        .await
+        .assert_status(axum::http::StatusCode::CREATED);
+
+    let pending: Value = server
+        .get("/badges/pending")
+        .authorization_bearer(&token)
+        .await
+        .json();
+    let arr = pending.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert!(arr[0]["from_hub_name"].is_null());
+    let offer_id = arr[0]["id"].as_str().unwrap().to_string();
+    server
+        .post(&format!("/badges/pending/{offer_id}/accept"))
+        .authorization_bearer(&token)
+        .await
+        .assert_status(axum::http::StatusCode::NO_CONTENT);
+    let held: Value = server
+        .get("/badges")
+        .authorization_bearer(&token)
+        .await
+        .json();
+    assert!(held.as_array().unwrap()[0]["issuer_name"].is_null());
 }

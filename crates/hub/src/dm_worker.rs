@@ -143,7 +143,7 @@ pub async fn tick(state: &AppState) -> Result<(), sqlx::Error> {
             }
         }
     }
-    tick_member_changes(state, now).await
+    Ok(())
 }
 
 /// A row that cannot be rebuilt is not the same failure as a database that
@@ -163,7 +163,7 @@ async fn load_envelope(
     state: &AppState,
     message_id: &str,
 ) -> Result<Option<FederatedDmRequest>, LoadEnvelopeError> {
-    use crate::routes::dm_models::{EncryptedDmEnvelope, GroupEncryptedEnvelope};
+    use crate::routes::dm_models::EncryptedDmEnvelope;
 
     #[allow(clippy::type_complexity)]
     let Some(msg): Option<(
@@ -176,11 +176,9 @@ async fn load_envelope(
         i64,
         bool,
         Option<String>,
-        bool,
     )> = sqlx::query_as(
         "SELECT id, conversation_id, sender, content, attachments, signature, created_at,
-                COALESCE(is_encrypted, FALSE), ciphertext_json,
-                COALESCE(is_group_encrypted, FALSE)
+                COALESCE(is_encrypted, FALSE), ciphertext_json
          FROM dm_messages WHERE id = $1",
     )
     .bind(message_id)
@@ -210,7 +208,6 @@ async fn load_envelope(
         .unwrap_or_default();
 
     let is_encrypted = msg.7;
-    let is_group_encrypted = msg.9;
 
     // A row that says "encrypted" whose stored envelope will not parse used to
     // be delivered anyway — an encrypted DM carrying nothing, which at the far
@@ -235,15 +232,6 @@ async fn load_envelope(
         None => None,
     };
 
-    let group_encrypted_envelope = match envelope_json(is_group_encrypted, "is_group_encrypted")? {
-        Some(s) => Some(
-            serde_json::from_str::<GroupEncryptedEnvelope>(s).map_err(|e| {
-                LoadEnvelopeError::Unreadable(format!("unparsable GroupEncryptedEnvelope: {e}"))
-            })?,
-        ),
-        None => None,
-    };
-
     // Re-derive the top-level signer_cert from the stored envelope so a
     // retried delivery carries the same cert-chained attribution proof the
     // original send did (see dm_models.rs::FederatedDmRequest::signer_cert).
@@ -262,7 +250,6 @@ async fn load_envelope(
         signature: msg.5,
         created_at: msg.6,
         encrypted_envelope,
-        group_encrypted_envelope,
         sender_hub_url: None,
         signer_cert,
         // Set per row by the caller: the message is neither an original nor a
@@ -277,46 +264,4 @@ struct OutboxRow {
     recipient_hub_url: String,
     attempts: i64,
     mirror: bool,
-}
-
-/// Same schedule for queued group membership changes. They are applied in
-/// `issued_at` order wherever they land, so retrying one late is harmless.
-async fn tick_member_changes(state: &AppState, now: i64) -> Result<(), sqlx::Error> {
-    let due: Vec<(i64, String, String, i32)> = sqlx::query_as(
-        "SELECT id, recipient_hub_url, payload, attempts FROM dm_member_change_outbox
-         WHERE bounced_at IS NULL AND next_attempt_at <= $1
-         ORDER BY id LIMIT 100",
-    )
-    .bind(now)
-    .fetch_all(&state.db)
-    .await?;
-
-    for (id, url, payload, attempts) in due {
-        match crate::routes::dms::deliver_member_change(state, &url, &payload).await {
-            Ok(()) => {
-                sqlx::query("DELETE FROM dm_member_change_outbox WHERE id = $1")
-                    .bind(id)
-                    .execute(&state.db)
-                    .await?;
-            }
-            Err(err) => {
-                let (next_at, bounced) = match BACKOFF_SECS.get(attempts as usize) {
-                    Some(secs) => (now + secs, None),
-                    None => (now, Some(now)),
-                };
-                sqlx::query(
-                    "UPDATE dm_member_change_outbox
-                     SET attempts = attempts + 1, next_attempt_at = $1, last_error = $2, bounced_at = $3
-                     WHERE id = $4",
-                )
-                .bind(next_at)
-                .bind(&err)
-                .bind(bounced)
-                .bind(id)
-                .execute(&state.db)
-                .await?;
-            }
-        }
-    }
-    Ok(())
 }

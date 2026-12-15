@@ -8,6 +8,7 @@ pub(super) mod app;
 pub(super) mod chat;
 pub(super) mod mini_app;
 pub(super) mod screen;
+pub(super) mod stream_rtc;
 pub(super) mod voice;
 
 type WsTx = futures_util::stream::SplitSink<WebSocket, Message>;

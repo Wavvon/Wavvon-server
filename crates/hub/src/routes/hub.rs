@@ -7,7 +7,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::middleware::AuthUser;
-use crate::permissions::{self, HUB_ADMISSION, HUB_SETTINGS, MEMBERS_READ, MODERATION_SETTINGS};
+use crate::permissions::{self, HUB_ADMISSION, HUB_SETTINGS, MEMBERS_READ};
 use crate::routes::paging::PageQuery;
 use crate::routes::role_models::RoleResponse;
 use crate::state::AppState;
@@ -17,10 +17,14 @@ use crate::state::AppState;
 pub async fn update_hub(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
-    Json(req): Json<UpdateHubRequest>,
+    Json(body): Json<serde_json::Value>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(HUB_SETTINGS)?;
+
+    let req: UpdateHubRequest = serde_json::from_value(body.clone())
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+    let before = settings_digest(&state.db).await?;
 
     if let Some(name) = req.name.as_deref() {
         let trimmed = name.trim();
@@ -50,38 +54,10 @@ pub async fn update_hub(
     if let Some(d) = req.max_channel_depth {
         upsert_setting(&state.db, "max_channel_depth", &d.to_string()).await?;
     }
-    if let Some(label) = req.welcome_label.as_deref() {
-        if label.chars().count() > 100 {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "welcome_label must be at most 100 characters".to_string(),
-            ));
-        }
-        upsert_setting(&state.db, "welcome_label", label).await?;
-    }
-    // Longer than welcome_label because it is a sentence or two rather than a
-    // byline, and still capped: it renders inside a dialog, and an operator
-    // with a wall of text at the moment someone is leaving is the abuse this
-    // bound exists for.
-    if let Some(label) = req.farewell_label.as_deref() {
-        if label.chars().count() > 280 {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "farewell_label must be at most 280 characters".to_string(),
-            ));
-        }
-        upsert_setting(&state.db, "farewell_label", label).await?;
-    }
-    if let Some(invite_url) = req.welcome_invite_url.as_deref() {
-        if !invite_url.is_empty() {
-            validate_welcome_invite_url(invite_url)?;
-        }
-        upsert_setting(&state.db, "welcome_invite_url", invite_url).await?;
-    }
     if let Some(role_id) = req.default_invite_role_id.as_deref() {
         if role_id.is_empty() {
             // Empty string clears the setting, matching the convention used
-            // by `icon` and `welcome_invite_url` above.
+            // by `icon` above.
             upsert_setting(&state.db, "default_invite_role_id", "").await?;
         } else {
             let role_priority: i64 = sqlx::query_scalar("SELECT priority FROM roles WHERE id = $1")
@@ -122,6 +98,15 @@ pub async fn update_hub(
             }
             upsert_setting(&state.db, "default_invite_role_id", role_id).await?;
         }
+    }
+    if let Some(langs) = req.spoken_languages.as_ref() {
+        if !valid_language_codes(langs) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "spoken_languages holds up to 5 language codes".to_string(),
+            ));
+        }
+        upsert_setting(&state.db, "spoken_languages", &langs.join(",")).await?;
     }
     if let Some(tz) = req.timezone.as_deref() {
         validate_timezone(tz)?;
@@ -243,6 +228,19 @@ pub async fn update_hub(
     req.stickers.apply(&state.db).await?;
     req.attachments.apply(&state.db).await?;
 
+    let fields = changed_fields(&body, &before, &settings_digest(&state.db).await?);
+    if !fields.is_empty() {
+        crate::apps::events::publish_hub_event(
+            &state,
+            "hub.updated",
+            Some(&user.public_key),
+            None,
+            None,
+            serde_json::json!({ "fields": fields }),
+        )
+        .await;
+    }
+
     let json: std::sync::Arc<str> = std::sync::Arc::from(
         serde_json::to_string(&crate::routes::chat_models::WsServerMessage::HubUpdated)
             .unwrap()
@@ -253,6 +251,52 @@ pub async fn update_hub(
         .send((crate::routes::chat_models::ChatEvent::HubUpdated, json));
 
     Ok(StatusCode::OK)
+}
+
+/// A hash of every stored setting, to tell afterwards which ones a request
+/// actually changed: a settings page saves its whole form, and recording every
+/// field it sent would say "changed eleven things" about one.
+async fn settings_digest(
+    db: &sqlx::PgPool,
+) -> Result<HashMap<String, Option<String>>, (StatusCode, String)> {
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT key, md5(value) FROM hub_settings")
+            .fetch_all(db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    Ok(rows.into_iter().collect())
+}
+
+/// The `PATCH /hub` fields whose stored value differs between the two
+/// digests, sorted. Limited to the fields `body` named, so a setting another
+/// route wrote meanwhile is not put down to this request.
+fn changed_fields(
+    body: &serde_json::Value,
+    before: &HashMap<String, Option<String>>,
+    after: &HashMap<String, Option<String>>,
+) -> Vec<String> {
+    let Some(sent) = body.as_object() else {
+        return Vec::new();
+    };
+    let field_of = |key: &str| -> String {
+        match key {
+            "hub_name" => "name",
+            "hub_description" => "description",
+            "hub_icon" => "icon",
+            "hub_timezone" => "timezone",
+            "landing_image_mime" => "landing_image",
+            k if k.starts_with("stream_max_") => "stream_limits",
+            k => k,
+        }
+        .to_string()
+    };
+    let changed: std::collections::BTreeSet<String> = after
+        .iter()
+        .filter(|(key, value)| before.get(*key) != Some(*value))
+        .map(|(key, _)| field_of(key))
+        .filter(|field| sent.contains_key(field))
+        .collect();
+    changed.into_iter().collect()
 }
 
 /// Validates the operator-supplied hub timezone (an IANA timezone name, e.g.
@@ -275,29 +319,6 @@ fn validate_timezone(tz: &str) -> Result<(), (StatusCode, String)> {
             "timezone contains invalid characters".to_string(),
         ));
     }
-    Ok(())
-}
-
-/// Validates the operator-supplied welcome invite link (Feature: welcome
-/// invite banner). Must parse as a URL and use either `https://` (a
-/// federation-style invite to another hub) or `wavvon://` (an in-app deep
-/// link). Callers should skip this check for an empty string, which clears
-/// the setting.
-fn validate_welcome_invite_url(raw: &str) -> Result<(), (StatusCode, String)> {
-    let parsed = url::Url::parse(raw).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            "welcome_invite_url is not a valid URL".to_string(),
-        )
-    })?;
-
-    if parsed.scheme() != "https" && parsed.scheme() != "wavvon" {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "welcome_invite_url must use https:// or wavvon://".to_string(),
-        ));
-    }
-
     Ok(())
 }
 
@@ -324,6 +345,8 @@ pub async fn list_pending(
          ) a ON TRUE
          WHERE u.approval_status = 'pending'
            AND a.rejected IS NOT TRUE
+           AND NOT EXISTS (SELECT 1 FROM admission_rejections r
+                           WHERE r.pubkey = u.public_key AND r.decided_at > $3)
            AND ($1::text IS NULL OR (u.first_seen_at, u.public_key) >
                 ((SELECT first_seen_at FROM users WHERE public_key = $1), $1))
          ORDER BY u.first_seen_at, u.public_key
@@ -331,6 +354,9 @@ pub async fn list_pending(
     )
     .bind(page.cursor())
     .bind(page.limit())
+    .bind(
+        crate::auth::handlers::unix_timestamp() - crate::routes::application::REAPPLY_COOLDOWN_SECS,
+    )
     .fetch_all(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -377,45 +403,6 @@ pub async fn approve_user(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     Ok(StatusCode::OK)
-}
-
-/// GET /admin/settings/pow — returns the current min_pow_level setting.
-pub async fn get_pow_settings(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-) -> Result<Json<PowSettingsResponse>, (StatusCode, String)> {
-    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-    perms.require(HUB_SETTINGS)?;
-
-    let min_pow_level: u8 = read_setting(&state.db, "min_pow_level")
-        .await
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-
-    Ok(Json(PowSettingsResponse { min_pow_level }))
-}
-
-/// PATCH /admin/settings/pow — updates the min_pow_level setting.
-pub async fn patch_pow_settings(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-    Json(req): Json<PowSettingsRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-    perms.require(HUB_SETTINGS)?;
-
-    upsert_setting(&state.db, "min_pow_level", &req.min_pow_level.to_string()).await?;
-    Ok(StatusCode::OK)
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct PowSettingsResponse {
-    pub min_pow_level: u8,
-}
-
-#[derive(Deserialize)]
-pub struct PowSettingsRequest {
-    pub min_pow_level: u8,
 }
 
 /// Read-only admin view of hub-wide settings for the Overview tab.
@@ -473,6 +460,16 @@ pub async fn get_hub_settings(
 
     let name_color_mode = crate::routes::users::name_color_mode(&state.db).await;
 
+    // Same parsing and defaults as the readers that enforce them
+    // (auth::handlers for the lobby, routes::challenge for the difficulty).
+    let lobby_enabled: bool = read_setting(&state.db, "lobby_enabled")
+        .await
+        .map(|v| v == "1")
+        .unwrap_or(true);
+    let challenge_difficulty: String = read_setting(&state.db, "challenge_difficulty")
+        .await
+        .unwrap_or_else(|| "easy".to_string());
+
     Ok(Json(HubSettings {
         require_approval,
         invite_only,
@@ -484,6 +481,8 @@ pub async fn get_hub_settings(
         afk_channel_id,
         afk_timeout_secs,
         name_color_mode,
+        lobby_enabled,
+        challenge_difficulty,
         max_attachment_bytes,
         max_upload_bytes,
         max_preview_image_bytes,
@@ -752,6 +751,13 @@ pub struct HubSettings {
     /// "user_only", "none". Defaults to "role_over_user" when unset.
     #[serde(default = "default_name_color_mode")]
     pub name_color_mode: String,
+    /// Waiting-room switch (`PATCH /admin/settings/lobby`). Defaults to true.
+    #[serde(default = "default_true")]
+    pub lobby_enabled: bool,
+    /// Anti-spam challenge difficulty, "easy" or "medium"
+    /// (`PATCH /admin/settings/challenge`). Defaults to "easy".
+    #[serde(default = "default_challenge_difficulty")]
+    pub challenge_difficulty: String,
     /// Largest total attachment payload a single message may carry, in bytes.
     /// Was a compile-time constant, so an operator had no way to change it.
     #[serde(default = "default_attachment_cap")]
@@ -796,6 +802,10 @@ fn default_afk_timeout() -> u32 {
 
 fn default_name_color_mode() -> String {
     "role_over_user".to_string()
+}
+
+fn default_challenge_difficulty() -> String {
+    "easy".to_string()
 }
 
 fn default_true() -> bool {
@@ -856,18 +866,9 @@ pub struct UpdateHubRequest {
     pub min_security_level: Option<u32>,
     #[serde(default)]
     pub max_channel_depth: Option<u32>,
-    /// Label for the welcome invite banner, e.g. "a server by Acme Co."
-    /// Max 100 chars. Empty string clears the setting.
+    /// Languages spoken on the hub, at most 5 codes such as "it" or "pt-BR".
     #[serde(default)]
-    pub welcome_label: Option<String>,
-    /// Invite link shown alongside `welcome_label`. Must be `https://` or
-    /// `wavvon://`. Empty string clears the setting.
-    #[serde(default)]
-    pub welcome_invite_url: Option<String>,
-    /// Farewell shown when someone removes this hub from their device. Plain
-    /// text, max 280 chars. Empty string clears the setting.
-    #[serde(default)]
-    pub farewell_label: Option<String>,
+    pub spoken_languages: Option<Vec<String>>,
     /// Hub-level invite role policy default (invite role policies). Role to
     /// grant a new user who joins via an invite that doesn't itself carry an
     /// explicit `grant_role_id`. Must reference an existing role that does
@@ -939,78 +940,6 @@ pub struct HubBranding {
     pub icon: Option<String>,
 }
 
-/// GET /admin/settings/moderation — returns moderation settings and circuit-breaker state.
-///
-/// Never returns the webhook secret; only a boolean indicating whether one is set.
-pub async fn get_moderation_settings(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-) -> Result<Json<ModerationSettingsResponse>, (StatusCode, String)> {
-    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-    perms.require(MODERATION_SETTINGS)?;
-
-    let webhook_url = read_setting(&state.db, "moderation_webhook_url").await;
-    let webhook_secret_set = read_setting(&state.db, "moderation_webhook_secret")
-        .await
-        .map(|s| !s.is_empty())
-        .unwrap_or(false);
-
-    let (circuit_open, circuit_open_until) = {
-        let circuit = state.webhook_circuit.lock().await;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        match circuit.open_until {
-            Some(until) if now < until => (true, Some(until)),
-            _ => (false, None),
-        }
-    };
-
-    Ok(Json(ModerationSettingsResponse {
-        webhook_url: webhook_url.filter(|s| !s.is_empty()),
-        webhook_secret_set,
-        circuit_open,
-        circuit_open_until,
-    }))
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct ModerationSettingsResponse {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub webhook_url: Option<String>,
-    pub webhook_secret_set: bool,
-    pub circuit_open: bool,
-    pub circuit_open_until: Option<i64>,
-}
-
-/// PATCH /admin/settings/moderation — sets the auto-mod webhook URL and HMAC secret.
-pub async fn patch_moderation_settings(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-    Json(req): Json<ModerationSettingsRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-    perms.require(MODERATION_SETTINGS)?;
-
-    if let Some(url) = req.webhook_url.as_deref() {
-        upsert_setting(&state.db, "moderation_webhook_url", url).await?;
-    }
-    if let Some(secret) = req.webhook_secret.as_deref() {
-        upsert_setting(&state.db, "moderation_webhook_secret", secret).await?;
-    }
-
-    Ok(StatusCode::OK)
-}
-
-#[derive(Deserialize)]
-pub struct ModerationSettingsRequest {
-    #[serde(default)]
-    pub webhook_url: Option<String>,
-    #[serde(default)]
-    pub webhook_secret: Option<String>,
-}
-
 /// Read all three branding fields with fallback to the value seeded in AppState.
 pub async fn read_branding(state: &AppState) -> HubBranding {
     let name = current_hub_name(state).await;
@@ -1051,12 +980,39 @@ pub(crate) async fn read_setting(db: &sqlx::PgPool, key: &str) -> Option<String>
         .flatten()
 }
 
+const SPOKEN_LANGUAGES_MAX: usize = 5;
+
+/// Up to 5 codes of 2 to 8 letters, digits or hyphens: what the hub card holds
+/// and what a directory listing may carry.
+pub(crate) fn valid_language_codes(langs: &[String]) -> bool {
+    langs.len() <= SPOKEN_LANGUAGES_MAX
+        && langs.iter().all(|l| {
+            (2..=8).contains(&l.len()) && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+/// The languages spoken on the hub, as codes; empty when unset.
+pub async fn spoken_languages(db: &sqlx::PgPool) -> Vec<String> {
+    read_setting(db, "spoken_languages")
+        .await
+        .map(|v| {
+            v.split(',')
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// This hub's own public URL as the operator configured it; empty when unset.
 pub(crate) async fn load_hub_url(state: &AppState) -> String {
     read_setting(&state.db, "hub_url").await.unwrap_or_default()
 }
 
 /// Admin-facing member listing with joined / last-seen / online + role summaries.
+/// Members only: a key that authenticated but never joined (stopped at the
+/// invite gate, an alliance visitor) has a  row too, and listed here it
+/// showed up as a nameless member the sidebar never shows.
 /// Paged like every list: `cursor` is the previous page's last `public_key`.
 pub async fn list_members(
     State(state): State<Arc<AppState>>,
@@ -1069,7 +1025,8 @@ pub async fn list_members(
     let users = sqlx::query_as::<_, UserAdminRow>(
         "SELECT public_key, display_name, first_seen_at, last_seen_at, birthday
          FROM users
-         WHERE ($1::text IS NULL OR (first_seen_at, public_key) >
+         WHERE is_member
+           AND ($1::text IS NULL OR (first_seen_at, public_key) >
                 ((SELECT first_seen_at FROM users WHERE public_key = $1), $1))
          ORDER BY first_seen_at, public_key
          LIMIT $2",
@@ -1096,12 +1053,13 @@ pub async fn list_members(
         String,
         i64,
         bool,
+        bool,
         i64,
         Option<String>,
         Option<String>,
         Option<String>,
     )> = sqlx::query_as(
-        "SELECT ur.user_public_key, r.id, r.name, r.priority, r.display_separately, r.created_at,
+        "SELECT ur.user_public_key, r.id, r.name, r.priority, r.display_separately, r.mentionable, r.created_at,
                 r.color, r.icon, r.category_id
          FROM member_roles ur
          INNER JOIN roles r ON r.id = ur.role_id
@@ -1143,6 +1101,7 @@ pub async fn list_members(
         role_name,
         priority,
         display_separately,
+        mentionable,
         created_at,
         color,
         icon,
@@ -1158,6 +1117,7 @@ pub async fn list_members(
                 name: role_name,
                 priority,
                 display_separately,
+                mentionable,
                 created_at,
                 permissions,
                 color,

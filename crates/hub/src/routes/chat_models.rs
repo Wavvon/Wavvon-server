@@ -25,6 +25,10 @@ pub struct CreateChannelRequest {
     /// `nsfw` flag surfaced on `/info`). Defaults to false.
     #[serde(default)]
     pub nsfw: bool,
+    /// Shown on arrival (channel-browse.md). On a channel, absent or null
+    /// inherits its category's; a category takes true when absent.
+    #[serde(default)]
+    pub default_shown: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -82,6 +86,19 @@ pub struct ChannelResponse {
     /// client must not read its absence as "no destinations".
     #[serde(default)]
     pub can_move_members: bool,
+    /// Shown on arrival as set on this row (channel-browse.md): null on a
+    /// channel that inherits its category's. Advertised as `channels.browse`.
+    #[serde(default)]
+    pub default_shown: Option<bool>,
+    /// Whether the caller shows this channel in the sidebar: their own choice,
+    /// else the resolved default. Every readable channel is still listed;
+    /// hiding is the client's rendering.
+    #[serde(default = "shown_by_default")]
+    pub shown: bool,
+}
+
+fn shown_by_default() -> bool {
+    true
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -127,6 +144,10 @@ pub struct UpdateChannelRequest {
     /// Switch a channel between `text` and `voice`; both keep their chat.
     #[serde(default)]
     pub channel_type: Option<String>,
+    /// Shown on arrival. Tri-state on a channel: absent = unchanged,
+    /// `Some(None)` = inherit the category's. A category takes only a bool.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub default_shown: Option<Option<bool>>,
 }
 
 /// Lets us distinguish "field missing" from "field explicitly null" in JSON.
@@ -355,13 +376,6 @@ pub enum ChatEvent {
         stream_id: String,
         sharer_pubkey: String,
     },
-    /// Notify a specific cross-channel subscriber that their subscribed stream ended.
-    /// `to_pubkey` is the subscriber; this is delivered only to their connection.
-    StreamSubscriptionEnded {
-        to_pubkey: String,
-        source_channel_id: String,
-        stream_id: String,
-    },
     /// A forum post/reply event (post_created, post_updated, post_deleted,
     /// reply_created, reply_updated, reply_deleted). The payload is the
     /// fully-serialised JSON value carried in the WS envelope.
@@ -406,6 +420,9 @@ pub enum ChatEvent {
     /// Payload-free — clients just refetch /info. Same broadcast-to-all handling
     /// as `ChannelsUpdated`.
     HubUpdated,
+    /// Hub-wide notification that roles changed: the hub's list, or who holds
+    /// one. Payload-free; clients read their roles and the list again.
+    RolesUpdated,
     /// A user's first WS session connected; delivered hub-wide.
     MemberOnline { public_key: String },
     /// A user's last WS session disconnected; delivered hub-wide.
@@ -448,17 +465,12 @@ impl ChatEvent {
             | ChatEvent::WhisperSignal { channel_id, .. }
             | ChatEvent::AppModal { channel_id }
             | ChatEvent::Soundboard { channel_id } => channel_id,
-            // StreamSubscriptionEnded is targeted by pubkey, not by channel subscription.
-            // Return an empty string so the WS dispatcher's channel filter never matches it
-            // (delivery is handled via the dedicated to_pubkey check below).
-            ChatEvent::StreamSubscriptionEnded {
-                source_channel_id, ..
-            } => source_channel_id,
             // ChannelsUpdated, HubUpdated, MemberOnline, MemberOffline,
             // WebhookDisabled are hub-wide; "" is never in any subscription
             // set — handled as special broadcast-to-all cases.
             ChatEvent::ChannelsUpdated
             | ChatEvent::HubUpdated
+            | ChatEvent::RolesUpdated
             | ChatEvent::MemberOnline { .. }
             | ChatEvent::MemberOffline { .. }
             | ChatEvent::MemberUpdated { .. }
@@ -491,11 +503,6 @@ pub struct WsParams {
     /// A single-use, short-lived ticket from `POST /ws/ticket`, so the
     /// session token never appears in a URL.
     pub ticket: Option<String>,
-    /// `on_request`: this connection receives a stream's bytes only after
-    /// opening it with `stream_subscribe`, in its own channels too (#276).
-    /// A query parameter rather than a message because the hub replays
-    /// in-progress shares before it reads anything from the socket.
-    pub streams: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -523,8 +530,28 @@ pub enum WsClientMessage {
     /// `voice_joined`. Answered with `voice_rtc_answer`.
     #[serde(rename = "voice_rtc_offer")]
     VoiceRtcOffer { token: String, sdp: String },
+    /// A sharer's SDP offer carrying one of its streams to the hub
+    /// (screen-share-sfu.md): send-only, one VP8 video line and, on a stream
+    /// that declared audio, one Opus audio line. Answered with
+    /// `stream_publish_answer`, or `stream_rtc_error`.
+    #[serde(rename = "stream_publish_offer")]
+    StreamPublishOffer { stream_id: String, sdp: String },
+    /// A viewer's receive-only SDP offer for a stream. Answered with
+    /// `stream_view_answer`, or `stream_rtc_error`.
+    #[serde(rename = "stream_view_offer")]
+    StreamViewOffer { stream_id: String, sdp: String },
+    /// Closes this session's viewer connection for a stream.
+    #[serde(rename = "stream_view_close")]
+    StreamViewClose { stream_id: String },
     #[serde(rename = "voice_speaking")]
     VoiceSpeaking { channel_id: String, speaking: bool },
+    /// The sender0027s own mute and deafen state, for the room to show.
+    #[serde(rename = "voice_self_state")]
+    VoiceSelfState {
+        channel_id: String,
+        muted: bool,
+        deafened: bool,
+    },
     #[serde(rename = "typing")]
     Typing { channel_id: String, typing: bool },
     /// Set the sender's presence status. `status` is "online", "away",
@@ -560,13 +587,10 @@ pub enum WsClientMessage {
         fps: Option<u32>,
         #[serde(default)]
         kbps: Option<u32>,
-    },
-    #[serde(rename = "screen_share_chunk")]
-    ScreenShareChunk {
-        channel_id: String,
-        stream_id: String,
-        seq: u32,
-        is_init: bool,
+        /// `room`: only the voice room sees it; anything else (or absent):
+        /// the whole hub, as before.
+        #[serde(default)]
+        audience: Option<String>,
     },
     #[serde(rename = "screen_share_stop")]
     ScreenShareStop {
@@ -577,20 +601,6 @@ pub enum WsClientMessage {
     /// Hub replies with `HubStreams`.
     #[serde(rename = "stream_list")]
     StreamList,
-    /// Subscribe to an active stream from a channel the user isn't in voice on.
-    /// Authorization: user must have view access to `source_channel_id`.
-    /// Hub replays the init chunk and forwards subsequent chunks to this subscriber.
-    #[serde(rename = "stream_subscribe")]
-    StreamSubscribe {
-        source_channel_id: String,
-        stream_id: String,
-    },
-    /// Unsubscribe from a previously subscribed cross-channel stream.
-    #[serde(rename = "stream_unsubscribe")]
-    StreamUnsubscribe {
-        source_channel_id: String,
-        stream_id: String,
-    },
 
     // ---- Video signaling: client → hub ----
     #[serde(rename = "video_enable")]
@@ -739,6 +749,11 @@ pub enum WsServerMessage {
     /// before forwarding this, so a client can refetch its channel list.
     #[serde(rename = "access_changed")]
     AccessChanged,
+    /// A moderator took this member out of `channel_id` (voice kick). The
+    /// connection leaves the room before forwarding this, so a client only
+    /// closes its call UI; the member stays on the hub and may rejoin.
+    #[serde(rename = "voice_kicked")]
+    VoiceKicked { channel_id: String },
     #[serde(rename = "message")]
     ChatMessage {
         channel_id: String,
@@ -805,6 +820,13 @@ pub enum WsServerMessage {
         public_key: String,
         speaking: bool,
     },
+    #[serde(rename = "voice_participant_self_state")]
+    VoiceParticipantSelfState {
+        channel_id: String,
+        public_key: String,
+        muted: bool,
+        deafened: bool,
+    },
     /// Echo of a client `ping`. Carries the nonce back untouched — the hub
     /// still does no timing of its own.
     ///
@@ -827,6 +849,13 @@ pub enum WsServerMessage {
         channel_id: String,
         public_keys: Vec<String>,
     },
+    /// Who is pinned to this voice room's stage, in pin order, sent to everyone
+    /// in it whenever a pin is added or removed (a snapshot, not a diff).
+    #[serde(rename = "voice_pins")]
+    VoicePins {
+        channel_id: String,
+        public_keys: Vec<String>,
+    },
     /// A moderator gave this member the floor: `may_speak` is now true for
     /// them until they leave.
     #[serde(rename = "voice_talk_granted")]
@@ -838,6 +867,15 @@ pub enum WsServerMessage {
     /// candidates. The voice data channel is negotiated out of band (stream 0).
     #[serde(rename = "voice_rtc_answer")]
     VoiceRtcAnswer { sdp: String },
+    /// The hub's SDP answer to `stream_publish_offer`.
+    #[serde(rename = "stream_publish_answer")]
+    StreamPublishAnswer { stream_id: String, sdp: String },
+    /// The hub's SDP answer to `stream_view_offer`.
+    #[serde(rename = "stream_view_answer")]
+    StreamViewAnswer { stream_id: String, sdp: String },
+    /// A stream offer the hub refused or could not answer; nothing opened.
+    #[serde(rename = "stream_rtc_error")]
+    StreamRtcError { stream_id: String, message: String },
     #[serde(rename = "voice_roster_update")]
     VoiceRosterUpdate {
         channel_id: String,
@@ -877,14 +915,6 @@ pub enum WsServerMessage {
         kind: String,
         mime: String,
         has_audio: bool,
-    },
-    #[serde(rename = "screen_share_chunk")]
-    ScreenShareChunkOut {
-        channel_id: String,
-        stream_id: String,
-        sharer_pubkey: String,
-        seq: u32,
-        is_init: bool,
     },
     #[serde(rename = "screen_share_stopped")]
     ScreenShareStopped {
@@ -937,24 +967,6 @@ pub enum WsServerMessage {
         candidate: String,
     },
 
-    /// Acknowledgement sent to a subscriber after StreamSubscribe succeeds.
-    /// The hub will now forward chunks for this stream to the subscriber.
-    /// If the stream has an init chunk cached, it is sent immediately after this message.
-    #[serde(rename = "stream_subscribed")]
-    StreamSubscribed {
-        source_channel_id: String,
-        stream_id: String,
-        sharer_pubkey: String,
-        kind: String,
-        mime: String,
-        has_audio: bool,
-    },
-    /// Sent when a subscribed stream stops (sharer stopped or disconnected).
-    #[serde(rename = "stream_subscription_ended")]
-    StreamSubscriptionEnded {
-        source_channel_id: String,
-        stream_id: String,
-    },
     /// Snapshot of all currently active streams across all channels visible to
     /// this user. Sent in response to a `stream_list` client message.
     #[serde(rename = "hub_streams")]
@@ -1053,6 +1065,11 @@ pub enum WsServerMessage {
     #[serde(rename = "hub_updated")]
     HubUpdated,
 
+    /// Hub-wide signal that roles changed (created, edited, deleted,
+    /// reordered, assigned or removed); clients re-fetch /me and /roles.
+    #[serde(rename = "roles_updated")]
+    RolesUpdated,
+
     /// To a recovery contact: a rotation request naming them as a contact
     /// just opened. Clients refetch `GET /recovery/requests/to-attest`.
     #[serde(rename = "recovery_attestation_requested")]
@@ -1067,6 +1084,8 @@ pub enum WsServerMessage {
         channel_id: String,
         clip_id: String,
         clip_name: String,
+        /// The clip's emoji, for the player's avatar burst; null when it has none.
+        emoji: Option<String>,
         public_key: String,
     },
 
@@ -1197,6 +1216,11 @@ pub struct VoiceParticipantInfo {
     /// member. Absent for everyone with a `users` row here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visiting_from: Option<String>,
+    /// Self-mute and deafen as last reported (`voice_self_state`).
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub deafened: bool,
 }
 
 #[derive(Serialize, Clone)]

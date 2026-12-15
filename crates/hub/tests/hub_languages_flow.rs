@@ -44,15 +44,9 @@ async fn owner_uploads_and_anyone_lists_and_fetches_by_hash() {
     assert_eq!(body["code"], "sc");
     let sha = body["sha256"].as_str().unwrap().to_string();
 
-    server
-        .put("/hub/languages/default")
-        .authorization_bearer(&token)
-        .json(&serde_json::json!({ "code": "sc" }))
-        .await
-        .assert_status_ok();
-
     let list: serde_json::Value = server.get("/hub/languages").await.json();
-    assert_eq!(list["default"], "sc");
+    // A hub offers languages and never picks one.
+    assert!(list.get("default").is_none());
     assert_eq!(list["packs"][0]["sha256"], sha);
     assert_eq!(list["packs"][0]["name"], "Sardu");
     let info: serde_json::Value = server.get("/info").await.json();
@@ -89,12 +83,6 @@ async fn owner_uploads_and_anyone_lists_and_fetches_by_hash() {
         .authorization_bearer(&token)
         .await
         .assert_status(StatusCode::NO_CONTENT);
-    server
-        .put("/hub/languages/default")
-        .authorization_bearer(&token)
-        .json(&serde_json::json!({ "code": null }))
-        .await
-        .assert_status_ok();
     let info: serde_json::Value = server.get("/info").await.json();
     assert!(info.get("languages").is_none());
 }
@@ -122,12 +110,6 @@ async fn invalid_packages_and_non_owners_are_refused() {
             .await
             .assert_status(StatusCode::BAD_REQUEST);
     }
-    server
-        .put("/hub/languages/default")
-        .authorization_bearer(&token)
-        .json(&serde_json::json!({ "code": "<script>" }))
-        .await
-        .assert_status(StatusCode::BAD_REQUEST);
 
     let member = common::authenticate(&server, &Identity::generate()).await;
     server
@@ -136,10 +118,19 @@ async fn invalid_packages_and_non_owners_are_refused() {
         .bytes(Bytes::from(lang("sc", "{}")))
         .await
         .assert_status(StatusCode::FORBIDDEN);
-    server
+}
+
+#[tokio::test]
+async fn the_default_language_route_is_gone() {
+    let (server, token) = common::setup_with_owner().await;
+    let status = server
         .put("/hub/languages/default")
-        .authorization_bearer(&member)
-        .json(&serde_json::json!({ "code": "it" }))
+        .authorization_bearer(&token)
+        .json(&serde_json::json!({ "code": "sc" }))
         .await
-        .assert_status(StatusCode::FORBIDDEN);
+        .status_code();
+    assert!(
+        status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED,
+        "PUT /hub/languages/default answered {status}"
+    );
 }

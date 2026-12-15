@@ -419,6 +419,7 @@ pub fn base_state(db: PgPool) -> AppState {
         peer_tokens: RwLock::new(HashMap::new()),
         voice_channels: RwLock::new(HashMap::new()),
         voice_last_active: RwLock::new(HashMap::new()),
+        voice_self_state: RwLock::new(HashMap::new()),
         whisper_target_pubkeys: RwLock::new(HashMap::new()),
         voice_sender_ids: RwLock::new(HashMap::new()),
         voice_next_sender_id: RwLock::new(HashMap::new()),
@@ -431,7 +432,6 @@ pub fn base_state(db: PgPool) -> AppState {
         online_users: RwLock::new(std::collections::HashMap::new()),
         screen_shares: RwLock::new(HashMap::new()),
         federated_masters: RwLock::new(HashMap::new()),
-        screen_share_tx: broadcast::channel(16).0,
         app_sessions: RwLock::new(std::collections::HashMap::new()),
         http_client: reqwest::Client::new(),
         farm_url: None,
@@ -446,6 +446,7 @@ pub fn base_state(db: PgPool) -> AppState {
         voice_outbound_loss: RwLock::new(HashMap::new()),
         staging_voice_grants: tokio::sync::RwLock::new(std::collections::HashMap::new()),
         voice_talk_blocked: Default::default(),
+        voice_pins: Default::default(),
         voice_pending_binds: tokio::sync::RwLock::new(std::collections::HashMap::new()),
         ws_key_senders: tokio::sync::RwLock::new(std::collections::HashMap::new()),
         rate_limiters: Default::default(),
@@ -459,10 +460,6 @@ pub fn base_state(db: PgPool) -> AppState {
         // bound form a running hub insists on has its own tests (auth_flow).
         accept_unbound_auth: true,
         metrics_enabled: false,
-        http_video_stream_budget: 2,
-        webhook_circuit: std::sync::Arc::new(tokio::sync::Mutex::new(
-            wavvon_hub::state::WebhookCircuit::default(),
-        )),
         lan_mode: false,
         lan_tls_mode: None,
         lan_fingerprint: None,
@@ -612,4 +609,25 @@ pub fn signed_dm_body(
         "message_id": message_id,
         "created_at": created_at,
     })
+}
+
+/// Polls `check` until it holds, for up to five seconds, then panics with
+/// `what`. For state the hub changes asynchronously (a WebSocket frame
+/// processed, a closed socket torn down): a fixed sleep before the assertion
+/// is too short on a loaded runner.
+pub async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if check().await {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("timed out waiting for: {what}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }

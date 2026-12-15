@@ -178,6 +178,9 @@ pub struct UserInfo {
     /// `resolve_name_color`.
     #[serde(default)]
     pub name_color: Option<String>,
+    /// The crest worn here, from another hub (hub-crest.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crest: Option<crate::routes::crest::WornCrest>,
 }
 
 pub async fn list_users(
@@ -247,6 +250,8 @@ pub async fn list_users(
     // Checked once per request, not per row.
     let show_birthdays = crate::routes::hub::birthdays_enabled(&state.db).await;
     let color_mode = name_color_mode(&state.db).await;
+    let keys: Vec<String> = rows.iter().map(|r| r.public_key.clone()).collect();
+    let mut crests = crate::routes::crest::worn_crests(&state, &keys).await;
 
     let result: Vec<UserInfo> = rows
         .into_iter()
@@ -259,6 +264,7 @@ pub async fn list_users(
                 r.name_color.as_deref(),
             );
             UserInfo {
+                crest: crests.remove(&r.public_key),
                 online: is_online,
                 status: r.presence_status.filter(|_| is_online),
                 status_custom: r.presence_custom.filter(|_| is_online),
@@ -306,8 +312,17 @@ pub struct RoleSummary {
 
 #[derive(Serialize)]
 pub struct BadgeSummary {
+    /// The catalogue badge id, stable across levels, so `hidden_badges`
+    /// still names it after the cert behind it is reissued.
     pub id: String,
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_pubkey: Option<String>,
+    /// Only ever true on the holder's own read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 #[derive(Serialize)]
@@ -342,6 +357,98 @@ pub struct UserProfileResponse {
     /// `resolve_name_color`.
     #[serde(default)]
     pub name_color: Option<String>,
+    /// No longer a member (left, kicked or banned): every field but the name
+    /// is empty (decisions.md, "Leaving a hub, by choice or not, leaves only
+    /// the record behind").
+    pub former_member: bool,
+    /// How the membership ended. Only for a caller who may kick or ban.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit: Option<ExitRecord>,
+    /// The crest worn here, from another hub (hub-crest.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crest: Option<crate::routes::crest::WornCrest>,
+}
+
+#[derive(Serialize)]
+pub struct ExitRecord {
+    /// "left", "kicked" or "banned".
+    pub kind: String,
+    pub at: i64,
+    pub by: Option<String>,
+    /// The ban reason, while the ban stands.
+    pub reason: Option<String>,
+}
+
+/// The profile of someone who is no longer a member: their name, and for a
+/// moderator how it ended.
+async fn former_member_profile(
+    state: &AppState,
+    caller: &str,
+    pubkey: String,
+) -> Result<UserProfileResponse, (StatusCode, String)> {
+    let db_err = |e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
+    let (display_name, joined_at, kind, at, by): (
+        Option<String>,
+        i64,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT display_name, first_seen_at, exit_kind, exit_at, exit_by FROM users WHERE public_key = $1",
+    )
+    .bind(&pubkey)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err)?;
+
+    let perms = crate::permissions::user_permissions(&state.db, caller).await?;
+    let may_see = [
+        crate::permissions::MODERATION_KICK,
+        crate::permissions::MODERATION_BAN_TEMPORARY,
+        crate::permissions::MODERATION_BAN_PERMANENT,
+    ]
+    .iter()
+    .any(|p| perms.has(p));
+    let exit = match (kind, at) {
+        (Some(kind), Some(at)) if may_see => {
+            let reason: Option<String> =
+                sqlx::query_scalar("SELECT reason FROM bans WHERE target_public_key = $1")
+                    .bind(&pubkey)
+                    .fetch_optional(&state.db)
+                    .await
+                    .map_err(db_err)?
+                    .flatten();
+            Some(ExitRecord {
+                kind,
+                at,
+                by,
+                reason,
+            })
+        }
+        _ => None,
+    };
+
+    Ok(UserProfileResponse {
+        public_key: pubkey,
+        display_name,
+        avatar: None,
+        bio: None,
+        pronouns: None,
+        status_message: None,
+        activities: None,
+        accent_color: None,
+        cover: None,
+        show_hubs: false,
+        favorite_hubs: Vec::new(),
+        joined_at,
+        roles: Vec::new(),
+        badges: Vec::new(),
+        birthday: None,
+        name_color: None,
+        former_member: true,
+        crest: None,
+        exit,
+    })
 }
 
 /// GET /users/:pubkey/profile
@@ -350,6 +457,18 @@ pub async fn get_user_profile(
     user: AuthUser,
     Path(pubkey): Path<String>,
 ) -> Result<Json<UserProfileResponse>, (StatusCode, String)> {
+    let is_member: Option<bool> =
+        sqlx::query_scalar("SELECT is_member FROM users WHERE public_key = $1")
+            .bind(&pubkey)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if is_member == Some(false) {
+        return Ok(Json(
+            former_member_profile(&state, &user.public_key, pubkey).await?,
+        ));
+    }
+
     let row: Option<UserProfileRow> = sqlx::query_as(
         "SELECT display_name, avatar, first_seen_at, bio, pronouns, status_message, activities, accent_color, cover, favorite_hubs, show_hubs, birthday, name_color FROM users WHERE public_key = $1",
     )
@@ -437,30 +556,57 @@ pub async fn get_user_profile(
         })
         .collect();
 
-    // Fetch badges held by this user (from hub_badges table, linked via subject_pubkey
-    // stored inside the JSON payload).
+    // The member's catalogue awards. `issued_badges` is not read here: those
+    // rows are badges this hub gave to other hubs, keyed by a hub's key.
     #[derive(sqlx::FromRow)]
     struct BadgeRow {
         id: String,
-        label: String,
+        name: String,
+        level_name: Option<String>,
+        icon: Option<String>,
+        program_pubkey: Option<String>,
     }
 
     let badges: Vec<BadgeRow> = sqlx::query_as(
-        "SELECT id, label FROM issued_badges WHERE recipient_hub_pubkey = $1 AND revoked_at IS NULL",
+        "SELECT d.id, d.name, l.name AS level_name, d.icon, d.program_pubkey
+         FROM badge_awards a
+         JOIN badge_defs d ON d.id = a.badge_id
+         JOIN cert_issuances c ON c.id = a.cert_id
+         LEFT JOIN badge_levels l ON l.badge_id = a.badge_id AND l.level = a.level
+         WHERE a.subject_pubkey = $1 AND NOT d.hidden
+           AND c.revoked_at IS NULL AND c.expires_at > $2
+         ORDER BY a.awarded_at, d.id",
     )
     .bind(&pubkey)
+    .bind(crate::auth::handlers::unix_timestamp())
     .fetch_all(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
+    let hidden_ids = crate::routes::me::fetch_hidden_badges(&state.db, &pubkey).await?;
+    let own = user.public_key == pubkey;
     let badge_summaries: Vec<BadgeSummary> = badges
         .into_iter()
-        .map(|b| BadgeSummary {
-            id: b.id,
-            label: b.label,
+        .filter_map(|b| {
+            let hidden = hidden_ids.contains(&b.id);
+            // Same label the award's cert carries (badge_defs::award).
+            let label = b
+                .level_name
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or(b.name);
+            (own || !hidden).then_some(BadgeSummary {
+                id: b.id,
+                label,
+                icon: b.icon,
+                program_pubkey: b.program_pubkey,
+                hidden,
+            })
         })
         .collect();
 
+    let crest = crate::routes::crest::worn_crests(&state, std::slice::from_ref(&pubkey))
+        .await
+        .remove(&pubkey);
     Ok(Json(UserProfileResponse {
         public_key: pubkey,
         display_name,
@@ -478,6 +624,9 @@ pub async fn get_user_profile(
         badges: badge_summaries,
         birthday,
         name_color,
+        former_member: false,
+        crest,
+        exit: None,
     }))
 }
 

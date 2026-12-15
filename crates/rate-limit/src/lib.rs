@@ -237,7 +237,7 @@ impl RateLimiter {
 /// The addresses a trusted proxy connects from, when the process names them.
 /// Unset means any peer may set `X-Forwarded-For`, which is only safe when
 /// the proxy is the only thing that can reach this process at all.
-// ponytail: process-wide, set once at startup; per-limiter config if two ever differ.
+// Process-wide, set once at startup; per-limiter config if two ever differ.
 static TRUSTED_PROXY_FROM: std::sync::OnceLock<Vec<IpAddr>> = std::sync::OnceLock::new();
 
 /// Trust `X-Forwarded-For` only from these peers. Call once, at startup.

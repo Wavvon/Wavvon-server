@@ -21,7 +21,7 @@ This repository is the entire backend: the hub server plus the optional
 fleet tooling (farm controller, server agent) and the canonical identity
 crate.
 
-![A community served by a single hub binary - unified channels, voice, presence](https://raw.githubusercontent.com/Wavvon/Wavvon-docs/main/assets/screenshot-channel.png)
+![A tour of Wavvon on a single hub binary: live chat with reactions and events, joining a voice room, switching between hubs, and restyling the whole app in the theme editor](https://raw.githubusercontent.com/Wavvon/Wavvon-docs/main/assets/tour.gif)
 
 ## Highlights
 
@@ -38,8 +38,8 @@ crate.
 - **Voice & video** — Opus-over-UDP relay (codec handled client-side),
   WebRTC video and multi-sharer screen share with the hub acting as
   signaler.
-- **E2E-encrypted DMs** — 1:1 and group DMs encrypted client-side
-  (X25519 derived from Ed25519, AES-256-GCM, group sender keys). The
+- **E2E-encrypted DMs** — 1:1 DMs encrypted client-side (X25519
+  derived from Ed25519, Double Ratchet, AES-256-GCM). The
   hub relays ciphertext only, with a federated outbox for cross-hub
   delivery.
 - **Federation & alliances** — hubs authenticate to each other with
@@ -49,7 +49,7 @@ crate.
   lobby, bot challenge, approval queue, onboarding questionnaire,
   reputation certifications that carry across hubs.
 - **Moderation** — custom roles and permissions, ban / mute / timeout /
-  kick, channel bans, content reporting queue, auto-mod webhook.
+  kick, channel bans, content reporting queue.
 - **Bots** — invite by public key, slash commands, webhook delivery.
 - **Operable** — `GET /health`, opt-in Prometheus `GET /metrics`, structured
   JSON logs, optional OTLP traces, backup/restore CLI, hub key

@@ -301,6 +301,59 @@ pub async fn verify(
     // fail opaquely against a gated hub. Exempt it like owner/first-user.
     let owner_exempt = existing_users == 0 || already_owner || req.is_hub == Some(true);
 
+    // Certified admission (certified-admission.md): a newcomer holding a
+    // certificate this hub trusts takes the fast lane past the lobby, the PoW
+    // floor, approval and the challenge; without one, they come in the usual
+    // way or, on a hub set to refuse, not at all. Only for a first seat: a
+    // member was admitted already, and with both trust lists empty there is
+    // no fast lane and nothing here changes.
+    let seated_member: bool = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT is_member FROM users WHERE public_key = $1), FALSE)",
+    )
+    .bind(&canonical_pubkey)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    // Proof-of-work is the price of the door, paid once (#484): a member who
+    // passed it is not gated by a floor raised later. A member still confined
+    // to the lobby has not passed it.
+    let pow_cleared: bool = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT is_member AND pow_cleared FROM users WHERE public_key = $1), FALSE)",
+    )
+    .bind(&canonical_pubkey)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let trusted_issuers = crate::routes::certs::load_trusted_issuers(&state).await;
+    let trusted_types = crate::routes::certs::load_trusted_types(&state).await;
+    let fast_lane_on = !trusted_issuers.is_empty() || !trusted_types.is_empty();
+    let certified = if fast_lane_on && !owner_exempt && !seated_member {
+        // With a subkey cert the subject is the master, otherwise the auth key.
+        let master_pk = req
+            .subkey_cert
+            .as_ref()
+            .map(|c| c.master_pubkey.clone())
+            .unwrap_or_else(|| req.public_key.clone());
+        crate::routes::certs::holds_trusted_certificate(
+            &state,
+            req.certifications.as_deref().unwrap_or(&[]),
+            &master_pk,
+            &trusted_issuers,
+            &trusted_types,
+        )
+        .await
+    } else {
+        false
+    };
+    if fast_lane_on
+        && !certified
+        && !owner_exempt
+        && !seated_member
+        && crate::routes::certs::load_cert_others(&state).await == "refuse"
+    {
+        return Err((StatusCode::FORBIDDEN, "cert_required".to_string()));
+    }
+
     // Check security level requirement (lobby-survey.md Feature 1).
     let min_level: u32 = sqlx::query_scalar::<_, String>(
         "SELECT value FROM hub_settings WHERE key = 'min_security_level'",
@@ -329,7 +382,7 @@ pub async fn verify(
     // harmless no-op here.
     let mut claimed_security_level: u32 = 0;
 
-    if min_level > 0 && !owner_exempt {
+    if min_level > 0 && !owner_exempt && !certified && !pow_cleared {
         let nonce = req.security_nonce.unwrap_or(0);
         let claimed_level = req.security_level.unwrap_or(0);
 
@@ -353,107 +406,6 @@ pub async fn verify(
         }
 
         claimed_security_level = claimed_level;
-    }
-
-    // Check min_pow_level requirement (structured pow_proof field).
-    let min_pow_level: u8 = sqlx::query_scalar::<_, String>(
-        "SELECT value FROM hub_settings WHERE key = 'min_pow_level'",
-    )
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
-    .and_then(|v| v.parse().ok())
-    .unwrap_or(0);
-
-    if min_pow_level > 0 {
-        match &req.pow_proof {
-            None => {
-                return Err((StatusCode::FORBIDDEN, "pow_required".to_string()));
-            }
-            Some(proof) => {
-                if proof.level < min_pow_level {
-                    return Err((StatusCode::FORBIDDEN, "pow_required".to_string()));
-                }
-                let nonce: u64 = proof.nonce.parse().map_err(|_| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        "Invalid pow_proof nonce".to_string(),
-                    )
-                })?;
-                if !wavvon_identity::verify_security_level(
-                    &req.public_key,
-                    nonce,
-                    proof.level as u32,
-                ) {
-                    return Err((StatusCode::FORBIDDEN, "pow_required".to_string()));
-                }
-            }
-        }
-    }
-
-    // Check cert_mode requirement (Task #21).
-    let cert_mode = crate::routes::certs::load_cert_mode(&state).await;
-    if cert_mode != "none" {
-        let trusted_issuers = crate::routes::certs::load_trusted_issuers(&state).await;
-        let cert_require = crate::routes::certs::load_cert_require(&state).await;
-
-        // Resolve the master pubkey: with a subkey cert it's the master, otherwise the auth pubkey.
-        let master_pk = req
-            .subkey_cert
-            .as_ref()
-            .map(|c| c.master_pubkey.clone())
-            .unwrap_or_else(|| req.public_key.clone());
-
-        // One predicate, applied to pushed and pulled certs alike. It used to
-        // be re-implemented inline here, beside the copy in certs.rs — two
-        // admission rules that had to be kept in step by hand.
-        let mut satisfied = false;
-        for cert in req.certifications.as_deref().unwrap_or(&[]) {
-            if crate::routes::certs::verify_certification(
-                &state,
-                cert,
-                &master_pk,
-                &cert_mode,
-                &trusted_issuers,
-                &cert_require,
-            )
-            .await
-            {
-                satisfied = true;
-                break;
-            }
-        }
-
-        // Nothing presented, or nothing presented that passes: fetch the
-        // candidate's portfolio from the issuers we trust and try again
-        // (hub-certifications.md §11). This is the path that makes the feature
-        // work at all — no client sends the `certifications` array, so before
-        // it a hub with `cert_mode != none` refused everyone with
-        // `cert_required`. Costs at most a handful of short, cached, usually
-        // loopback requests, and only on the miss.
-        if !satisfied {
-            for cert in
-                crate::routes::certs::pull_portfolios(&state, &trusted_issuers, &master_pk).await
-            {
-                if crate::routes::certs::verify_certification(
-                    &state,
-                    &cert,
-                    &master_pk,
-                    &cert_mode,
-                    &trusted_issuers,
-                    &cert_require,
-                )
-                .await
-                {
-                    satisfied = true;
-                    break;
-                }
-            }
-        }
-
-        if !satisfied {
-            return Err((StatusCode::FORBIDDEN, "cert_required".to_string()));
-        }
     }
 
     let now = unix_timestamp();
@@ -503,7 +455,10 @@ pub async fn verify(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     let initial_status = if ban_match.is_some()
-        || ((require_approval || application) && existing_users > 0 && req.is_hub != Some(true))
+        || ((require_approval || application)
+            && existing_users > 0
+            && req.is_hub != Some(true)
+            && !certified)
     {
         "pending"
     } else {
@@ -577,7 +532,11 @@ pub async fn verify(
             .flatten()
             .unwrap_or(0) as u32;
 
-    let effective_pow_level = stored_pow_level.max(claimed_security_level);
+    let effective_pow_level = if certified {
+        stored_pow_level.max(claimed_security_level).max(min_level)
+    } else {
+        stored_pow_level.max(claimed_security_level)
+    };
 
     // Persist any improvement so /lobby/status and future logins see it even
     // when the higher level came directly through /auth/verify's
@@ -617,7 +576,7 @@ pub async fn verify(
         Some(code) => {
             let bound: Option<Option<String>> =
                 sqlx::query_scalar("SELECT bound_pubkey FROM invites WHERE code = $1")
-                    .bind(code)
+                    .bind(crate::routes::invites::normalize_code(code))
                     .fetch_optional(&state.db)
                     .await
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -657,7 +616,7 @@ pub async fn verify(
     // locked out the whole hub, its owner first, the moment the mode was
     // switched on. A federating peer is not being admitted at all and cannot
     // answer a puzzle, which kept two hubs from forming an alliance (#108).
-    if challenge_mode != "off" && !is_member && !peer && !presents_named_invite {
+    if challenge_mode != "off" && !is_member && !peer && !presents_named_invite && !certified {
         match &req.challenge_token {
             None => {
                 return Err((
@@ -718,7 +677,7 @@ pub async fn verify(
         "peer".to_string()
     } else if owner_exempt {
         "member".to_string()
-    } else if lobby_enabled && effective_pow_level < min_level {
+    } else if lobby_enabled && effective_pow_level < min_level && !pow_cleared {
         "lobby".to_string()
     } else {
         "member".to_string()
@@ -747,6 +706,7 @@ pub async fn verify(
     // user presented one. Assigned alongside builtin-everyone below.
     let mut invite_grant_role_id: Option<String> = None;
     let mut invite_created_by: Option<String> = None;
+    let mut invite_bound = false;
 
     // One admission gate, and a program goes through it: a client running
     // unattended presents an invite code like anybody else. The second gate
@@ -790,8 +750,15 @@ pub async fn verify(
                         .await?;
                 invite_created_by = Some(redemption.created_by);
                 invite_grant_role_id = redemption.grant_role_id;
+                invite_bound = redemption.bound;
             }
-            None => crate::routes::invites::refuse_if_invite_only(&state.db).await?,
+            None => {
+                let invite_waived =
+                    certified && crate::routes::certs::load_cert_replaces_invite(&state).await;
+                if !invite_waived {
+                    crate::routes::invites::refuse_if_invite_only(&state.db).await?;
+                }
+            }
         }
     }
 
@@ -800,6 +767,25 @@ pub async fn verify(
 
     if !is_member && !peer {
         admit_member(&state, &canonical_pubkey).await?;
+        // A redeemed invite bound to this key is the admin's decision already
+        // taken, as it is for the puzzle above: no approval queue and no
+        // application. Set only after the invite is spent, so an expired or
+        // used-up one seats nobody approved. A ban-evasion match still holds.
+        if invite_bound {
+            sqlx::query(
+                "UPDATE users SET bound_invite_seat = TRUE,
+                    approval_status = CASE
+                        WHEN EXISTS (SELECT 1 FROM admission_flags WHERE public_key = $1)
+                            THEN approval_status
+                        ELSE 'approved'
+                    END
+                 WHERE public_key = $1",
+            )
+            .bind(&canonical_pubkey)
+            .execute(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        }
         // Once the first-boot owner invite exists, ownership comes from that
         // invite (its role grant, below) and nowhere else. Without this, an
         // operator who switched `invite_only` off before claiming the hub
@@ -842,6 +828,15 @@ pub async fn verify(
             )
             .await?;
         }
+    }
+
+    // Through the door with a member session: the PoW floor is behind them.
+    if scope == "member" && !peer && !pow_cleared {
+        sqlx::query("UPDATE users SET pow_cleared = TRUE WHERE public_key = $1 AND is_member")
+            .bind(&canonical_pubkey)
+            .execute(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     }
 
     // Hub federation path: register the caller in the `peers` table so the
@@ -1072,7 +1067,8 @@ pub async fn admit_member(
     // used to stick, refusing them certs and alliance voice and skipping the
     // approval queue on a hub that has one.
     sqlx::query(
-        "UPDATE users SET is_member = TRUE,
+        "UPDATE users SET is_member = TRUE, pow_cleared = FALSE,
+            exit_kind = NULL, exit_at = NULL, exit_by = NULL,
             approval_status = CASE
                 WHEN approval_status <> 'left' THEN approval_status
                 WHEN (SELECT value FROM hub_settings WHERE key = 'require_approval') = 'true'
@@ -1087,6 +1083,7 @@ pub async fn admit_member(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     crate::routes::lockdown::after_join(state).await;
+    crate::routes::banlist::raise_soft_flags(db, Some(public_key)).await;
 
     // The display name is usually still unset at first contact (the profile
     // is filled in afterwards), so it is best-effort.
