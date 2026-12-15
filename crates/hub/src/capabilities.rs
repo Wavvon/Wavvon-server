@@ -216,6 +216,11 @@ pub const CAPABILITIES: &[&str] = &[
     // Saved widgets: `/admin/widgets` (list, create, `/{id}` replace and
     // delete, `/preview`), `GET /widget/{id}` and `GET /widget/{id}.json`.
     "hub.widgets",
+    // A widget carries the admin's labels (`online_label`, `more_label`), a
+    // layout (`order`, `align`, `button_place`, `density`) and a private
+    // `note`, and no longer `lang`: the field set changed, and the input
+    // refuses unknown fields, so a client sends the new ones only here.
+    "hub.widgets.layout",
     // `POST /invites` accepts `bound_pubkey`: the invite admits that identity
     // and nobody else, and redeeming it also satisfies the admission
     // challenge. A client that cannot see this string must not offer the

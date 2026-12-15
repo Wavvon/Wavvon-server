@@ -56,7 +56,9 @@ async fn an_admin_creates_lists_updates_and_deletes_widgets() {
         &h,
         &owner,
         json!({
-            "name": "Italian site", "mode": "names", "lang": "it", "theme": "auto",
+            "name": "Italian site", "mode": "names", "theme": "auto",
+            "note": "For the forum sidebar", "order": ["button", "header", "who"],
+            "align": "center", "button_place": "below_full", "density": "roomy",
             "invite_code": "abc123", "accent": "#AA00FF", "button_label": "Vieni",
             "show_banner": true, "avatars": true, "max_names": 5,
             "width": 300, "height": 400
@@ -68,6 +70,13 @@ async fn an_admin_creates_lists_updates_and_deletes_widgets() {
     assert_eq!(w["accent"], "#aa00ff");
     assert_eq!(w["voice_rooms"], Value::Null);
     assert_eq!(w["max_names"], 5);
+    assert_eq!(w["note"], "For the forum sidebar");
+    assert_eq!(w["order"], json!(["button", "header", "who"]));
+    assert_eq!(
+        (&w["align"], &w["button_place"], &w["density"]),
+        (&json!("center"), &json!("below_full"), &json!("roomy"))
+    );
+    assert!(w.get("lang").is_none(), "{w}");
     assert!(w["created_at"].as_i64().unwrap() > 0);
 
     let list: Value = h
@@ -86,7 +95,11 @@ async fn an_admin_creates_lists_updates_and_deletes_widgets() {
     put.assert_status_ok();
     let put: Value = put.json();
     assert_eq!(put["name"], "Renamed");
-    assert_eq!(put["lang"], "en", "a replace resets what it leaves out");
+    assert_eq!(
+        put["density"], "normal",
+        "a replace resets what it leaves out"
+    );
+    assert!(put["note"].is_null());
     assert_eq!(put["created_at"], w["created_at"]);
     assert!(put["invite_code"].is_null());
 
@@ -157,7 +170,12 @@ async fn a_bad_configuration_is_refused() {
         json!({ "name": "W", "mode": "off" }),
         json!({ "name": "", "mode": "counts" }),
         json!({ "name": "W", "mode": "counts", "theme": "sepia" }),
-        json!({ "name": "W", "mode": "counts", "lang": "fr" }),
+        json!({ "name": "W", "mode": "counts", "order": ["header", "who"] }),
+        json!({ "name": "W", "mode": "counts", "align": "right" }),
+        json!({ "name": "W", "mode": "counts", "button_place": "top" }),
+        json!({ "name": "W", "mode": "counts", "density": "airy" }),
+        json!({ "name": "W", "mode": "counts", "online_label": "x".repeat(33) }),
+        json!({ "name": "W", "mode": "counts", "note": "x".repeat(201) }),
         json!({ "name": "W", "mode": "counts", "accent": "red" }),
         json!({ "name": "W", "mode": "counts", "max_names": 0 }),
         json!({ "name": "W", "mode": "counts", "width": 100 }),
@@ -171,11 +189,17 @@ async fn a_bad_configuration_is_refused() {
             .await;
         resp.assert_status_bad_request();
     }
-    h.post("/admin/widgets")
-        .authorization_bearer(&owner)
-        .json(&json!({ "name": "W", "mode": "counts", "surprise": 1 }))
-        .await
-        .assert_status(axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    for unknown in [json!({ "surprise": 1 }), json!({ "lang": "en" })] {
+        let mut body = json!({ "name": "W", "mode": "counts" });
+        body.as_object_mut()
+            .unwrap()
+            .extend(unknown.as_object().unwrap().clone());
+        h.post("/admin/widgets")
+            .authorization_bearer(&owner)
+            .json(&body)
+            .await
+            .assert_status(axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    }
 }
 
 #[tokio::test]
@@ -260,7 +284,7 @@ async fn the_page_and_the_data_show_only_what_may_be_shown() {
 }
 
 #[tokio::test]
-async fn counts_drop_names_and_a_language_picks_the_words() {
+async fn counts_drop_names_and_labels_replace_the_english_words() {
     let (h, owner) = common::setup_with_owner().await;
     set_public_url(&h).await;
     online(&h, "Alice").await;
@@ -272,24 +296,31 @@ async fn counts_drop_names_and_a_language_picks_the_words() {
     assert_eq!(body["online_count"], 1);
     assert!(body.get("members").is_none(), "{body}");
 
-    for (lang, word, tag) in [
-        ("it", "Entra", "<html lang=it>"),
-        ("es", "Unirse", "<html lang=es>"),
-        ("de", "Beitreten", "<html lang=de>"),
-        ("en", "Join", "<html lang=en>"),
-    ] {
-        let w = create(
-            &h,
-            &owner,
-            json!({ "name": lang, "mode": "counts", "lang": lang, "invite_code": "x" }),
-        )
-        .await;
-        let page = h
-            .get(&format!("/widget/{}", w["id"].as_str().unwrap()))
-            .await;
-        let html = page.text();
-        assert!(html.contains(tag) && html.contains(word), "{html}");
-    }
+    let id = counts["id"].as_str().unwrap();
+    let html = h.get(&format!("/widget/{id}")).await.text();
+    assert!(
+        html.contains("<html lang=en>") && html.contains("1 online"),
+        "{html}"
+    );
+
+    let labelled = create(
+        &h,
+        &owner,
+        json!({
+            "name": "L", "mode": "counts", "invite_code": "x",
+            "online_label": " peons ", "note": "Private: do not show"
+        }),
+    )
+    .await;
+    let lid = labelled["id"].as_str().unwrap();
+    let html = h.get(&format!("/widget/{lid}")).await.text();
+    assert!(
+        html.contains("1 peons") && html.contains(">Join</a>"),
+        "{html}"
+    );
+    assert!(!html.contains("Private"), "the note is the admin's: {html}");
+    let body = h.get(&format!("/widget/{lid}.json")).await.text();
+    assert!(!body.contains("Private"), "{body}");
 }
 
 #[tokio::test]
@@ -306,7 +337,10 @@ async fn names_are_capped_with_a_more_line_and_avatars_are_optional() {
     let capped = create(
         &h,
         &owner,
-        json!({ "name": "c", "mode": "names", "max_names": 2, "lang": "it", "avatars": true }),
+        json!({
+            "name": "c", "mode": "names", "max_names": 2, "avatars": true,
+            "more_label": "altri"
+        }),
     )
     .await;
     let html = h
@@ -520,7 +554,7 @@ async fn preview_renders_the_page_the_saved_widget_would_serve() {
     let (h, owner) = common::setup_with_owner().await;
     online(&h, "Alice").await;
     let config = json!({
-        "name": "Draft", "mode": "names", "lang": "de", "theme": "auto",
+        "name": "Draft", "mode": "names", "theme": "auto", "density": "compact",
         "invite_code": "abc", "accent": "#445566", "avatars": true
     });
     let w = create(&h, &owner, config.clone()).await;
@@ -598,15 +632,51 @@ async fn an_update_reaches_the_public_page_at_once() {
         .get(&format!("/widget/{id}"))
         .await
         .text()
-        .contains("html lang=en"));
+        .contains(" online</p>"));
     h.put(&format!("/admin/widgets/{id}"))
         .authorization_bearer(&owner)
-        .json(&json!({ "name": "W", "mode": "counts", "lang": "it" }))
+        .json(&json!({ "name": "W", "mode": "counts", "online_label": "here" }))
         .await
         .assert_status_ok();
     assert!(h
         .get(&format!("/widget/{id}"))
         .await
         .text()
-        .contains("html lang=it"));
+        .contains(" here</p>"));
+}
+
+#[tokio::test]
+async fn the_parts_follow_the_order_and_the_button_can_join_the_header() {
+    let (h, owner) = common::setup_with_owner().await;
+    set_public_url(&h).await;
+    online(&h, "Alice").await;
+    let page = |order: Value, place: &str| {
+        let body = json!({
+            "mode": "names", "invite_code": "x", "order": order, "button_place": place
+        });
+        let h = &h;
+        let owner = owner.clone();
+        async move {
+            let resp = h
+                .post("/admin/widgets/preview")
+                .authorization_bearer(&owner)
+                .json(&body)
+                .await;
+            resp.assert_status_ok();
+            resp.text()
+        }
+    };
+    let html = page(json!(["button", "who", "header"]), "below_full").await;
+    let (j, a, n) = (
+        html.find("class=j").unwrap(),
+        html.find("Alice").unwrap(),
+        html.find("<header>").unwrap(),
+    );
+    assert!(j < a && a < n, "{html}");
+    assert!(html.contains("align-self:stretch"), "{html}");
+
+    let html = page(json!(["header", "who", "button"]), "header").await;
+    let header = &html[html.find("<header>").unwrap()..html.find("</header>").unwrap()];
+    assert!(header.contains("class=j"), "{html}");
+    assert_eq!(html.matches("class=j").count(), 1, "{html}");
 }
