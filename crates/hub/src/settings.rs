@@ -204,21 +204,6 @@ pub const ENV_VAR_HELP: &[(&str, &str, &str)] = &[
         "Set to `true` to serve the Prometheus `GET /metrics` endpoint. Off by default:          the counters are aggregate, but they tell anyone who asks how many members are          online, in voice and posting. When on, keep the route behind a firewall or a          reverse proxy that only your scraper reaches.",
     ),
     (
-        "WAVVON_BOTS_ALLOW_VIDEO",
-        "false",
-        "Set to `true` to allow bots granted `can_inject_video` to push frames into the \
-         screen-share relay via `screen_share_start` (apps.md §6 Phase 2). \
-         Defaults to false; a per-bot capability grant is necessary but not sufficient -- \
-         this operator-level flag must also be on.",
-    ),
-    (
-        "WAVVON_HTTP_VIDEO_STREAM_BUDGET",
-        "2",
-        "Max number of concurrent bot-initiated video streams across the whole hub \
-         (apps.md §4 media budget). `screen_share_start` is rejected once \
-         this many bot streams are already active; human screen shares are never counted.",
-    ),
-    (
         wavvon_hub_env::VOICE_PUBLIC_HOST,
         "(unset)",
         "Host clients dial for voice when it differs from WAVVON_PUBLIC_URL's: set it to a \
