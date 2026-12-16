@@ -16,7 +16,7 @@ side rejects, in production, on someone else's hub.
 | **Vectors (data)** | Wavvon-server (here) | `crates/identity/wire-vectors.json`, asserted by `tests/wire_vectors.rs` |
 | Vendored vectors | Wavvon-clients | `wire-vectors/wire-vectors.json` + `wire-vectors/SOURCE` (the server commit) |
 | TypeScript mirror | Wavvon-clients | `packages/core/src/identity/wire.ts` (+ `crypto.ts`, `voice.ts`), tests load the JSON via `wireVectors.ts` |
-| Desktop Rust mirror | Wavvon-clients | `apps/desktop/src-tauri/src/identity.rs` (`mod wire_vector_tests`), `voice_keys.rs`, `crates/voice/src/crypto.rs` |
+| Desktop Rust mirror | Wavvon-clients | `apps/desktop/src-tauri/src/identity.rs` (`mod wire_vector_tests`); desktop voice wraps keys through the Rust SDK, which uses this crate |
 | Human-readable spec | Wavvon-docs | `docs/wire-format.md` |
 
 The `.wavvon-backup` format follows the same discipline: `crates/*/backup` logic
