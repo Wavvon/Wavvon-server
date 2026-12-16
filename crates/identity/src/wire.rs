@@ -518,6 +518,18 @@ pub fn voice_grant_signing_bytes(payload_json: &[u8]) -> Vec<u8> {
     buf
 }
 
+/// What a hub's old key signs to hand over to a new one: the ASCII bytes
+/// `"<old_pubkey_hex>:<new_pubkey_hex>:<effective_at>"` (lowercase hex keys,
+/// decimal unix seconds). No domain tag; this is the format hubs have always
+/// written to `hub_rotation.json`, so it must not change.
+pub fn hub_rotation_signing_bytes(
+    old_pubkey_hex: &str,
+    new_pubkey_hex: &str,
+    effective_at: u64,
+) -> Vec<u8> {
+    format!("{old_pubkey_hex}:{new_pubkey_hex}:{effective_at}").into_bytes()
+}
+
 /// Canonical signing bytes for a plaintext federated DM.
 ///
 /// Covers the fields the client knows at send time:

@@ -17,13 +17,13 @@ use std::sync::OnceLock;
 use wavvon_identity::{
     auth_challenge_signing_bytes, bound_auth_challenge_signing_bytes, dm_envelope_signing_bytes,
     dr_envelope_signing_bytes, federated_plaintext_dm_signing_bytes,
-    federated_plaintext_dm_v2_signing_bytes, outgoing_webhook_signing_key,
-    recovery_attestation_signing_bytes, recovery_request_signing_bytes, unwrap_blob_key,
-    voice_grant_signing_bytes, voice_key_unwrap, voice_key_wrap_with_nonce, voice_packet_open,
-    voice_packet_seal, webhook_delivery_signing_bytes, webhook_hmac_sha256, wrap_blob_key,
-    wrap_blob_key_with, DhKeyRecord, HomeHubList, MasterIdentity, PairingClaim, PairingComplete,
-    PairingOffer, PairingStatus, PublicHubEntry, PublicHubProfile, RevocationEntry,
-    SignedPrefsBlob, SubkeyCert,
+    federated_plaintext_dm_v2_signing_bytes, hub_rotation_signing_bytes,
+    outgoing_webhook_signing_key, recovery_attestation_signing_bytes,
+    recovery_request_signing_bytes, unwrap_blob_key, voice_grant_signing_bytes, voice_key_unwrap,
+    voice_key_wrap_with_nonce, voice_packet_open, voice_packet_seal,
+    webhook_delivery_signing_bytes, webhook_hmac_sha256, wrap_blob_key, wrap_blob_key_with,
+    DhKeyRecord, HomeHubList, MasterIdentity, PairingClaim, PairingComplete, PairingOffer,
+    PairingStatus, PublicHubEntry, PublicHubProfile, RevocationEntry, SignedPrefsBlob, SubkeyCert,
 };
 
 fn doc() -> &'static Value {
@@ -556,6 +556,17 @@ fn voice_grant_vector() {
     let v = vec_("voice_grant");
     let sb = voice_grant_signing_bytes(s(v, "payload_json").as_bytes());
     check_signed("voice_grant", "signature", &sb);
+}
+
+#[test]
+fn hub_rotation_vector() {
+    let v = vec_("hub_rotation");
+    let sb = hub_rotation_signing_bytes(
+        &s(v, "old_pubkey"),
+        &s(v, "new_pubkey"),
+        n(v, "effective_at"),
+    );
+    check_signed("hub_rotation", "signature", &sb);
 }
 
 /// Slash/component dispatch: Ed25519 by the hub key over the V1 bytes.

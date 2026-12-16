@@ -21,8 +21,9 @@ pub fn endorse_current_key(old_path: &Path, current_path: &Path, out: &Path) -> 
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let payload_str = format!("{old_pubkey_hex}:{new_pubkey_hex}:{effective_at}");
-    let sig = old.sign(payload_str.as_bytes());
+    let payload =
+        wavvon_identity::hub_rotation_signing_bytes(&old_pubkey_hex, &new_pubkey_hex, effective_at);
+    let sig = old.sign(&payload);
     let rotation = serde_json::json!({
         "old_pubkey": old_pubkey_hex,
         "new_pubkey": new_pubkey_hex,
@@ -50,9 +51,9 @@ pub fn rotate_hub_key(current_path: &Path) -> anyhow::Result<()> {
         .unwrap_or_default()
         .as_secs();
 
-    // Canonical signing bytes: "<old>:<new>:<effective_at>"
-    let payload_str = format!("{old_pubkey_hex}:{new_pubkey_hex}:{effective_at}");
-    let sig = old_identity.sign(payload_str.as_bytes());
+    let payload =
+        wavvon_identity::hub_rotation_signing_bytes(&old_pubkey_hex, &new_pubkey_hex, effective_at);
+    let sig = old_identity.sign(&payload);
 
     let rotation = serde_json::json!({
         "old_pubkey": old_pubkey_hex,
