@@ -82,6 +82,55 @@ pub fn voice_key_wrap_with_nonce(
     nonce: &[u8; 12],
 ) -> Result<Vec<u8>> {
     let sender_secret = ed25519_seed_to_x25519_secret(sender_ed25519_seed);
+    voice_key_wrap_with_scalar_and_nonce(
+        &sender_secret.to_bytes(),
+        recipient_x25519_pub,
+        channel_id,
+        sender_key,
+        nonce_salt,
+        key_id,
+        nonce,
+    )
+}
+
+/// Like [`voice_key_wrap`], but the sender is given as its X25519 secret
+/// scalar instead of an Ed25519 seed. A paired device holds only the
+/// master's canonical DH scalar (not derived from its own seed), so this is
+/// the entry point for it. For the scalar derived from a seed the output
+/// is identical to [`voice_key_wrap`].
+pub fn voice_key_wrap_with_scalar(
+    sender_x25519_secret: &[u8; 32],
+    recipient_x25519_pub: &[u8; 32],
+    channel_id: &str,
+    sender_key: &[u8; 32],
+    nonce_salt: &[u8; 4],
+    key_id: u32,
+) -> Result<(Vec<u8>, [u8; 12])> {
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce);
+    let ciphertext = voice_key_wrap_with_scalar_and_nonce(
+        sender_x25519_secret,
+        recipient_x25519_pub,
+        channel_id,
+        sender_key,
+        nonce_salt,
+        key_id,
+        &nonce,
+    )?;
+    Ok((ciphertext, nonce))
+}
+
+/// Deterministic variant of [`voice_key_wrap_with_scalar`] (fixed wrap nonce).
+pub fn voice_key_wrap_with_scalar_and_nonce(
+    sender_x25519_secret: &[u8; 32],
+    recipient_x25519_pub: &[u8; 32],
+    channel_id: &str,
+    sender_key: &[u8; 32],
+    nonce_salt: &[u8; 4],
+    key_id: u32,
+    nonce: &[u8; 12],
+) -> Result<Vec<u8>> {
+    let sender_secret = x25519_dalek::StaticSecret::from(*sender_x25519_secret);
     let recipient_pub = x25519_dalek::PublicKey::from(*recipient_x25519_pub);
     let shared = sender_secret.diffie_hellman(&recipient_pub);
     let wrap_key = voice_wrap_key(shared.as_bytes(), channel_id)?;
@@ -106,6 +155,25 @@ pub fn voice_key_unwrap(
     wrap_nonce: &[u8; 12],
 ) -> Result<([u8; 32], [u8; 4], u32)> {
     let recipient_secret = ed25519_seed_to_x25519_secret(recipient_ed25519_seed);
+    voice_key_unwrap_with_scalar(
+        &recipient_secret.to_bytes(),
+        sender_x25519_pub,
+        channel_id,
+        ciphertext,
+        wrap_nonce,
+    )
+}
+
+/// Like [`voice_key_unwrap`], but the recipient is given as its X25519
+/// secret scalar instead of an Ed25519 seed (see [`voice_key_wrap_with_scalar`]).
+pub fn voice_key_unwrap_with_scalar(
+    recipient_x25519_secret: &[u8; 32],
+    sender_x25519_pub: &[u8; 32],
+    channel_id: &str,
+    ciphertext: &[u8],
+    wrap_nonce: &[u8; 12],
+) -> Result<([u8; 32], [u8; 4], u32)> {
+    let recipient_secret = x25519_dalek::StaticSecret::from(*recipient_x25519_secret);
     let sender_pub = x25519_dalek::PublicKey::from(*sender_x25519_pub);
     let shared = recipient_secret.diffie_hellman(&sender_pub);
     let wrap_key = voice_wrap_key(shared.as_bytes(), channel_id)?;
@@ -276,6 +344,58 @@ mod tests {
         assert_eq!(unwrapped_key, sender_key);
         assert_eq!(unwrapped_salt, nonce_salt);
         assert_eq!(unwrapped_key_id, key_id);
+    }
+
+    #[test]
+    fn scalar_variants_match_seed_variants_byte_for_byte() {
+        let sender_seed = seed(1);
+        let recipient_seed = seed(0x21);
+        let sender_scalar = ed25519_seed_to_x25519_secret(&sender_seed).to_bytes();
+        let recipient_scalar = ed25519_seed_to_x25519_secret(&recipient_seed).to_bytes();
+        let recipient_pub = x25519_pub_from_seed(&recipient_seed);
+        let sender_pub = x25519_pub_from_seed(&sender_seed);
+        let nonce = [7u8; 12];
+
+        let by_seed = voice_key_wrap_with_nonce(
+            &sender_seed,
+            &recipient_pub,
+            "chan-s",
+            &seed(0x41),
+            &[1, 2, 3, 4],
+            5,
+            &nonce,
+        )
+        .unwrap();
+        let by_scalar = voice_key_wrap_with_scalar_and_nonce(
+            &sender_scalar,
+            &recipient_pub,
+            "chan-s",
+            &seed(0x41),
+            &[1, 2, 3, 4],
+            5,
+            &nonce,
+        )
+        .unwrap();
+        assert_eq!(by_seed, by_scalar);
+
+        let (ct, n) = voice_key_wrap_with_scalar(
+            &sender_scalar,
+            &recipient_pub,
+            "chan-s",
+            &seed(0x41),
+            &[1, 2, 3, 4],
+            5,
+        )
+        .unwrap();
+        let a = voice_key_unwrap(&recipient_seed, &sender_pub, "chan-s", &ct, &n).unwrap();
+        let b = voice_key_unwrap_with_scalar(&recipient_scalar, &sender_pub, "chan-s", &ct, &n)
+            .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.0, seed(0x41));
+        assert!(
+            voice_key_unwrap_with_scalar(&recipient_scalar, &sender_pub, "chan-x", &ct, &n)
+                .is_err()
+        );
     }
 
     #[test]
