@@ -156,6 +156,14 @@ async fn unsafe_svg_is_refused() {
         r#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div/></foreignObject></svg>"#,
         r#"<svg xmlns="http://www.w3.org/2000/svg"><use href="https://evil.example/x.svg#a"/></svg>"#,
         "<div>not an svg</div>",
+        r#"<svg><!-- --!><img src=x onerror=alert(1)> --></svg>"#,
+        r#"<svg><?x ><img src=x onerror=alert(1)> ?></svg>"#,
+        r#"<svg><rect style="fill:url(#a);stroke:url(https://evil.example/t)"/></svg>"#,
+        r#"<svg><rect style="fill:u&#114;l(https://evil.example/t)"/></svg>"#,
+        r#"<svg><rect style="fill:\75rl(https://evil.example/t)"/></svg>"#,
+        r#"<svg><!-- harmless --><circle r="1"/></svg>"#,
+        r#"<svg><![CDATA[x]]></svg>"#,
+        r#"<svg><title>a &amp; b</title></svg>"#,
     ];
     for svg in bad {
         server
