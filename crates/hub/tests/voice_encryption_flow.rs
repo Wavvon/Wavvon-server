@@ -67,6 +67,36 @@ async fn authenticate_http(base: &str, identity: &Identity) -> String {
     verify.token
 }
 
+/// One device per identity for the whole test binary: the record a join
+/// carries and the id a key bundle is addressed to must agree.
+fn device_of(identity: &Identity) -> (Value, String) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static DEVICES: OnceLock<Mutex<HashMap<String, (Value, String)>>> = OnceLock::new();
+    let mut map = DEVICES.get_or_init(Default::default).lock().unwrap();
+    map.entry(identity.public_key_hex())
+        .or_insert_with(|| {
+            let master = identity.master().unwrap();
+            let dev = crate::device_keys_flow::device(
+                &master,
+                crate::device_keys_flow::same_key(identity),
+                "test",
+            );
+            let record = dev.record(&master, crate::device_keys_flow::T0);
+            (serde_json::to_value(record).unwrap(), dev.device_id)
+        })
+        .clone()
+}
+
+fn join_msg(identity: &Identity, channel_id: &str) -> Value {
+    json!({
+        "type": "voice_join",
+        "channel_id": channel_id,
+        "udp_port": 0,
+        "device_record": device_of(identity).0,
+    })
+}
+
 async fn create_channel(base: &str, token: &str, name: &str) -> ChannelResponse {
     reqwest::Client::new()
         .post(format!("{base}/channels"))
@@ -143,17 +173,9 @@ async fn key_offer_routed_to_recipient() {
 
     // Both join voice, and both are in the room before A offers: a key is
     // relayed only between participants.
-    send_ws(
-        &mut tx_a,
-        json!({ "type": "voice_join", "channel_id": ch.id, "udp_port": 0 }),
-    )
-    .await;
+    send_ws(&mut tx_a, join_msg(&id_a, &ch.id)).await;
     let _ = next_msg_of_type(&mut rx_a, "voice_joined").await;
-    send_ws(
-        &mut tx_b,
-        json!({ "type": "voice_join", "channel_id": ch.id, "udp_port": 0 }),
-    )
-    .await;
+    send_ws(&mut tx_b, join_msg(&id_b, &ch.id)).await;
     let _ = next_msg_of_type(&mut rx_b, "voice_joined").await;
 
     // A sends a key bundle for B.
@@ -164,6 +186,7 @@ async fn key_offer_routed_to_recipient() {
             "channel_id": ch.id,
             "bundles": [{
                 "recipient_pubkey": id_b.public_key_hex(),
+                "recipient_device_id": device_of(&id_b).1,
                 "ciphertext_hex": "deadbeef",
                 "nonce_hex": "cafebabe"
             }]
@@ -208,21 +231,13 @@ async fn voice_join_sends_key_request_to_existing_participants() {
 
     // A joins first and starts listening.
     let (mut tx_a, mut rx_a) = connect_ws(&base, &token_a).await;
-    send_ws(
-        &mut tx_a,
-        json!({ "type": "voice_join", "channel_id": ch.id, "udp_port": 0 }),
-    )
-    .await;
+    send_ws(&mut tx_a, join_msg(&id_a, &ch.id)).await;
     // Consume voice_joined for A so we don't pick it up as a key_request.
     next_msg_of_type(&mut rx_a, "voice_joined").await;
 
     // B connects and joins voice.
     let (mut tx_b, _rx_b) = connect_ws(&base, &token_b).await;
-    send_ws(
-        &mut tx_b,
-        json!({ "type": "voice_join", "channel_id": ch.id, "udp_port": 0 }),
-    )
-    .await;
+    send_ws(&mut tx_b, join_msg(&id_b, &ch.id)).await;
 
     // A's connection should receive voice_key_request.
     let msg = next_msg_of_type(&mut rx_a, "voice_key_request").await;
@@ -246,11 +261,7 @@ async fn key_offer_unknown_recipient_is_silently_dropped() {
     let ch = create_channel(&base, &token_a, "enc-ch3").await;
 
     let (mut tx_a, mut rx_a) = connect_ws(&base, &token_a).await;
-    send_ws(
-        &mut tx_a,
-        json!({ "type": "voice_join", "channel_id": ch.id, "udp_port": 0 }),
-    )
-    .await;
+    send_ws(&mut tx_a, join_msg(&id_a, &ch.id)).await;
     next_msg_of_type(&mut rx_a, "voice_joined").await;
 
     // Send a bundle for a pubkey that has no WS connection.
@@ -262,6 +273,7 @@ async fn key_offer_unknown_recipient_is_silently_dropped() {
             "channel_id": ch.id,
             "bundles": [{
                 "recipient_pubkey": unknown_pk,
+                "recipient_device_id": "00".repeat(16),
                 "ciphertext_hex": "aabbcc",
                 "nonce_hex": "112233"
             }]
@@ -314,20 +326,12 @@ async fn sender_id_present_in_key_received() {
 
     // A joins first.
     let (mut tx_a, mut rx_a) = connect_ws(&base, &token_a).await;
-    send_ws(
-        &mut tx_a,
-        json!({ "type": "voice_join", "channel_id": ch.id, "udp_port": 0 }),
-    )
-    .await;
+    send_ws(&mut tx_a, join_msg(&id_a, &ch.id)).await;
     next_msg_of_type(&mut rx_a, "voice_joined").await;
 
     // B joins second.
     let (mut tx_b, _rx_b) = connect_ws(&base, &token_b).await;
-    send_ws(
-        &mut tx_b,
-        json!({ "type": "voice_join", "channel_id": ch.id, "udp_port": 0 }),
-    )
-    .await;
+    send_ws(&mut tx_b, join_msg(&id_b, &ch.id)).await;
 
     let (st, ch_id, b_pk) = (&state, &ch.id, &id_b.public_key_hex());
     common::eventually("B has a sender_id after voice join", || async move {
@@ -357,6 +361,7 @@ async fn sender_id_present_in_key_received() {
             "channel_id": ch.id,
             "bundles": [{
                 "recipient_pubkey": id_a.public_key_hex(),
+                "recipient_device_id": device_of(&id_a).1,
                 "ciphertext_hex": "11223344",
                 "nonce_hex": "aabbccdd"
             }]
@@ -403,11 +408,7 @@ async fn a_closed_second_session_does_not_unregister_the_first() {
     let (mut tx_a, mut rx_a) = connect_ws(&base, &token_a).await;
     let (_tx_a2, rx_a2) = connect_ws(&base, &token_a).await;
 
-    send_ws(
-        &mut tx_a,
-        json!({ "type": "voice_join", "channel_id": ch.id, "udp_port": 0 }),
-    )
-    .await;
+    send_ws(&mut tx_a, join_msg(&id_a, &ch.id)).await;
     // Wait for the join to land before the second session goes away, so the
     // ordering under test is "registered, then a sibling disconnects".
     let _ = next_msg_of_type(&mut rx_a, "voice_joined").await;
@@ -424,11 +425,7 @@ async fn a_closed_second_session_does_not_unregister_the_first() {
     .await;
 
     let (mut tx_b, _rx_b) = connect_ws(&base, &token_b).await;
-    send_ws(
-        &mut tx_b,
-        json!({ "type": "voice_join", "channel_id": ch.id, "udp_port": 0 }),
-    )
-    .await;
+    send_ws(&mut tx_b, join_msg(&id_b, &ch.id)).await;
     send_ws(
         &mut tx_b,
         json!({
@@ -436,6 +433,7 @@ async fn a_closed_second_session_does_not_unregister_the_first() {
             "channel_id": ch.id,
             "bundles": [{
                 "recipient_pubkey": id_a.public_key_hex(),
+                "recipient_device_id": device_of(&id_a).1,
                 "ciphertext_hex": "aabb",
                 "nonce_hex": "ccdd"
             }]
@@ -468,19 +466,11 @@ async fn a_key_offer_reaches_every_live_session_of_the_recipient() {
 
     let (mut tx_a, mut rx_a) = connect_ws(&base, &token_a).await;
     let (_tx_a2, mut rx_a2) = connect_ws(&base, &token_a).await;
-    send_ws(
-        &mut tx_a,
-        json!({ "type": "voice_join", "channel_id": ch.id, "udp_port": 0 }),
-    )
-    .await;
+    send_ws(&mut tx_a, join_msg(&id_a, &ch.id)).await;
     let _ = next_msg_of_type(&mut rx_a, "voice_joined").await;
 
     let (mut tx_b, mut rx_b) = connect_ws(&base, &token_b).await;
-    send_ws(
-        &mut tx_b,
-        json!({ "type": "voice_join", "channel_id": ch.id, "udp_port": 0 }),
-    )
-    .await;
+    send_ws(&mut tx_b, join_msg(&id_b, &ch.id)).await;
     let _ = next_msg_of_type(&mut rx_b, "voice_joined").await;
     send_ws(
         &mut tx_b,
@@ -489,6 +479,7 @@ async fn a_key_offer_reaches_every_live_session_of_the_recipient() {
             "channel_id": ch.id,
             "bundles": [{
                 "recipient_pubkey": id_a.public_key_hex(),
+                "recipient_device_id": device_of(&id_a).1,
                 "ciphertext_hex": "0101",
                 "nonce_hex": "0202"
             }]
@@ -509,15 +500,12 @@ async fn a_key_offer_from_outside_the_call_is_dropped() {
     let (base, _state, _guard) = start_hub().await;
     let id_a = Identity::generate();
     let token_a = authenticate_http(&base, &id_a).await;
-    let token_b = authenticate_http(&base, &Identity::generate()).await;
+    let id_b = Identity::generate();
+    let token_b = authenticate_http(&base, &id_b).await;
     let ch = create_channel(&base, &token_a, "enc-gate").await;
 
     let (mut tx_a, mut rx_a) = connect_ws(&base, &token_a).await;
-    send_ws(
-        &mut tx_a,
-        json!({ "type": "voice_join", "channel_id": ch.id, "udp_port": 0 }),
-    )
-    .await;
+    send_ws(&mut tx_a, join_msg(&id_a, &ch.id)).await;
     let _ = next_msg_of_type(&mut rx_a, "voice_joined").await;
 
     let (mut tx_b, mut rx_b) = connect_ws(&base, &token_b).await;
@@ -525,15 +513,12 @@ async fn a_key_offer_from_outside_the_call_is_dropped() {
         json!({
             "type": "voice_key_offer",
             "channel_id": ch.id,
-            "bundles": [{ "recipient_pubkey": id_a.public_key_hex(), "ciphertext_hex": hex, "nonce_hex": "02" }]
+            "bundles": [{ "recipient_pubkey": id_a.public_key_hex(),
+                "recipient_device_id": device_of(&id_a).1, "ciphertext_hex": hex, "nonce_hex": "02" }]
         })
     };
     send_ws(&mut tx_b, offer("aa")).await;
-    send_ws(
-        &mut tx_b,
-        json!({ "type": "voice_join", "channel_id": ch.id, "udp_port": 0 }),
-    )
-    .await;
+    send_ws(&mut tx_b, join_msg(&id_b, &ch.id)).await;
     let _ = next_msg_of_type(&mut rx_b, "voice_joined").await;
     send_ws(&mut tx_b, offer("bb")).await;
 

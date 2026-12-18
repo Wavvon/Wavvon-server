@@ -380,6 +380,11 @@ pub const CAPABILITIES: &[&str] = &[
     // Gated because a client that cannot see this string must not offer a
     // voice affordance on an alliance channel it would then fail to join.
     "voice.alliance",
+    // Voice keys are wrapped to device DM keys (multi-device-dms-plan.md
+    // section 3): `voice_join` carries a `device_record`, the roster hands it
+    // to the room's peers, and the key messages carry device ids. The
+    // `dh-key` routes are gone. A client uses device-keyed voice only here.
+    "voice.devicekeys",
     // `voice_hands` (who has a hand up, to everyone in the room) and
     // `voice_talk_granted` over the WebSocket. Without them a moderator only
     // learns of a raised hand by polling, and the member granted the floor

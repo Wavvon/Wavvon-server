@@ -70,9 +70,9 @@ pub use wire::{
     history_sha256_hex, hub_rotation_signing_bytes, outgoing_webhook_signing_key,
     recovery_attestation_signing_bytes, recovery_request_signing_bytes, verify_auth_challenge,
     verify_bound_auth_challenge, voice_grant_signing_bytes, webhook_delivery_signing_bytes,
-    webhook_hmac_sha256, DhKeyRecord, DmEnvelopeV3, DmSlot, HomeHubList, PairingClaim,
-    PairingComplete, PairingOffer, PairingStatus, PublicHubEntry, PublicHubProfile,
-    RevocationEntry, SignedPrefsBlob, SubkeyCert, AUTH_CHALLENGE_LEN, AUTH_CHALLENGE_SCHEME,
+    webhook_hmac_sha256, DmEnvelopeV3, DmSlot, HomeHubList, PairingClaim, PairingComplete,
+    PairingOffer, PairingStatus, PublicHubEntry, PublicHubProfile, RevocationEntry,
+    SignedPrefsBlob, SubkeyCert, AUTH_CHALLENGE_LEN, AUTH_CHALLENGE_SCHEME,
     BOUND_AUTH_CHALLENGE_SCHEME, HEADER_HUB_PUBKEY, HEADER_SIGNATURE_V1, HEADER_TIMESTAMP,
     HEADER_WEBHOOK_ID,
 };
@@ -201,22 +201,10 @@ impl Identity {
         let entropy = Zeroizing::new(self.signing_key.to_bytes());
         DeviceSubkey::subkey_zero_from_entropy(&entropy, label)
     }
-
-    /// Derive the X25519 DH keypair from this identity's Ed25519 seed.
-    /// Uses the standard ed25519→x25519 conversion:
-    /// SHA-512(seed)[0..32] → clamp → X25519 scalar.
-    pub fn dh_keypair(&self) -> (x25519_dalek::StaticSecret, x25519_dalek::PublicKey) {
-        let seed = Zeroizing::new(self.signing_key.to_bytes());
-        let secret = ed25519_seed_to_x25519_secret(&seed);
-        let public = x25519_dalek::PublicKey::from(&secret);
-        (secret, public)
-    }
 }
 
 /// Standard ed25519→x25519 conversion: SHA-512(seed)[0..32] → clamp →
-/// X25519 scalar. Canonical derivation shared by `Identity::dh_keypair`
-/// and every module (ecies, voice) that needs a static X25519 secret from
-/// a raw Ed25519 seed without constructing a full `Identity`.
+/// X25519 scalar. Used by ecies, which wraps to a subkey's Ed25519 key.
 pub(crate) fn ed25519_seed_to_x25519_secret(seed: &[u8; 32]) -> x25519_dalek::StaticSecret {
     use sha2::{Digest, Sha512};
     let mut hash = Sha512::digest(seed);
@@ -394,26 +382,6 @@ mod tests {
 
         let result = verify_signature(&master.public_key_hex(), message, &signature.to_bytes());
         assert!(result.is_ok());
-    }
-
-    #[test]
-    fn dh_keypair_is_deterministic() {
-        let identity = Identity::generate();
-        let (_, pub1) = identity.dh_keypair();
-        let (_, pub2) = identity.dh_keypair();
-        assert_eq!(pub1.as_bytes(), pub2.as_bytes());
-    }
-
-    #[test]
-    fn dh_key_agreement_works() {
-        let alice = Identity::generate();
-        let bob = Identity::generate();
-        let (alice_sec, _) = alice.dh_keypair();
-        let (bob_sec, bob_pub) = bob.dh_keypair();
-        let (_, alice_pub) = alice.dh_keypair();
-        let shared_alice = alice_sec.diffie_hellman(&bob_pub);
-        let shared_bob = bob_sec.diffie_hellman(&alice_pub);
-        assert_eq!(shared_alice.as_bytes(), shared_bob.as_bytes());
     }
 
     #[test]

@@ -161,6 +161,12 @@ pub(in crate::routes::ws) async fn handle_set_status(
                             visiting_from,
                             muted: false,
                             deafened: false,
+                            device_record: state
+                                .voice_device_records
+                                .read()
+                                .await
+                                .get(&cs.public_key)
+                                .cloned(),
                         },
                     },
                 ));

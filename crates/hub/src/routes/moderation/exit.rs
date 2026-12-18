@@ -81,7 +81,6 @@ pub async fn end_membership_records(
         "DELETE FROM sessions WHERE public_key = $1",
         "DELETE FROM push_subscriptions WHERE user_pubkey = $1",
         "DELETE FROM notifications WHERE recipient = $1",
-        "DELETE FROM dh_keys WHERE pubkey = $1",
         "DELETE FROM event_rsvps WHERE user_pubkey = $1",
         "DELETE FROM event_move_assignments WHERE user_pubkey = $1",
         "DELETE FROM raise_hand_requests WHERE pubkey = $1",

@@ -433,6 +433,7 @@ pub fn base_state(db: PgPool) -> AppState {
         screen_shares: RwLock::new(HashMap::new()),
         federated_masters: RwLock::new(HashMap::new()),
         remote_device_keys: RwLock::new(HashMap::new()),
+        voice_device_records: RwLock::new(HashMap::new()),
         app_sessions: RwLock::new(std::collections::HashMap::new()),
         http_client: reqwest::Client::new(),
         farm_url: None,
