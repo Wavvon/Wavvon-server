@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 46;
+pub const SCHEMA_VERSION: i32 = 47;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1014,6 +1014,25 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                      role_id         TEXT NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
                      PRIMARY KEY (user_public_key, role_id)
                  )",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
+        }
+        // A widget's words are the admin's labels, English when empty, and its
+        // layout a few fixed choices; the page no longer has a language.
+        47 => {
+            for sql in [
+                "ALTER TABLE widgets DROP COLUMN IF EXISTS lang",
+                "ALTER TABLE widgets ADD COLUMN IF NOT EXISTS online_label TEXT",
+                "ALTER TABLE widgets ADD COLUMN IF NOT EXISTS more_label TEXT",
+                "ALTER TABLE widgets ADD COLUMN IF NOT EXISTS part_order TEXT[] NOT NULL
+                     DEFAULT ARRAY['header', 'who', 'button']",
+                "ALTER TABLE widgets ADD COLUMN IF NOT EXISTS align TEXT NOT NULL DEFAULT 'left'",
+                "ALTER TABLE widgets ADD COLUMN IF NOT EXISTS button_place TEXT NOT NULL
+                     DEFAULT 'below_compact'",
+                "ALTER TABLE widgets ADD COLUMN IF NOT EXISTS density TEXT NOT NULL
+                     DEFAULT 'normal'",
+                "ALTER TABLE widgets ADD COLUMN IF NOT EXISTS note TEXT",
             ] {
                 sqlx::query(sql).execute(&mut *conn).await?;
             }

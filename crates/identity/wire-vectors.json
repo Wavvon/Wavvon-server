@@ -282,6 +282,17 @@
       "signing_bytes": "776176766f6e2f616c6c69616e63652d766f6963652d6772616e742f7631007b22616c6c69616e63655f6964223a22612d31227d",
       "signature": "b609cb64511dcf807542e6b05c959053d97852757753c486bbcaee73a0acbfe82a063e1f84851802b8200b4b2920e7c39cfe49533f002245aad0a68df5e1e904"
     },
+    "hub_rotation": {
+      "description": "Hub key rotation: the old hub key signs the ASCII string old_pubkey:new_pubkey:effective_at (hex keys, decimal seconds), no domain tag. Written to hub_rotation.json by rotate-key / --endorse-from.",
+      "inputs": {
+        "signer_seed": "@master_seed",
+        "old_pubkey": "@master_pub",
+        "new_pubkey": "@new_pub",
+        "effective_at": 1700000000
+      },
+      "signing_bytes": "373962353536326538666536353466393430373862313132653861393862613739303166383533616536393562656437653065333931306261643034393636343a616463313430313166383264316335366439353661613466396437336438383538333631613630363034383532356530643038633633386463373564643863373a31373030303030303030",
+      "signature": "f563ffd0294674031b60196d5a0a4f684c1b820d4f215543890e68005a5dc948ee8075a58fea79aef8bdb117b9adc5731c9160e884f69e4a4429550dfa0cf903"
+    },
     "webhook_delivery_hub": {
       "description": "Slash/component dispatch to a program: the hub signs with its Ed25519 key (hub seed here is master_seed). A receiver verifies X-Wavvon-Signature-V1 over signing_bytes, then rejects if |now - X-Wavvon-Timestamp| > 300 s.",
       "inputs": {

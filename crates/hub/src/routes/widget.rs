@@ -24,6 +24,13 @@ use crate::state::AppState;
 /// is deleted.
 const MODES: &[&str] = &["counts", "names", "voice"];
 const THEMES: &[&str] = &["light", "dark", "auto"];
+/// The widget's three parts, in the order an admin may arrange them.
+const PARTS: &[&str] = &["header", "who", "button"];
+const ALIGNS: &[&str] = &["left", "center"];
+/// Where the Join button sits: under the parts at full width or at its own
+/// width, or on the header row beside the hub's name.
+const BUTTON_PLACES: &[&str] = &["below_full", "below_compact", "header"];
+const DENSITIES: &[&str] = &["compact", "normal", "roomy"];
 
 /// Saved widgets per hub. The admin list is therefore a plain array with no
 /// paging (the repo rule is that list endpoints page; this one is bounded by
@@ -31,72 +38,23 @@ const THEMES: &[&str] = &["light", "dark", "auto"];
 pub const MAX_WIDGETS: i64 = 50;
 
 const NAME_MAX: usize = 64;
-const BUTTON_LABEL_MAX: usize = 32;
+const LABEL_MAX: usize = 32;
+const NOTE_MAX: usize = 200;
 const VOICE_ROOMS_MAX: usize = 100;
 const DEFAULT_ACCENT: &str = "#d99a2b";
 const ID_LEN: usize = 10;
 const ID_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
 
-/// The name an unnamed member gets in the widget's data.
+/// The page's own words. They are English: an admin who wants others writes
+/// the labels (online, more, the button), which cover what a visitor reads.
 const UNNAMED: &str = "Member";
+const ONLINE: &str = "online";
+const MORE: &str = "more";
+const JOIN: &str = "Join";
+const NOT_FOUND: &str = "Not found";
 
 /// Where the hub serves its landing image, the hub card's banner.
 const BANNER_PATH: &str = "/hub/landing-image";
-
-/// The widget page's own words, in the languages the official client ships.
-struct PageStrings {
-    lang: &'static str,
-    /// "{n} online", with `{n}` replaced by the count.
-    online: &'static str,
-    join: &'static str,
-    member: &'static str,
-    not_found: &'static str,
-    /// "+{n} more", with `{n}` replaced by the number of names left out.
-    more: &'static str,
-}
-
-const PAGE_STRINGS: &[PageStrings] = &[
-    PageStrings {
-        lang: "en",
-        online: "{n} online",
-        join: "Join",
-        member: "Member",
-        not_found: "Not found",
-        more: "+{n} more",
-    },
-    PageStrings {
-        lang: "it",
-        online: "{n} online",
-        join: "Entra",
-        member: "Membro",
-        not_found: "Non trovato",
-        more: "+{n} altri",
-    },
-    PageStrings {
-        lang: "es",
-        online: "{n} en línea",
-        join: "Unirse",
-        member: "Miembro",
-        not_found: "No encontrado",
-        more: "+{n} más",
-    },
-    PageStrings {
-        lang: "de",
-        online: "{n} online",
-        join: "Beitreten",
-        member: "Mitglied",
-        not_found: "Nicht gefunden",
-        more: "+{n} weitere",
-    },
-];
-
-fn exact_strings(lang: &str) -> Option<&'static PageStrings> {
-    PAGE_STRINGS.iter().find(|s| s.lang == lang)
-}
-
-fn page_strings(lang: &str) -> &'static PageStrings {
-    exact_strings(lang).unwrap_or(&PAGE_STRINGS[0])
-}
 
 /// A saved widget: one full configuration, as stored and as the admin API
 /// speaks it.
@@ -116,14 +74,28 @@ pub struct Widget {
     pub voice_rooms: Option<Vec<String>>,
     /// The invite code the Join button opens; `None` shows no button.
     pub invite_code: Option<String>,
-    /// `None`: the page's own word for Join.
+    /// `None`: "Join".
     pub button_label: Option<String>,
+    /// The word after the online count; `None`: "online".
+    pub online_label: Option<String>,
+    /// The word after "+N" when names are left out; `None`: "more".
+    pub more_label: Option<String>,
     /// `#rrggbb`; `None`: the default amber.
     pub accent: Option<String>,
     /// "light", "dark" or "auto" (CSS `prefers-color-scheme`).
     pub theme: String,
-    /// The language of the page's own words (`en`, `it`, `es`, `de`).
-    pub lang: String,
+    /// The three parts top to bottom: a permutation of `PARTS`.
+    #[serde(rename = "order")]
+    pub part_order: Vec<String>,
+    /// "left" or "center".
+    pub align: String,
+    /// One of `BUTTON_PLACES`.
+    pub button_place: String,
+    /// "compact", "normal" or "roomy": the space between the parts.
+    pub density: String,
+    /// The admin's own note on what the widget is for. Admin API only: the
+    /// public page and data never carry it.
+    pub note: Option<String>,
     /// Frame size the client's embed code uses (160..=1200).
     pub width: i32,
     pub height: i32,
@@ -133,7 +105,8 @@ pub struct Widget {
 }
 
 const COLUMNS: &str = "id, name, mode, show_banner, avatars, max_names, voice_rooms, invite_code, \
-                       button_label, accent, theme, lang, width, height, created_at, updated_at";
+                       button_label, online_label, more_label, accent, theme, part_order, align, \
+                       button_place, density, note, width, height, created_at, updated_at";
 
 fn d_max_names() -> i32 {
     10
@@ -141,8 +114,17 @@ fn d_max_names() -> i32 {
 fn d_theme() -> String {
     "light".to_string()
 }
-fn d_lang() -> String {
-    "en".to_string()
+fn d_order() -> Vec<String> {
+    PARTS.iter().map(|p| p.to_string()).collect()
+}
+fn d_align() -> String {
+    "left".to_string()
+}
+fn d_button_place() -> String {
+    "below_compact".to_string()
+}
+fn d_density() -> String {
+    "normal".to_string()
 }
 fn d_width() -> i32 {
     320
@@ -173,11 +155,23 @@ pub struct WidgetInput {
     #[serde(default)]
     pub button_label: Option<String>,
     #[serde(default)]
+    pub online_label: Option<String>,
+    #[serde(default)]
+    pub more_label: Option<String>,
+    #[serde(default)]
     pub accent: Option<String>,
     #[serde(default = "d_theme")]
     pub theme: String,
-    #[serde(default = "d_lang")]
-    pub lang: String,
+    #[serde(rename = "order", default = "d_order")]
+    pub part_order: Vec<String>,
+    #[serde(default = "d_align")]
+    pub align: String,
+    #[serde(default = "d_button_place")]
+    pub button_place: String,
+    #[serde(default = "d_density")]
+    pub density: String,
+    #[serde(default)]
+    pub note: Option<String>,
     #[serde(default = "d_width")]
     pub width: i32,
     #[serde(default = "d_height")]
@@ -186,6 +180,19 @@ pub struct WidgetInput {
 
 fn bad(msg: &str) -> (StatusCode, String) {
     (StatusCode::BAD_REQUEST, msg.to_string())
+}
+
+/// Trimmed, empty as `None`, and at most `max` characters.
+fn optional_text(
+    v: Option<String>,
+    max: usize,
+    field: &str,
+) -> Result<Option<String>, (StatusCode, String)> {
+    let v = v.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    if v.as_ref().is_some_and(|t| t.chars().count() > max) {
+        return Err(bad(&format!("{field} must be {max} characters or fewer")));
+    }
+    Ok(v)
 }
 
 fn is_hex_colour(s: &str) -> bool {
@@ -211,8 +218,23 @@ impl WidgetInput {
         if !THEMES.contains(&self.theme.as_str()) {
             return Err(bad("theme must be light, dark or auto"));
         }
-        if exact_strings(&self.lang).is_none() {
-            return Err(bad("lang must be en, it, es or de"));
+        let mut parts = self.part_order.clone();
+        parts.sort();
+        let mut want = d_order();
+        want.sort();
+        if parts != want {
+            return Err(bad("order must hold header, who and button once each"));
+        }
+        if !ALIGNS.contains(&self.align.as_str()) {
+            return Err(bad("align must be left or center"));
+        }
+        if !BUTTON_PLACES.contains(&self.button_place.as_str()) {
+            return Err(bad(
+                "button_place must be below_full, below_compact or header",
+            ));
+        }
+        if !DENSITIES.contains(&self.density.as_str()) {
+            return Err(bad("density must be compact, normal or roomy"));
         }
         if !(1..=100).contains(&self.max_names) {
             return Err(bad("max_names must be 1 to 100"));
@@ -235,17 +257,10 @@ impl WidgetInput {
                 return Err(bad("invalid invite_code"));
             }
         }
-        self.button_label = self
-            .button_label
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty());
-        if self
-            .button_label
-            .as_ref()
-            .is_some_and(|l| l.chars().count() > BUTTON_LABEL_MAX)
-        {
-            return Err(bad("button_label must be 32 characters or fewer"));
-        }
+        self.button_label = optional_text(self.button_label, LABEL_MAX, "button_label")?;
+        self.online_label = optional_text(self.online_label, LABEL_MAX, "online_label")?;
+        self.more_label = optional_text(self.more_label, LABEL_MAX, "more_label")?;
+        self.note = optional_text(self.note, NOTE_MAX, "note")?;
         self.accent = self
             .accent
             .map(|a| a.trim().to_ascii_lowercase())
@@ -274,9 +289,15 @@ impl WidgetInput {
             voice_rooms: self.voice_rooms,
             invite_code: self.invite_code,
             button_label: self.button_label,
+            online_label: self.online_label,
+            more_label: self.more_label,
             accent: self.accent,
             theme: self.theme,
-            lang: self.lang,
+            part_order: self.part_order,
+            align: self.align,
+            button_place: self.button_place,
+            density: self.density,
+            note: self.note,
             width: self.width,
             height: self.height,
             created_at: now,
@@ -358,8 +379,9 @@ pub async fn create_widget(
     // cannot both slip under the cap.
     let row = sqlx::query_as::<_, Widget>(&format!(
         "INSERT INTO widgets ({COLUMNS})
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15
-         WHERE (SELECT COUNT(*) FROM widgets) < $16
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                $17, $18, $19, $20, $21, $21
+         WHERE (SELECT COUNT(*) FROM widgets) < $22
          RETURNING {COLUMNS}"
     ))
     .bind(&w.id)
@@ -371,9 +393,15 @@ pub async fn create_widget(
     .bind(&w.voice_rooms)
     .bind(&w.invite_code)
     .bind(&w.button_label)
+    .bind(&w.online_label)
+    .bind(&w.more_label)
     .bind(&w.accent)
     .bind(&w.theme)
-    .bind(&w.lang)
+    .bind(&w.part_order)
+    .bind(&w.align)
+    .bind(&w.button_place)
+    .bind(&w.density)
+    .bind(&w.note)
     .bind(w.width)
     .bind(w.height)
     .bind(w.created_at)
@@ -403,8 +431,9 @@ pub async fn update_widget(
     let row = sqlx::query_as::<_, Widget>(&format!(
         "UPDATE widgets SET name = $2, mode = $3, show_banner = $4, avatars = $5,
              max_names = $6, voice_rooms = $7, invite_code = $8, button_label = $9,
-             accent = $10, theme = $11, lang = $12, width = $13, height = $14,
-             updated_at = $15
+             online_label = $10, more_label = $11, accent = $12, theme = $13,
+             part_order = $14, align = $15, button_place = $16, density = $17,
+             note = $18, width = $19, height = $20, updated_at = $21
          WHERE id = $1
          RETURNING {COLUMNS}"
     ))
@@ -417,9 +446,15 @@ pub async fn update_widget(
     .bind(&w.voice_rooms)
     .bind(&w.invite_code)
     .bind(&w.button_label)
+    .bind(&w.online_label)
+    .bind(&w.more_label)
     .bind(&w.accent)
     .bind(&w.theme)
-    .bind(&w.lang)
+    .bind(&w.part_order)
+    .bind(&w.align)
+    .bind(&w.button_place)
+    .bind(&w.density)
+    .bind(&w.note)
     .bind(w.width)
     .bind(w.height)
     .bind(now_secs())
@@ -469,10 +504,6 @@ pub async fn preview_widget(
 #[derive(Serialize, Clone)]
 pub struct WidgetMember {
     pub name: String,
-    /// The member set no display name; `name` then holds the English
-    /// fallback, and the page shows its own language's word instead.
-    #[serde(skip)]
-    pub unnamed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
 }
@@ -481,9 +512,6 @@ pub struct WidgetMember {
 pub struct WidgetVoiceRoom {
     pub channel: String,
     pub members: Vec<String>,
-    /// Per entry of `members`: whether it is the unnamed fallback.
-    #[serde(skip)]
-    pub unnamed: Vec<bool>,
 }
 
 #[derive(Serialize, Clone)]
@@ -567,12 +595,11 @@ async fn compute(state: &AppState, widget: &Widget) -> WidgetData {
     .fetch_all(&state.db)
     .await
     .unwrap_or_default();
-    let name_of = |pk: &str| -> Option<(String, bool)> {
+    let name_of = |pk: &str| -> Option<String> {
         rows.iter().find(|(k, _, _)| k == pk).map(|(_, n, _)| {
-            match n.clone().filter(|n| !n.trim().is_empty()) {
-                Some(n) => (n, false),
-                None => (UNNAMED.to_string(), true),
-            }
+            n.clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| UNNAMED.to_string())
         })
     };
     let branding = crate::routes::hub::read_branding(state).await;
@@ -581,13 +608,12 @@ async fn compute(state: &AppState, widget: &Widget) -> WidgetData {
     let members = shows_names.then(|| {
         rows.iter()
             .take(cap)
-            .map(|(_, n, a)| {
-                let name = n.clone().filter(|n| !n.trim().is_empty());
-                WidgetMember {
-                    unnamed: name.is_none(),
-                    name: name.unwrap_or_else(|| UNNAMED.to_string()),
-                    avatar: a.clone().filter(|a| widget.avatars && is_image_data_url(a)),
-                }
+            .map(|(_, n, a)| WidgetMember {
+                name: n
+                    .clone()
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| UNNAMED.to_string()),
+                avatar: a.clone().filter(|a| widget.avatars && is_image_data_url(a)),
             })
             .collect()
     });
@@ -627,14 +653,9 @@ async fn compute(state: &AppState, widget: &Widget) -> WidgetData {
         let mut out: Vec<WidgetVoiceRoom> = visible
             .into_iter()
             .filter_map(|(id, pks)| {
-                let (members, unnamed): (Vec<String>, Vec<bool>) =
-                    pks.iter().filter_map(|pk| name_of(pk)).unzip();
+                let members: Vec<String> = pks.iter().filter_map(|pk| name_of(pk)).collect();
                 let channel = names.iter().find(|(c, _)| *c == id)?.1.clone();
-                (!members.is_empty()).then_some(WidgetVoiceRoom {
-                    channel,
-                    members,
-                    unnamed,
-                })
+                (!members.is_empty()).then_some(WidgetVoiceRoom { channel, members })
             })
             .collect();
         out.sort_by(|a, b| a.channel.cmp(&b.channel));
@@ -712,7 +733,7 @@ pub async fn widget_public(State(state): State<Arc<AppState>>, Path(id): Path<St
         None => (id.as_str(), false),
     };
     let Some(entry) = widget_with_data(&state, id).await else {
-        return (StatusCode::NOT_FOUND, page_strings("en").not_found).into_response();
+        return (StatusCode::NOT_FOUND, NOT_FOUND).into_response();
     };
     let (widget, data) = entry.as_ref();
     if json {
@@ -730,42 +751,53 @@ fn esc(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// The one renderer behind `GET /widget/{id}` and the preview.
+/// The one renderer behind `GET /widget/{id}` and the preview. The three
+/// parts (header with the online count, who is there, the Join button) are
+/// stacked in the admin's order, with the density's spacing between them.
 fn render_page(w: &Widget, data: &WidgetData) -> String {
-    let words = page_strings(&w.lang);
-    let shown = |name: &str, unnamed: bool| esc(if unnamed { words.member } else { name });
+    let button = data.invite_url.as_ref().map(|url| {
+        format!(
+            "<a class=j href=\"{}\" target=_blank rel=noopener>{}</a>",
+            esc(url),
+            esc(data.button_label.as_deref().unwrap_or(JOIN))
+        )
+    });
+    let in_header = w.button_place == "header";
+
     let mut head = String::new();
     if let Some(icon) = &data.icon {
         head.push_str(&format!("<img class=i src=\"{}\" alt=\"\">", esc(icon)));
     }
     head.push_str(&format!("<h1>{}</h1>", esc(&data.name)));
-    let mut body = String::new();
-    if data.banner.is_some() {
-        body.push_str(&format!(
-            "<div class=b><img src=\"{BANNER_PATH}\" alt=\"\"><header>{head}</header></div>"
-        ));
-    } else {
-        body.push_str(&format!("<header>{head}</header>"));
+    if in_header {
+        head.push_str(button.as_deref().unwrap_or_default());
     }
-    body.push_str(&format!(
-        "<p class=m>{}</p>",
-        esc(&words.online.replace("{n}", &data.online_count.to_string()))
-    ));
+    let header_row = if data.banner.is_some() {
+        format!("<div class=b><img src=\"{BANNER_PATH}\" alt=\"\"><header>{head}</header></div>")
+    } else {
+        format!("<header>{head}</header>")
+    };
+    let header = format!(
+        "<section class=h>{header_row}<p class=m>{} {}</p></section>",
+        data.online_count,
+        esc(w.online_label.as_deref().unwrap_or(ONLINE))
+    );
+
+    let mut who = String::new();
     if let Some(voice) = &data.voice {
         for room in voice {
-            body.push_str(&format!(
+            who.push_str(&format!(
                 "<h2>{}</h2><ul>{}</ul>",
                 esc(&room.channel),
                 room.members
                     .iter()
-                    .zip(&room.unnamed)
-                    .map(|(m, u)| format!("<li>{}</li>", shown(m, *u)))
+                    .map(|m| format!("<li>{}</li>", esc(m)))
                     .collect::<String>()
             ));
         }
     }
     if let Some(members) = &data.members {
-        body.push_str(&format!(
+        who.push_str(&format!(
             "<ul>{}</ul>",
             members
                 .iter()
@@ -775,24 +807,28 @@ fn render_page(w: &Widget, data: &WidgetData) -> String {
                         .as_ref()
                         .map(|a| format!("<img class=a src=\"{}\" alt=\"\">", esc(a)))
                         .unwrap_or_default();
-                    format!("<li>{avatar}{}</li>", shown(&m.name, m.unnamed))
+                    format!("<li>{avatar}{}</li>", esc(&m.name))
                 })
                 .collect::<String>()
         ));
     }
     if let Some(more) = data.more {
-        body.push_str(&format!(
-            "<p class=m>{}</p>",
-            esc(&words.more.replace("{n}", &more.to_string()))
+        who.push_str(&format!(
+            "<p class=m>+{more} {}</p>",
+            esc(w.more_label.as_deref().unwrap_or(MORE))
         ));
     }
-    if let Some(url) = &data.invite_url {
-        body.push_str(&format!(
-            "<a class=j href=\"{}\" target=_blank rel=noopener>{}</a>",
-            esc(url),
-            esc(data.button_label.as_deref().unwrap_or(words.join))
-        ));
+
+    let mut body = String::new();
+    for part in &w.part_order {
+        match part.as_str() {
+            "header" => body.push_str(&header),
+            "who" if !who.is_empty() => body.push_str(&format!("<section>{who}</section>")),
+            "button" if !in_header => body.push_str(button.as_deref().unwrap_or_default()),
+            _ => {}
+        }
     }
+
     const LIGHT: &str = "--bg:#ffffff;--fg:#1b1c1f;--mu:#6b6c72";
     const DARK: &str = "--bg:#16171a;--fg:#e8e8ea;--mu:#9a9ba1";
     let scheme = match w.theme.as_str() {
@@ -800,22 +836,44 @@ fn render_page(w: &Widget, data: &WidgetData) -> String {
         "auto" => format!(":root{{{LIGHT}}}@media (prefers-color-scheme:dark){{:root{{{DARK}}}}}"),
         _ => format!(":root{{{LIGHT}}}"),
     };
+    let (pad, gap) = match w.density.as_str() {
+        "compact" => (10, 6),
+        "roomy" => (20, 20),
+        _ => (14, 14),
+    };
+    let center = w.align == "center";
+    let align_css = if center {
+        "main{align-items:center;text-align:center}header{justify-content:center}\
+         ul{list-style:none;padding:0}li:has(.a){margin-left:0}"
+    } else {
+        ""
+    };
+    let button_css = match (w.button_place.as_str(), center) {
+        ("below_full", _) => "main>.j{align-self:stretch;text-align:center}",
+        ("header", _) => "header>.j{margin-left:auto;padding:4px 10px}",
+        (_, true) => "main>.j{align-self:center}",
+        _ => "main>.j{align-self:flex-start}",
+    };
     // The accent was validated as #rrggbb on save, so it is safe in CSS.
     let accent = &data.accent;
     format!(
-        "<!doctype html><html lang={lang}><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\">\
-         <style>{scheme}\
-         body{{margin:0;padding:12px;font:14px system-ui,sans-serif;background:var(--bg);color:var(--fg)}}\
-         header{{display:flex;align-items:center;gap:8px}}.i{{width:24px;height:24px;border-radius:6px}}\
-         .b{{position:relative;margin:-12px -12px 8px;min-height:56px;color:#fff}}\
+        "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\">\
+         <style>{scheme}:root{{--p:{pad}px;--g:{gap}px}}\
+         body{{margin:0;padding:var(--p);font:14px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--fg)}}\
+         main{{display:flex;flex-direction:column;gap:var(--g)}}section{{min-width:0}}\
+         header{{display:flex;align-items:center;gap:8px}}.i{{width:24px;height:24px;border-radius:6px;flex:none}}\
+         .b{{position:relative;margin:0 calc(-1*var(--p)) 8px;min-height:56px;color:#fff}}\
+         main>.h:first-child .b{{margin-top:calc(-1*var(--p))}}\
          .b>img{{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}}\
-         .b>header{{position:relative;padding:12px;background:linear-gradient(transparent,rgba(0,0,0,.6));min-height:32px}}\
-         h1{{font-size:16px;margin:0}}h2{{font-size:13px;margin:10px 0 2px}}.m{{color:var(--mu);margin:2px 0 8px}}\
-         ul{{margin:0;padding-left:18px}}li:has(.a){{list-style:none;margin-left:-18px}}\
+         .b>header{{position:relative;padding:var(--p);background:linear-gradient(transparent,rgba(0,0,0,.6));min-height:32px}}\
+         h1{{font-size:16px;margin:0;overflow-wrap:anywhere}}h2{{font-size:13px;margin:0 0 4px}}\
+         ul+h2{{margin-top:var(--g)}}.m{{color:var(--mu);margin:4px 0 0}}section>.m{{margin-top:6px}}\
+         ul{{margin:0;padding-left:18px}}li{{padding:2px 0;overflow-wrap:anywhere}}\
+         li:has(.a){{list-style:none;margin-left:-18px}}\
          .a{{width:18px;height:18px;border-radius:50%;vertical-align:middle;margin-right:6px}}\
-         .j{{display:inline-block;margin-top:10px;padding:6px 12px;border-radius:6px;\
-         background:{accent};color:#111;text-decoration:none;font-weight:600}}</style></head><body>{body}</body></html>",
-        lang = words.lang
+         .j{{display:inline-block;padding:8px 14px;border-radius:6px;\
+         background:{accent};color:#111;text-decoration:none;font-weight:600;white-space:nowrap}}\
+         {align_css}{button_css}</style></head><body><main>{body}</main></body></html>"
     )
 }
 
@@ -851,18 +909,17 @@ mod tests {
     }
 
     #[test]
-    fn page_strings_fall_back_to_english() {
-        assert_eq!(page_strings("it").join, "Entra");
-        assert_eq!(page_strings("fr").lang, "en");
-        assert!(PAGE_STRINGS.iter().all(|s| s.more.contains("{n}")));
-    }
-
-    #[test]
     fn a_minimal_config_takes_the_defaults() {
         let w = input().validate(true).unwrap();
+        assert_eq!((w.max_names, w.theme.as_str()), (10, "light"));
+        assert_eq!(w.part_order, ["header", "who", "button"]);
         assert_eq!(
-            (w.max_names, w.theme.as_str(), w.lang.as_str()),
-            (10, "light", "en")
+            (
+                w.align.as_str(),
+                w.button_place.as_str(),
+                w.density.as_str()
+            ),
+            ("left", "below_compact", "normal")
         );
         assert_eq!((w.width, w.height), (320, 240));
     }
@@ -878,7 +935,21 @@ mod tests {
         assert!(refused(|w| w.name = "x".repeat(65)));
         assert!(refused(|w| w.mode = "off".into()));
         assert!(refused(|w| w.theme = "sepia".into()));
-        assert!(refused(|w| w.lang = "fr".into()));
+        assert!(refused(
+            |w| w.part_order = vec!["header".into(), "who".into()]
+        ));
+        assert!(refused(
+            |w| w.part_order = vec!["header".into(), "who".into(), "who".into()]
+        ));
+        assert!(refused(|w| w.align = "right".into()));
+        assert!(refused(|w| w.button_place = "top".into()));
+        assert!(refused(|w| w.density = "airy".into()));
+        assert!(refused(|w| w.online_label = Some("x".repeat(33))));
+        assert!(refused(|w| w.more_label = Some("x".repeat(33))));
+        assert!(refused(|w| w.note = Some("x".repeat(201))));
+        assert!(!refused(
+            |w| w.part_order = vec!["button".into(), "header".into(), "who".into()]
+        ));
         assert!(refused(|w| w.max_names = 0));
         assert!(refused(|w| w.max_names = 101));
         assert!(refused(|w| w.width = 159));
@@ -907,8 +978,12 @@ mod tests {
         w.accent = Some(" #AABBCC ".into());
         w.button_label = Some("  ".into());
         w.invite_code = Some("".into());
+        w.online_label = Some(" peons ".into());
+        w.note = Some("   ".into());
         let w = w.validate(false).unwrap();
         assert_eq!(w.accent.as_deref(), Some("#aabbcc"));
+        assert_eq!(w.online_label.as_deref(), Some("peons"));
+        assert!(w.note.is_none());
         assert!(w.button_label.is_none() && w.invite_code.is_none());
     }
 
