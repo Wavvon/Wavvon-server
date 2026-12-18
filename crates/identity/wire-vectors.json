@@ -396,14 +396,14 @@
       ]
     },
     "dr_session_v3": {
-      "alice_cks": "cc91d7d29076f1e2ed643954cd811af15b853879485ffff93c6dfe3b28cfa617",
+      "alice_cks": "c26986783a76947bb88b72652046885d28723edf3048ab67e74cc37d3efdfc3e",
       "alice_eph_pub": "675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f",
-      "alice_rk": "79c11bb1b1fb5b77439e15b0751d5333222aab1ff55ff22336d56fd8e6aa24f2",
-      "bob_ckr": "cc91d7d29076f1e2ed643954cd811af15b853879485ffff93c6dfe3b28cfa617",
-      "bob_cks": "318b47cf79bc0e949e4d066033161c29762e4f32bdf796cd001498c9e7740e7b",
+      "alice_rk": "c2edc4c2798e2ea829dfcb7d8a43f43d7272a3a56e41e1da8a20fe9f27174ffd",
+      "bob_ckr": "c26986783a76947bb88b72652046885d28723edf3048ab67e74cc37d3efdfc3e",
+      "bob_cks": "5f740b20a83551e5037bc055ab5ada8b1e6b4f2f6a4cc4d2c859f7f4a8662d2c",
       "bob_eph_pub": "79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a",
-      "bob_rk": "cffafaaf785adc906f41d9d29aa65541ee784a1c9b171e506ff2d37c815bf543",
-      "ciphertext": "b91711b12d5aba550fdccc2807c6b5f41544680552530d758a6777b77c4ba3bb98770324f273ab",
+      "bob_rk": "0a69992ccbb95f8c719860fe1f14d84d54751ab1a63f3c67acb88c6ff5eda98d",
+      "ciphertext": "25510891f41357005756e93962bb523e1610b4c28f5b98847a93e516128fce2d82c5f27fbbc43e",
       "description": "Pairwise double ratchet between two DEVICE DM keys (dm-ciphertext/v3). Identical to the v2 construction except the statics are the devices' random X25519 keys (raw 32-byte scalars) and the init info is wavvon/dr-init/v3. Alice initiates: rk0 = HKDF(X25519(alice device, bob device pub), salt conv, info wavvon/dr-init/v3); (rk, cks) = KDF_RK(rk0, X25519(alice_eph, bob device pub)). Message 0 uses (message_key, next_cks) = KDF_CK(cks), nonce = derive_nonce(message_key), AES-256-GCM. Bob initialises from alice_eph_pub: (rk1, ckr) = KDF_RK(rk0, X25519(bob device, alice_eph_pub)), then (bob_rk, bob_cks) = KDF_RK(rk1, X25519(bob_eph, alice_eph_pub)). Bob's reply is message 0 of bob_cks; Alice steps (reply_step_rk, reply_step_ckr) = KDF_RK(alice_rk, X25519(alice_eph, bob_eph_pub)).",
       "inputs": {
         "alice_device_scalar": "@device_scalar_a",
@@ -414,14 +414,14 @@
         "plaintext": "{\"content\":\"hello dr3\"}",
         "reply_plaintext": "{\"content\":\"reply dr3\"}"
       },
-      "message_key": "a1102b24b6d503d6a6aa782acec27bfa3774302d0813e6e5b780fb88d3fc2d29",
-      "next_cks": "35c45494a693c02d4fe3c9ecce76370b23e4697c2f691c281e6dc10cfadd196c",
-      "nonce": "4c54ba85e435030c5a73d06f",
-      "reply_ciphertext": "8c78b3809a6dee167db2123c29bd620892f48750a63d7bc1a82812ffff269b7b951f06f3de1240",
-      "reply_message_key": "af64138609cbe1c9b1b2ad03dfdb3c5cb34478ce80a47e3e57c2dba561ec1106",
-      "reply_step_ckr": "318b47cf79bc0e949e4d066033161c29762e4f32bdf796cd001498c9e7740e7b",
-      "reply_step_rk": "cffafaaf785adc906f41d9d29aa65541ee784a1c9b171e506ff2d37c815bf543",
-      "rk0": "1f161002a4a0d24eddb36c3fb0b72529b5e97b4998684bb327021c0399290f4e"
+      "message_key": "138f08e7966ad369620022282df924a2bf8c230b5f64712e9a8f8c13c0f8b6b1",
+      "next_cks": "4b754ba573909534095af99641bd057e92d4412dc0525ee4d2b1ca7c71011134",
+      "nonce": "ec5091d9935ef161d124a984",
+      "reply_ciphertext": "69a792ab43be26bf15cbd8eeea4e7829631a19e7f97daf71438fe40360a8e8b6c273def65899a4",
+      "reply_message_key": "ade59760445eabbd537deb23d0c10a6c0b7f90341c3e5966748264bc2fd67301",
+      "reply_step_ckr": "5f740b20a83551e5037bc055ab5ada8b1e6b4f2f6a4cc4d2c859f7f4a8662d2c",
+      "reply_step_rk": "0a69992ccbb95f8c719860fe1f14d84d54751ab1a63f3c67acb88c6ff5eda98d",
+      "rk0": "56e04ff69cf5f42bc10db5c9139ce7a96f27de162a11843e5ebacc81dff16e55"
     },
     "history_wrap": {
       "description": "History transfer at pairing: the confirming device ECIES-wraps the history key H for the claiming subkey exactly like wrapped_blob_key_hex (wrapped_history_key_hex) and publishes the lowercase hex SHA-256 of the uploaded ciphertext bundle as history_sha256.",
