@@ -49,6 +49,25 @@ pub const STAFF_EVENT_TYPES: &[&str] = &[
     "voice.kicked",
 ];
 
+/// Event types a hub publishes that are not staff actions. With
+/// [`STAFF_EVENT_TYPES`] this is every type a webhook can usefully subscribe to.
+const MEMBER_EVENT_TYPES: &[&str] = &[
+    "member.joined",
+    "member.left",
+    "message.created",
+    "message.mention",
+    "raid.suspected",
+    "soundboard.clip_deleted",
+    "soundboard.clip_updated",
+    "soundboard.clip_uploaded",
+    "voice.joined",
+    "voice.left",
+];
+
+pub fn is_known_event_type(event: &str) -> bool {
+    STAFF_EVENT_TYPES.contains(&event) || MEMBER_EVENT_TYPES.contains(&event)
+}
+
 /// The hub-wide permission a subscriber needs to be handed `event_type`, for
 /// events whose payload is itself something only that permission may read.
 /// An invite code admits whoever holds it, so it goes to programs and webhooks

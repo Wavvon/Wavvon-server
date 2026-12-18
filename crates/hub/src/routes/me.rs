@@ -241,12 +241,7 @@ async fn update_text_field(
     max: usize,
     label: &str,
 ) -> Result<(), (StatusCode, String)> {
-    if value.chars().count() > max {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("{label} must be {max} characters or fewer"),
-        ));
-    }
+    crate::routes::input::check_len(value, max, label)?;
     let stored = if value.is_empty() { None } else { Some(value) };
     // `column` is never user-supplied — it's a hardcoded literal from the
     // handler below — so this format! is not an injection vector.
@@ -261,12 +256,83 @@ async fn update_text_field(
     Ok(())
 }
 
+/// Every refusal `update_me` can make, checked before the first write: a
+/// request answered with a 400 must not have changed anything.
+async fn validate_update_me(
+    state: &AppState,
+    req: &UpdateMeRequest,
+) -> Result<(), (StatusCode, String)> {
+    use crate::routes::input::check_len;
+    if let Some(ref v) = req.bio {
+        check_len(v, BIO_MAX, "bio")?;
+    }
+    if let Some(ref v) = req.pronouns {
+        check_len(v, PRONOUNS_MAX, "pronouns")?;
+    }
+    if let Some(ref v) = req.status_message {
+        check_len(v, STATUS_MESSAGE_MAX, "status_message")?;
+    }
+    if let Some(ref v) = req.activities {
+        check_len(v, ACTIVITIES_MAX, "activities")?;
+    }
+    if let Some(ref v) = req.cover {
+        check_len(v, COVER_MAX, "cover")?;
+    }
+    for (value, label) in [
+        (&req.accent_color, "accent_color"),
+        (&req.name_color, "name_color"),
+    ] {
+        if let Some(c) = value {
+            if !c.is_empty() && !is_valid_hex_color(c) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("{label} must match #rrggbb"),
+                ));
+            }
+        }
+    }
+    if let Some(ref hubs) = req.favorite_hubs {
+        validate_favorite_hubs(hubs)?;
+    }
+    if let Some(ref ids) = req.hidden_badges {
+        if ids.len() > HIDDEN_BADGES_MAX || ids.iter().any(|i| i.is_empty() || i.len() > 128) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("hidden_badges must be {HIDDEN_BADGES_MAX} non-empty ids or fewer"),
+            ));
+        }
+    }
+    if let Some(ref birthday) = req.birthday {
+        if !birthday.is_empty() {
+            if !crate::routes::hub::birthdays_enabled(&state.db).await {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "birthdays are disabled on this hub".to_string(),
+                ));
+            }
+            if !is_valid_birthday(birthday) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "birthday must be MM-DD (no year)".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn update_me(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     Json(req): Json<UpdateMeRequest>,
 ) -> Result<Json<MeResponse>, (StatusCode, String)> {
     let pk = &user.public_key;
+    validate_update_me(&state, &req).await?;
+    // The worn crest can still be refused by its own rules, so it is applied
+    // before anything else is written.
+    if let Some(ref url) = req.crest_hub_url {
+        crate::routes::crest::set_worn(&state, pk, url).await?;
+    }
     if let Some(ref name) = req.display_name {
         sqlx::query("UPDATE users SET display_name = $1 WHERE public_key = $2")
             .bind(name)
@@ -277,9 +343,6 @@ pub async fn update_me(
     }
     if let Some(ref avatar) = req.avatar {
         update_text_field(&state.db, pk, "avatar", avatar, usize::MAX, "avatar").await?;
-    }
-    if let Some(ref url) = req.crest_hub_url {
-        crate::routes::crest::set_worn(&state, pk, url).await?;
     }
     if let Some(ref bio) = req.bio {
         update_text_field(&state.db, pk, "bio", bio, BIO_MAX, "bio").await?;
@@ -318,12 +381,6 @@ pub async fn update_me(
         .await?;
     }
     if let Some(ref accent_color) = req.accent_color {
-        if !accent_color.is_empty() && !is_valid_hex_color(accent_color) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "accent_color must match #rrggbb".to_string(),
-            ));
-        }
         update_text_field(
             &state.db,
             pk,
@@ -338,12 +395,6 @@ pub async fn update_me(
         update_text_field(&state.db, pk, "cover", cover, COVER_MAX, "cover").await?;
     }
     if let Some(ref name_color) = req.name_color {
-        if !name_color.is_empty() && !is_valid_hex_color(name_color) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "name_color must match #rrggbb".to_string(),
-            ));
-        }
         update_text_field(
             &state.db,
             pk,
@@ -355,7 +406,6 @@ pub async fn update_me(
         .await?;
     }
     if let Some(ref hubs) = req.favorite_hubs {
-        validate_favorite_hubs(hubs)?;
         let stored = if hubs.is_empty() {
             None
         } else {
@@ -374,12 +424,6 @@ pub async fn update_me(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     }
     if let Some(ref ids) = req.hidden_badges {
-        if ids.len() > HIDDEN_BADGES_MAX || ids.iter().any(|i| i.is_empty() || i.len() > 128) {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("hidden_badges must be {HIDDEN_BADGES_MAX} non-empty ids or fewer"),
-            ));
-        }
         let mut unique: Vec<&String> = Vec::new();
         for id in ids {
             if !unique.contains(&id) {
@@ -428,20 +472,6 @@ pub async fn update_me(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     }
     if let Some(ref birthday) = req.birthday {
-        if !birthday.is_empty() {
-            if !crate::routes::hub::birthdays_enabled(&state.db).await {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "birthdays are disabled on this hub".to_string(),
-                ));
-            }
-            if !is_valid_birthday(birthday) {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "birthday must be MM-DD (no year)".to_string(),
-                ));
-            }
-        }
         update_text_field(&state.db, pk, "birthday", birthday, usize::MAX, "birthday").await?;
     }
 

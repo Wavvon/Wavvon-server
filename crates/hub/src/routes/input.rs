@@ -23,6 +23,17 @@ pub fn clean_name(raw: &str, what: &str) -> Result<String, ApiError> {
     Ok(name.to_string())
 }
 
+/// Refuses `value` when it has more than `max` characters (not bytes).
+pub fn check_len(value: &str, max: usize, label: &str) -> Result<(), ApiError> {
+    if value.chars().count() > max {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("{label} must be {max} characters or fewer"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn require_pubkey_hex(key: &str) -> Result<(), ApiError> {
     if key.is_empty() || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err((
