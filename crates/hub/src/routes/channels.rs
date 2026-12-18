@@ -353,6 +353,9 @@ pub async fn update_channel(
     }
     let changing_appearance =
         req.icon.is_some() || req.color.is_some() || req.custom_icon_svg.is_some();
+    if let Some(mtp) = req.min_talk_power {
+        crate::routes::input::require_talk_power(mtp, "min_talk_power")?;
+    }
     let changing_talk_power = req.min_talk_power.is_some();
     let changing_retention = req.retention_days.is_some();
     let changing_forum_require_tag = req.forum_require_tag.is_some();

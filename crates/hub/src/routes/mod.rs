@@ -27,6 +27,7 @@ pub mod hub_icons;
 pub mod hub_languages;
 pub mod hub_theme;
 pub mod identity;
+pub mod input;
 pub mod invite_models;
 pub mod invites;
 pub mod listing;

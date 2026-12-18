@@ -53,7 +53,13 @@ pub async fn report_message(
     .bind(now)
     .execute(&state.db)
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(|e| {
+        if crate::routes::input::is_fk_violation(&e) {
+            (StatusCode::NOT_FOUND, "Message not found".to_string())
+        } else {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
+    })?;
 
     if result.rows_affected() == 0 {
         return Err((StatusCode::TOO_MANY_REQUESTS, "Already reported".into()));

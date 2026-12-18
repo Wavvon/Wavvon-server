@@ -129,7 +129,13 @@ pub async fn create_emoji(
     .bind(now)
     .execute(&state.db)
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(|e| {
+        if crate::routes::input::is_unique_violation(&e) {
+            (StatusCode::CONFLICT, "name_taken".to_string())
+        } else {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
+    })?;
 
     Ok(StatusCode::CREATED)
 }
