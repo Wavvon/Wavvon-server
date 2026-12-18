@@ -57,6 +57,12 @@ pub async fn resolve_canonical_identity(
         return Err((StatusCode::UNAUTHORIZED, "Cert expired".to_string()));
     }
     let master = cert.master_pubkey.clone();
+    if is_detached_paired_device(db, &master, auth_pubkey).await {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Device was detached after being unused".to_string(),
+        ));
+    }
 
     // Existing multi-device user?
     if let Some(canonical) =
@@ -93,6 +99,35 @@ pub async fn is_revoked(db: &PgPool, key: &str) -> Result<bool, (StatusCode, Str
         .fetch_one(db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))
+}
+
+/// Whether `signer` is a paired device's subkey that every record of it has
+/// been detached for. Subkey 0 — the canonical identity every install of one
+/// phrase shares — is never refused this way: it would lock the identity out
+/// of its own hub, and a detached install is simply left out of fan-out.
+pub async fn is_detached_paired_device(db: &PgPool, master: &str, signer: &str) -> bool {
+    let all_detached: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM device_keys WHERE master_pubkey = $1 AND signer_pubkey = $2)
+            AND NOT EXISTS (SELECT 1 FROM device_keys
+                             WHERE master_pubkey = $1 AND signer_pubkey = $2
+                               AND detached_at IS NULL)",
+    )
+    .bind(master)
+    .bind(signer)
+    .fetch_one(db)
+    .await
+    .unwrap_or(false);
+    if !all_detached {
+        return false;
+    }
+    let canonical: Option<String> =
+        sqlx::query_scalar("SELECT public_key FROM users WHERE master_pubkey = $1")
+            .bind(master)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+    canonical.is_some_and(|c| c != signer)
 }
 
 /// Whether a token's holder has been revoked since it was issued: either the

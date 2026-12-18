@@ -31,6 +31,13 @@ pub enum DmEvent {
         added: Vec<String>,
         removed: Vec<String>,
     },
+    /// A master's device set changed (device-keys routes, the idle worker).
+    /// Not tied to a conversation: `audience` names the local roster pubkeys
+    /// that share one with the master, plus the master's own devices.
+    DevicesChanged {
+        master: String,
+        audience: Vec<String>,
+    },
 }
 
 impl DmEvent {
@@ -45,12 +52,14 @@ impl DmEvent {
             | DmEvent::MemberChanged {
                 conversation_id, ..
             } => conversation_id,
+            DmEvent::DevicesChanged { .. } => "",
         }
     }
     pub fn sender(&self) -> &str {
         match self {
             DmEvent::Message { sender, .. } | DmEvent::Typing { sender, .. } => sender,
             DmEvent::MemberChanged { actor, .. } => actor,
+            DmEvent::DevicesChanged { master, .. } => master,
         }
     }
     /// Whether this event should be suppressed for its own sender (anti-echo).
@@ -313,6 +322,17 @@ pub struct AppState {
     /// the row holding that column, so a binding a federation peer could
     /// supply must never land there.
     pub federated_masters: RwLock<HashMap<String, String>>,
+    /// Device records fetched from a remote master's home hubs, reused for ten
+    /// minutes (`routes::device_keys::REMOTE_CACHE_TTL`).
+    pub remote_device_keys: RwLock<
+        HashMap<
+            String,
+            (
+                std::time::Instant,
+                crate::routes::device_keys::DeviceKeysResponse,
+            ),
+        >,
+    >,
     /// Active bot WS sessions: app_pubkey → { session_id → mpsc sender }.
     ///
     /// A bot pubkey can have multiple concurrent WS sessions (e.g. reconnect

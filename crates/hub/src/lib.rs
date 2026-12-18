@@ -18,6 +18,7 @@ pub mod outgoing_webhooks;
 pub mod permissions;
 pub mod push;
 pub use wavvon_rate_limit as rate_limit;
+pub mod device_keys_worker;
 pub mod lang_package;
 pub mod reminder_worker;
 pub mod retention_worker;

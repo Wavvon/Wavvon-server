@@ -864,6 +864,26 @@ pub fn create_router_full(
             "/identity/{pubkey}/dh-key",
             get(routes::dh_keys::get_dh_key).put(routes::dh_keys::put_dh_key),
         )
+        .route(
+            "/identity/{pubkey}/device-keys",
+            get(routes::device_keys::get_device_keys).put(routes::device_keys::put_device_key),
+        )
+        .route(
+            "/identity/{pubkey}/device-keys/{device_id}/retire",
+            post(routes::device_keys::post_retire),
+        )
+        .route(
+            "/identity/{pubkey}/device-keys/{device_id}/idle-policy",
+            put(routes::device_keys::put_idle_policy),
+        )
+        .route(
+            "/identity/{pubkey}/device-keys/{device_id}/seen",
+            post(routes::device_keys::post_seen),
+        )
+        .route(
+            "/federation/device-seen/{master}",
+            get(routes::device_keys::get_device_seen),
+        )
         .route("/identity/pairing/offer", post(routes::pairing::post_offer))
         .route("/identity/pairing/claim", post(routes::pairing::post_claim))
         .route(

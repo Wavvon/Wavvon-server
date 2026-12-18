@@ -472,6 +472,7 @@ pub async fn run(
         online_users: RwLock::new(HashMap::new()),
         screen_shares: RwLock::new(HashMap::new()),
         federated_masters: RwLock::new(HashMap::new()),
+        remote_device_keys: RwLock::new(HashMap::new()),
         app_sessions: RwLock::new(HashMap::new()),
         farm_url,
         cached_farm_pubkey,
@@ -577,6 +578,7 @@ pub async fn run(
 
     // Poll known subkey issuers for revocations every 6 hours.
     wavvon_hub::subkey_revocation_worker::spawn(state.clone());
+    wavvon_hub::device_keys_worker::spawn(state.clone());
 
     // Post event reminder cards a configured number of minutes before start.
     wavvon_hub::reminder_worker::spawn(state.clone());

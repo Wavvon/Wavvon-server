@@ -1,0 +1,714 @@
+//! Device DM keys (docs/docs/multi-device-dms.md §3, multi-device-dms-plan.md
+//! §2): each install publishes its own X25519 key, signed through the
+//! `SubkeyCert` chain, to every hub in its home-hub list.
+//!
+//! The writes are unauthenticated for the reason `put_designation` is: a client
+//! publishes to *every* home hub and holds a session with at most one, so the
+//! signature chain is the proof and `master_is_known_here` bounds the volume.
+//! The hub is trusted only to be available: a client verifies every record
+//! chain itself, and a hub cannot add a device because it holds no master
+//! signature. It can hide one, which is why a client reads every home hub it
+//! can reach and takes the union of the retirements.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
+use wavvon_identity::{DeviceIdlePolicy, DeviceKeyRecord, DeviceKeyRetirement};
+
+use crate::auth::handlers::unix_timestamp;
+use crate::auth::middleware::{AuthUser, PeerHub};
+use crate::routes::identity::{bad, db_err, master_is_known_here};
+use crate::state::{AppState, DmEvent};
+
+/// How long a record set fetched from a remote master's home hubs is reused.
+pub const REMOTE_CACHE_TTL: Duration = Duration::from_secs(600);
+
+/// Longest idle threshold a policy may carry (100 years): the bound only keeps
+/// `days * 86400` far from overflow, "never" is 0.
+const MAX_IDLE_DAYS: u32 = 36_500;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DeviceEntry {
+    pub record: DeviceKeyRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_policy: Option<DeviceIdlePolicy>,
+    /// Only in the answer to the owner's own session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DetachedEntry {
+    pub record: DeviceKeyRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_policy: Option<DeviceIdlePolicy>,
+    pub detached_at: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct DeviceKeysResponse {
+    /// Live records: not retired, not detached, signer not revoked.
+    pub devices: Vec<DeviceEntry>,
+    pub retirements: Vec<DeviceKeyRetirement>,
+    pub detached: Vec<DetachedEntry>,
+}
+
+#[derive(Deserialize)]
+pub struct PublishDeviceKeyRequest {
+    pub record: DeviceKeyRecord,
+    /// Published beside the record when the device is linked, carrying the
+    /// default; the hub stores it when its sequence is the highest seen.
+    #[serde(default)]
+    pub idle_policy: Option<DeviceIdlePolicy>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ListQuery {
+    /// Where to find a master this hub is not a home hub of: a hub this one
+    /// already knows (a conversation member's hub, or a peer). The hub asks it
+    /// for the master's designation and then every designated home hub.
+    pub hub: Option<String>,
+}
+
+fn conflict(msg: &str) -> (StatusCode, String) {
+    (StatusCode::CONFLICT, msg.to_string())
+}
+
+/// Checks and stores one record (and its idle policy, when it comes with one).
+/// Returns whether the set of live devices changed. Shared by the PUT route and
+/// the replication worker so both apply exactly the same rules.
+pub async fn accept_record(
+    state: &AppState,
+    record: &DeviceKeyRecord,
+    policy: Option<&DeviceIdlePolicy>,
+) -> Result<bool, (StatusCode, String)> {
+    record
+        .verify()
+        .map_err(|e| bad(format!("Bad device key record: {e}")))?;
+    let now = unix_timestamp();
+    if record
+        .signer_cert
+        .not_after
+        .is_some_and(|exp| now as u64 >= exp)
+    {
+        return Err(bad("The signer's cert has expired"));
+    }
+    let master = &record.master_pubkey;
+
+    let revoked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM subkey_revocations
+          WHERE master_pubkey = $1 AND subkey_pubkey = $2)",
+    )
+    .bind(master)
+    .bind(&record.signer_pubkey)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err)?;
+    if revoked {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "The signing device has been revoked".to_string(),
+        ));
+    }
+
+    if !master_is_known_here(&state.db, master).await? {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "This hub has no member linked to that master key".to_string(),
+        ));
+    }
+
+    let retired: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM device_retirements
+          WHERE master_pubkey = $1 AND device_id = $2)",
+    )
+    .bind(master)
+    .bind(&record.device_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err)?;
+    if retired {
+        return Err(conflict("device_retired"));
+    }
+
+    let record_json =
+        serde_json::to_string(record).map_err(|e| db_err(format!("serialize record: {e}")))?;
+    let existing = sqlx::query(
+        "SELECT dh_pubkey_hex, signer_pubkey, issued_at, detached_at
+           FROM device_keys WHERE master_pubkey = $1 AND device_id = $2",
+    )
+    .bind(master)
+    .bind(&record.device_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_err)?;
+
+    let changed = match existing {
+        None => {
+            sqlx::query(
+                "INSERT INTO device_keys
+                    (master_pubkey, device_id, signer_pubkey, dh_pubkey_hex, record_json,
+                     issued_at, published_at, last_seen_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+                 ON CONFLICT (master_pubkey, device_id) DO NOTHING",
+            )
+            .bind(master)
+            .bind(&record.device_id)
+            .bind(&record.signer_pubkey)
+            .bind(&record.dh_pubkey_hex)
+            .bind(&record_json)
+            .bind(record.issued_at as i64)
+            .bind(now)
+            .execute(&state.db)
+            .await
+            .map_err(db_err)?;
+            true
+        }
+        Some(row) => {
+            // A key never changes: a new key is a new device_id.
+            let dh: String = row.get("dh_pubkey_hex");
+            if dh != record.dh_pubkey_hex {
+                return Err(conflict("device_key_changed"));
+            }
+            let signer: String = row.get("signer_pubkey");
+            if signer != record.signer_pubkey {
+                return Err(conflict("device_signer_changed"));
+            }
+            if row.get::<Option<i64>, _>("detached_at").is_some() {
+                return Err(conflict("device_detached"));
+            }
+            // Same device, same key: a renamed device re-signs its record.
+            sqlx::query(
+                "UPDATE device_keys SET record_json = $3, issued_at = $4
+                  WHERE master_pubkey = $1 AND device_id = $2 AND issued_at < $4",
+            )
+            .bind(master)
+            .bind(&record.device_id)
+            .bind(&record_json)
+            .bind(record.issued_at as i64)
+            .execute(&state.db)
+            .await
+            .map_err(db_err)?;
+            false
+        }
+    };
+
+    if let Some(policy) = policy {
+        // Beside a record an equal or older sequence is not an error: the
+        // client re-sends the pair on every connect.
+        match accept_policy(state, policy, Some(record)).await {
+            Ok(_) | Err((StatusCode::CONFLICT, _)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    if changed {
+        announce_devices_changed(state, master).await;
+    }
+    Ok(changed)
+}
+
+/// Stores an idle policy when its sequence beats the stored one. `record` is
+/// the device's record, which says who may sign for it.
+pub async fn accept_policy(
+    state: &AppState,
+    policy: &DeviceIdlePolicy,
+    record: Option<&DeviceKeyRecord>,
+) -> Result<bool, (StatusCode, String)> {
+    if policy.max_idle_days > MAX_IDLE_DAYS {
+        return Err(bad("max_idle_days is out of range"));
+    }
+    let loaded;
+    let record = match record {
+        Some(r) => Some(r),
+        None => {
+            loaded = load_record(state, &policy.master_pubkey, &policy.device_id).await?;
+            loaded.as_ref()
+        }
+    };
+    policy
+        .verify(record)
+        .map_err(|e| bad(format!("Bad idle policy: {e}")))?;
+
+    let json =
+        serde_json::to_string(policy).map_err(|e| db_err(format!("serialize policy: {e}")))?;
+    let updated = sqlx::query(
+        "UPDATE device_keys
+            SET max_idle_days = $3, idle_sequence = $4, idle_policy_json = $5
+          WHERE master_pubkey = $1 AND device_id = $2 AND idle_sequence < $4",
+    )
+    .bind(&policy.master_pubkey)
+    .bind(&policy.device_id)
+    .bind(policy.max_idle_days as i32)
+    .bind(policy.sequence as i64)
+    .bind(&json)
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?
+    .rows_affected();
+    if updated == 0 {
+        return Err(conflict("sequence must exceed the stored one"));
+    }
+    Ok(true)
+}
+
+async fn load_record(
+    state: &AppState,
+    master: &str,
+    device_id: &str,
+) -> Result<Option<DeviceKeyRecord>, (StatusCode, String)> {
+    let json: Option<String> = sqlx::query_scalar(
+        "SELECT record_json FROM device_keys WHERE master_pubkey = $1 AND device_id = $2",
+    )
+    .bind(master)
+    .bind(device_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_err)?;
+    json.map(|j| serde_json::from_str(&j).map_err(|e| db_err(format!("record_json: {e}"))))
+        .transpose()
+}
+
+/// Stores a retirement. A master-signed one is kept even for a device this hub
+/// has not met yet, so a record that replicates in later is refused instead of
+/// resurrecting it.
+pub async fn accept_retirement(
+    state: &AppState,
+    ret: &DeviceKeyRetirement,
+) -> Result<bool, (StatusCode, String)> {
+    let record = load_record(state, &ret.master_pubkey, &ret.device_id).await?;
+    ret.verify(record.as_ref())
+        .map_err(|e| bad(format!("Bad retirement: {e}")))?;
+    if !master_is_known_here(&state.db, &ret.master_pubkey).await? {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "This hub has no member linked to that master key".to_string(),
+        ));
+    }
+    let json =
+        serde_json::to_string(ret).map_err(|e| db_err(format!("serialize retirement: {e}")))?;
+    let inserted = sqlx::query(
+        "INSERT INTO device_retirements
+            (master_pubkey, device_id, retired_at, retirement_json, registered_at)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (master_pubkey, device_id) DO NOTHING",
+    )
+    .bind(&ret.master_pubkey)
+    .bind(&ret.device_id)
+    .bind(ret.retired_at as i64)
+    .bind(&json)
+    .bind(unix_timestamp())
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?
+    .rows_affected()
+        > 0;
+    if inserted {
+        announce_devices_changed(state, &ret.master_pubkey).await;
+    }
+    Ok(inserted)
+}
+
+/// Tells local sessions that share a conversation with `master` (and the
+/// master's own devices) that its device set changed, so senders re-fetch
+/// instead of waiting out the 10 minute cache.
+pub async fn announce_devices_changed(state: &AppState, master: &str) {
+    let audience: Result<Vec<String>, _> = sqlx::query_scalar(
+        "WITH owners AS (
+            SELECT public_key FROM users WHERE master_pubkey = $1 OR public_key = $1
+            UNION
+            SELECT subkey_pubkey FROM subkey_certs WHERE master_pubkey = $1
+         )
+         SELECT public_key FROM owners
+         UNION
+         SELECT peer.public_key
+           FROM conversation_members me
+           JOIN conversation_members peer
+             ON peer.conversation_id = me.conversation_id
+          WHERE me.public_key IN (SELECT public_key FROM owners)",
+    )
+    .bind(master)
+    .fetch_all(&state.db)
+    .await;
+    match audience {
+        Ok(audience) => {
+            let _ = state.dm_tx.send(DmEvent::DevicesChanged {
+                master: master.to_string(),
+                audience,
+            });
+        }
+        Err(e) => tracing::warn!("dm_devices_changed audience lookup failed: {e}"),
+    }
+}
+
+pub async fn put_device_key(
+    State(state): State<Arc<AppState>>,
+    Path(master): Path<String>,
+    Json(body): Json<PublishDeviceKeyRequest>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if body.record.master_pubkey != master {
+        return Err(bad("master_pubkey mismatch between URL and body"));
+    }
+    accept_record(&state, &body.record, body.idle_policy.as_ref()).await?;
+    Ok(StatusCode::OK)
+}
+
+pub async fn post_retire(
+    State(state): State<Arc<AppState>>,
+    Path((master, device_id)): Path<(String, String)>,
+    Json(ret): Json<DeviceKeyRetirement>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if ret.master_pubkey != master || ret.device_id != device_id {
+        return Err(bad(
+            "master_pubkey or device_id mismatch between URL and body",
+        ));
+    }
+    accept_retirement(&state, &ret).await?;
+    Ok(StatusCode::OK)
+}
+
+pub async fn put_idle_policy(
+    State(state): State<Arc<AppState>>,
+    Path((master, device_id)): Path<(String, String)>,
+    Json(policy): Json<DeviceIdlePolicy>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if policy.master_pubkey != master || policy.device_id != device_id {
+        return Err(bad(
+            "master_pubkey or device_id mismatch between URL and body",
+        ));
+    }
+    if load_record(&state, &master, &device_id).await?.is_none() {
+        return Err((StatusCode::NOT_FOUND, "Unknown device".to_string()));
+    }
+    accept_policy(&state, &policy, None).await?;
+    Ok(StatusCode::OK)
+}
+
+/// A device reports that it is in use. The session must be the one the
+/// record's signer opened: installs restored from one phrase share subkey 0,
+/// which is why the `device_id` is in the path and not inferred.
+pub async fn post_seen(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path((master, device_id)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    let session_key: Option<String> =
+        sqlx::query_scalar("SELECT device_pubkey FROM sessions WHERE token = $1")
+            .bind(token)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(db_err)?
+            .flatten();
+    let session_key = session_key.unwrap_or_else(|| user.public_key.clone());
+
+    let row = sqlx::query(
+        "SELECT signer_pubkey, detached_at FROM device_keys
+          WHERE master_pubkey = $1 AND device_id = $2",
+    )
+    .bind(&master)
+    .bind(&device_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_err)?
+    .ok_or((StatusCode::NOT_FOUND, "Unknown device".to_string()))?;
+    if row.get::<String, _>("signer_pubkey") != session_key {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "The session is not the device's signing key".to_string(),
+        ));
+    }
+    if row.get::<Option<i64>, _>("detached_at").is_some() {
+        return Err(conflict("device_detached"));
+    }
+    sqlx::query(
+        "UPDATE device_keys SET last_seen_at = GREATEST(last_seen_at, $3)
+          WHERE master_pubkey = $1 AND device_id = $2",
+    )
+    .bind(&master)
+    .bind(&device_id)
+    .bind(unix_timestamp())
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?;
+    Ok(StatusCode::OK)
+}
+
+/// Whether the bearer token on the request is a session of `master` itself:
+/// the identity, or any device that identity linked.
+async fn is_owner_session(state: &AppState, headers: &HeaderMap, master: &str) -> bool {
+    let Some(token) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+            SELECT 1 FROM sessions s
+              JOIN users u ON u.public_key = s.public_key
+             WHERE s.token = $1 AND (s.expires_at IS NULL OR s.expires_at > $3)
+               AND (u.master_pubkey = $2 OR u.public_key = $2
+                    OR u.public_key IN
+                       (SELECT subkey_pubkey FROM subkey_certs WHERE master_pubkey = $2)))",
+    )
+    .bind(token)
+    .bind(master)
+    .bind(unix_timestamp())
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(false)
+}
+
+pub async fn local_list(
+    state: &AppState,
+    master: &str,
+    with_last_seen: bool,
+) -> Result<DeviceKeysResponse, (StatusCode, String)> {
+    let rows = sqlx::query(
+        "SELECT d.record_json, d.idle_policy_json, d.last_seen_at, d.detached_at,
+                (r.device_id IS NOT NULL) AS retired,
+                EXISTS (SELECT 1 FROM subkey_revocations v
+                         WHERE v.master_pubkey = d.master_pubkey
+                           AND v.subkey_pubkey = d.signer_pubkey) AS revoked
+           FROM device_keys d
+           LEFT JOIN device_retirements r
+             ON r.master_pubkey = d.master_pubkey AND r.device_id = d.device_id
+          WHERE d.master_pubkey = $1
+          ORDER BY d.issued_at, d.device_id",
+    )
+    .bind(master)
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err)?;
+
+    let mut out = DeviceKeysResponse::default();
+    for row in rows {
+        if row.get::<bool, _>("retired") || row.get::<bool, _>("revoked") {
+            continue;
+        }
+        let record: DeviceKeyRecord = serde_json::from_str(&row.get::<String, _>("record_json"))
+            .map_err(|e| db_err(format!("record_json: {e}")))?;
+        let idle_policy: Option<DeviceIdlePolicy> = row
+            .get::<Option<String>, _>("idle_policy_json")
+            .and_then(|j| serde_json::from_str(&j).ok());
+        match row.get::<Option<i64>, _>("detached_at") {
+            Some(at) => out.detached.push(DetachedEntry {
+                record,
+                idle_policy,
+                detached_at: at as u64,
+            }),
+            None => out.devices.push(DeviceEntry {
+                record,
+                idle_policy,
+                last_seen_at: with_last_seen.then(|| row.get::<i64, _>("last_seen_at") as u64),
+            }),
+        }
+    }
+
+    let rets = sqlx::query_scalar::<_, String>(
+        "SELECT retirement_json FROM device_retirements WHERE master_pubkey = $1
+          ORDER BY retired_at",
+    )
+    .bind(master)
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err)?;
+    for json in rets {
+        out.retirements.push(
+            serde_json::from_str(&json).map_err(|e| db_err(format!("retirement_json: {e}")))?,
+        );
+    }
+    Ok(out)
+}
+
+pub async fn get_device_keys(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(master): Path<String>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<DeviceKeysResponse>, (StatusCode, String)> {
+    if master_is_known_here(&state.db, &master).await? {
+        let owner = is_owner_session(&state, &headers, &master).await;
+        return Ok(Json(local_list(&state, &master, owner).await?));
+    }
+    let Some(hub) = q.hub else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "This hub is not a home hub of that master; pass ?hub=".to_string(),
+        ));
+    };
+    remote_list(&state, &master, hub.trim_end_matches('/'))
+        .await
+        .map(Json)
+}
+
+/// A hub the caller may point us at: one this hub already talks to, so the
+/// hint cannot make it fetch from an address a stranger picked.
+async fn is_known_hub(state: &AppState, url: &str) -> Result<bool, (StatusCode, String)> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM conversation_members WHERE hub_url = $1)
+             OR EXISTS (SELECT 1 FROM peers WHERE url = $1)",
+    )
+    .bind(url)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err)
+}
+
+async fn remote_list(
+    state: &AppState,
+    master: &str,
+    hint: &str,
+) -> Result<DeviceKeysResponse, (StatusCode, String)> {
+    if let Some((at, cached)) = state.remote_device_keys.read().await.get(master) {
+        if at.elapsed() < REMOTE_CACHE_TTL {
+            return Ok(cached.clone());
+        }
+    }
+    if !is_known_hub(state, hint).await? {
+        return Err(bad("hub is not a hub this one knows"));
+    }
+    let hubs = crate::routes::dms::fetch_remote_designation(state, hint, master)
+        .await
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            "No designation for that master at that hub".to_string(),
+        ))?;
+
+    let mut merged = DeviceKeysResponse::default();
+    let mut reached = false;
+    for hub in hubs {
+        let hub = hub.trim_end_matches('/');
+        if let Some(one) = fetch_device_keys(state, hub, master).await {
+            reached = true;
+            merge_into(&mut merged, one);
+        }
+    }
+    if !reached {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "No home hub of that master could be reached".to_string(),
+        ));
+    }
+    state
+        .remote_device_keys
+        .write()
+        .await
+        .insert(master.to_string(), (Instant::now(), merged.clone()));
+    Ok(merged)
+}
+
+pub async fn fetch_device_keys(
+    state: &AppState,
+    hub_url: &str,
+    master: &str,
+) -> Option<DeviceKeysResponse> {
+    state
+        .http_client
+        .get(format!("{hub_url}/identity/{master}/device-keys"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()
+}
+
+/// The union across home hubs. Retirements win: a device any reachable hub
+/// shows retired is not live. Records are kept only when they verify, so a
+/// hostile home hub cannot slip a forged one into the cache.
+fn merge_into(into: &mut DeviceKeysResponse, from: DeviceKeysResponse) {
+    for ret in from.retirements {
+        let known_signer = from
+            .devices
+            .iter()
+            .map(|d| &d.record)
+            .chain(from.detached.iter().map(|d| &d.record))
+            .find(|r| r.device_id == ret.device_id);
+        if ret.verify(known_signer).is_ok()
+            && !into
+                .retirements
+                .iter()
+                .any(|r| r.device_id == ret.device_id)
+        {
+            into.retirements.push(ret);
+        }
+    }
+    for d in from.devices {
+        if d.record.verify().is_ok()
+            && !into
+                .devices
+                .iter()
+                .any(|x| x.record.device_id == d.record.device_id)
+        {
+            into.devices.push(DeviceEntry {
+                last_seen_at: None,
+                ..d
+            });
+        }
+    }
+    for d in from.detached {
+        if d.record.verify().is_ok()
+            && !into
+                .detached
+                .iter()
+                .any(|x| x.record.device_id == d.record.device_id)
+        {
+            into.detached.push(d);
+        }
+    }
+    let retired: Vec<String> = into
+        .retirements
+        .iter()
+        .map(|r| r.device_id.clone())
+        .collect();
+    into.devices
+        .retain(|d| !retired.contains(&d.record.device_id));
+    into.detached
+        .retain(|d| !retired.contains(&d.record.device_id));
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DeviceSeen {
+    pub device_id: String,
+    pub last_seen_at: u64,
+}
+
+/// Peer hubs only: the `last_seen_at` of every device this hub holds for a
+/// master, so the master's other home hubs can keep the maximum and never
+/// detach a device that talks to a different one. Not served to clients.
+pub async fn get_device_seen(
+    State(state): State<Arc<AppState>>,
+    _peer: PeerHub,
+    Path(master): Path<String>,
+) -> Result<Json<Vec<DeviceSeen>>, (StatusCode, String)> {
+    let rows =
+        sqlx::query("SELECT device_id, last_seen_at FROM device_keys WHERE master_pubkey = $1")
+            .bind(&master)
+            .fetch_all(&state.db)
+            .await
+            .map_err(db_err)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| DeviceSeen {
+                device_id: r.get("device_id"),
+                last_seen_at: r.get::<i64, _>("last_seen_at") as u64,
+            })
+            .collect(),
+    ))
+}
