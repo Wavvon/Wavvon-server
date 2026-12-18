@@ -151,15 +151,23 @@ pub async fn send_dm(
 
         // The same shape and signature checks every hub applies, then the
         // device-set check, which only a hub that knows the lists can make:
-        // the slots must cover every live device of both sides, or the sender
-        // refreshes its device lists and seals again (409 devices_changed).
+        // every live device of both sides has a slot or is one the sender
+        // left out on purpose, or the sender refreshes its device lists and
+        // seals again (409 devices_changed).
         check_envelope_shape(env, &conversation_id, &env.message_id)?;
         // A signer_cert verifies against the cert's subkey and returns its
         // master for the binding check; without one the signature is the
         // authenticated canonical identity's own.
         let cert_master = verify_envelope_sender(env, &user.public_key)?;
         bind_cert_master(cert_master, &user)?;
-        check_slot_coverage(&state, env, &user.public_key, &members).await?;
+        check_slot_coverage(
+            &state,
+            env,
+            &user.public_key,
+            &members,
+            &req.left_out_devices,
+        )
+        .await?;
     }
 
     let attachments_json = if req.attachments.is_empty() {

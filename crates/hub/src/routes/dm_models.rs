@@ -38,6 +38,13 @@ pub struct SendDmRequest {
     /// Present instead of content when the message is 1:1 E2E encrypted: the
     /// v3 envelope (one body, one wrap of its key per device).
     pub encrypted_envelope: Option<DmEnvelopeV3>,
+    /// With an encrypted envelope: the devices the sender deliberately leaves
+    /// out of the slots, the ones it blocked because a known `device_id`
+    /// came back with a new key (multi-device-dms.md §7). Outside the signed
+    /// envelope, so the wire format does not change; the device-set check
+    /// takes a listed device as covered.
+    #[serde(default)]
+    pub left_out_devices: Vec<String>,
     /// Ed25519 signature (hex) by the sender's identity key over the canonical
     /// plaintext-DM signing bytes (see `wavvon_identity::federated_plaintext_dm_signing_bytes`).
     /// Required for plaintext DMs that will be federated to a remote hub.
