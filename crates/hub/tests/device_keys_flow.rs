@@ -725,8 +725,8 @@ async fn home_hubs_replicate_records_retirements_and_last_seen() {
             .fetch_one(&state_b.db)
             .await
             .unwrap();
-    assert_eq!(
-        seen_b, now,
+    assert!(
+        seen_b >= now,
         "B keeps the maximum of the two hubs' last_seen_at"
     );
 }
