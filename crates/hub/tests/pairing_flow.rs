@@ -114,14 +114,15 @@ async fn full_pairing_handshake() {
         other => panic!("expected Claimed, got {other:?}"),
     }
 
-    // Existing device completes, including the wrapped canonical DH scalar
-    // (decisions.md "DH capability via a wrapped canonical scalar").
+    // Existing device completes, including the history key wrapped for the
+    // new device and the hash of the history bundle it uploaded.
     let cert = make_cert(&master, &phone.public_key_hex(), "phone");
     let complete = PairingComplete {
         pairing_token: token.clone(),
         cert: cert.clone(),
         wrapped_blob_key_hex: "deadbeef".to_string(),
-        wrapped_dh_seed_hex: Some("cafef00d".to_string()),
+        wrapped_history_key_hex: Some("cafef00d".to_string()),
+        history_sha256: Some("0badf00d".to_string()),
     };
     server
         .post("/identity/pairing/complete")
@@ -129,7 +130,7 @@ async fn full_pairing_handshake() {
         .await
         .assert_status_ok();
 
-    // Status: complete, with cert + wrapped key + wrapped DH scalar
+    // Status: complete, with cert + wrapped key + history key and hash
     let resp = server
         .get(&format!("/identity/pairing/status/{token}"))
         .await;
@@ -138,12 +139,14 @@ async fn full_pairing_handshake() {
         PairingStatus::Complete {
             cert: returned_cert,
             wrapped_blob_key_hex,
-            wrapped_dh_seed_hex,
+            wrapped_history_key_hex,
+            history_sha256,
         } => {
             assert_eq!(returned_cert.subkey_pubkey, phone.public_key_hex());
             assert!(returned_cert.verify().is_ok());
             assert_eq!(wrapped_blob_key_hex, "deadbeef");
-            assert_eq!(wrapped_dh_seed_hex, Some("cafef00d".to_string()));
+            assert_eq!(wrapped_history_key_hex.as_deref(), Some("cafef00d"));
+            assert_eq!(history_sha256.as_deref(), Some("0badf00d"));
         }
         other => panic!("expected Complete, got {other:?}"),
     }
@@ -253,7 +256,8 @@ async fn complete_before_claim_is_rejected() {
         pairing_token: token,
         cert,
         wrapped_blob_key_hex: "deadbeef".into(),
-        wrapped_dh_seed_hex: None,
+        wrapped_history_key_hex: None,
+        history_sha256: None,
     };
 
     let resp = server
@@ -288,7 +292,8 @@ async fn complete_rejects_subkey_mismatch() {
         pairing_token: token,
         cert,
         wrapped_blob_key_hex: "deadbeef".into(),
-        wrapped_dh_seed_hex: None,
+        wrapped_history_key_hex: None,
+        history_sha256: None,
     };
 
     let resp = server
@@ -324,7 +329,8 @@ async fn complete_rejects_master_mismatch() {
         pairing_token: token,
         cert,
         wrapped_blob_key_hex: "deadbeef".into(),
-        wrapped_dh_seed_hex: None,
+        wrapped_history_key_hex: None,
+        history_sha256: None,
     };
 
     let resp = server

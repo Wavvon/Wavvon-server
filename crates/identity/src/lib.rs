@@ -1,3 +1,4 @@
+pub mod device;
 pub mod dm;
 pub mod ecies;
 mod master;
@@ -55,25 +56,25 @@ pub fn restrict_secret(path: impl AsRef<Path>) {
     #[cfg(not(unix))]
     let _ = path;
 }
+pub use device::{is_valid_device_id, DeviceIdlePolicy, DeviceKeyRecord, DeviceKeyRetirement};
 pub use master::MasterIdentity;
 pub use pow::{compute_security_level, leading_zero_bits, verify_security_level};
 pub use subkey::DeviceSubkey;
 pub use voice::{
-    voice_key_unwrap, voice_key_unwrap_with_scalar, voice_key_wrap, voice_key_wrap_with_nonce,
-    voice_key_wrap_with_scalar, voice_key_wrap_with_scalar_and_nonce, voice_packet_open,
+    voice_key_unwrap, voice_key_wrap, voice_key_wrap_with_nonce, voice_packet_open,
     voice_packet_seal,
 };
 pub use wire::{
     auth_challenge_signing_bytes, bound_auth_challenge_signing_bytes, dm_envelope_signing_bytes,
-    dr_envelope_signing_bytes, federated_plaintext_dm_signing_bytes,
-    federated_plaintext_dm_v2_signing_bytes, hub_rotation_signing_bytes,
+    dm_v3_signing_bytes, dr_envelope_signing_bytes, federated_plaintext_dm_signing_bytes,
+    federated_plaintext_dm_v2_signing_bytes, history_sha256_hex, hub_rotation_signing_bytes,
     outgoing_webhook_signing_key, recovery_attestation_signing_bytes,
     recovery_request_signing_bytes, verify_auth_challenge, verify_bound_auth_challenge,
     voice_grant_signing_bytes, webhook_delivery_signing_bytes, webhook_hmac_sha256, DhKeyRecord,
-    HomeHubList, PairingClaim, PairingComplete, PairingOffer, PairingStatus, PublicHubEntry,
-    PublicHubProfile, RevocationEntry, SignedPrefsBlob, SubkeyCert, AUTH_CHALLENGE_LEN,
-    AUTH_CHALLENGE_SCHEME, BOUND_AUTH_CHALLENGE_SCHEME, HEADER_HUB_PUBKEY, HEADER_SIGNATURE_V1,
-    HEADER_TIMESTAMP, HEADER_WEBHOOK_ID,
+    DmEnvelopeV3, DmSlot, HomeHubList, PairingClaim, PairingComplete, PairingOffer, PairingStatus,
+    PublicHubEntry, PublicHubProfile, RevocationEntry, SignedPrefsBlob, SubkeyCert,
+    AUTH_CHALLENGE_LEN, AUTH_CHALLENGE_SCHEME, BOUND_AUTH_CHALLENGE_SCHEME, HEADER_HUB_PUBKEY,
+    HEADER_SIGNATURE_V1, HEADER_TIMESTAMP, HEADER_WEBHOOK_ID,
 };
 
 pub struct Identity {

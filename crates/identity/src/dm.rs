@@ -1,20 +1,24 @@
 //! E2E DM crypto: the key derivations and AEAD behind 1:1 DMs
-//! (`docs/docs/e2e-encryption.md`, `docs/docs/sdk-dm.md`). Pure Rust, no I/O,
-//! no randomness: callers pass nonces and ephemeral scalars in, so every
-//! function is pinned by the `dm_key_v1` and `dr_session`
-//! vectors in `wire-vectors.json`.
+//! (`docs/docs/multi-device-dms.md`, `docs/docs/sdk-dm.md`). Pure Rust, no I/O,
+//! no randomness except the explicit `generate_*` helpers: callers pass nonces
+//! and ephemeral scalars in, so every function is pinned by the `dr_session_v3`
+//! and `dm_envelope_v3` vectors in `wire-vectors.json`.
 //!
-//! This is the construction the desktop shell (`dm.rs`) and the web client
-//! (`crypto.ts`) already implement, not a new design. Secrets and public keys
-//! are raw 32-byte X25519 values (see `Identity::dh_keypair`). Every
-//! ciphertext is AES-256-GCM with the tag appended.
+//! A message is encrypted once under a fresh 32-byte key K
+//! ([`dm_v3_body_seal`]). K is then wrapped for every device of both users
+//! through a pairwise double ratchet ([`dr_message_seal`] over K), one
+//! ratchet per pair of **device DM keys** (random X25519 keys, see
+//! `DeviceKeyRecord`). Secrets and public keys are raw 32-byte X25519 values.
+//! Every ciphertext is AES-256-GCM with the tag appended.
 
 use aes_gcm::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Key, Nonce,
 };
 use anyhow::{anyhow, Result};
 use hkdf::Hkdf;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -59,31 +63,10 @@ fn open(key: &[u8; 32], nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// 1:1 v1 (static key, `dm-ciphertext/v1`; receive-only for new clients)
+// Pairwise double ratchet between two devices (`dm-ciphertext/v3`)
 // ---------------------------------------------------------------------------
 
-/// `HKDF-SHA256(X25519(my, peer), salt = conv_id UTF-8, info "wavvon/dm-key/v1")`.
-pub fn dm_key_v1(my_dh_secret: &[u8; 32], peer_dh_pub: &[u8; 32], conv_id: &str) -> [u8; 32] {
-    hkdf32(
-        &dh(my_dh_secret, peer_dh_pub),
-        Some(conv_id.as_bytes()),
-        b"wavvon/dm-key/v1",
-    )
-}
-
-pub fn dm_v1_seal(key: &[u8; 32], nonce: &[u8; 12], plaintext: &[u8]) -> Result<Vec<u8>> {
-    seal(key, nonce, plaintext)
-}
-
-pub fn dm_v1_open(key: &[u8; 32], nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
-    open(key, nonce, ciphertext)
-}
-
-// ---------------------------------------------------------------------------
-// 1:1 v2 double ratchet (`dm-ciphertext/v2`)
-// ---------------------------------------------------------------------------
-
-/// `rk0 = HKDF(X25519(my static, their static), salt = conv_id, info "wavvon/dr-init/v2")`.
+/// `rk0 = HKDF(X25519(my static, their static), salt = conv_id, info "wavvon/dr-init/v3")`.
 pub fn dr_root_key(
     my_static_secret: &[u8; 32],
     their_static_pub: &[u8; 32],
@@ -183,4 +166,98 @@ pub fn dr_responder_init(
 /// X25519 shared secret, the `dh_output` of a DH-ratchet step for [`dr_kdf_rk`].
 pub fn dr_dh(secret: &[u8; 32], public: &[u8; 32]) -> [u8; 32] {
     dh(secret, public)
+}
+
+// ---------------------------------------------------------------------------
+// Envelope v3: one body, one wrap per device
+// ---------------------------------------------------------------------------
+
+/// A fresh random X25519 device DM keypair `(secret, public)`. One per
+/// install, never derived from a signing key and never rotated.
+pub fn generate_device_dh_keypair() -> ([u8; 32], [u8; 32]) {
+    let mut secret = [0u8; 32];
+    OsRng.fill_bytes(&mut secret);
+    let public = *PublicKey::from(&StaticSecret::from(secret)).as_bytes();
+    (secret, public)
+}
+
+/// The public half of a device DM secret.
+pub fn device_dh_public(secret: &[u8; 32]) -> [u8; 32] {
+    *PublicKey::from(&StaticSecret::from(*secret)).as_bytes()
+}
+
+/// A fresh random 16-byte device id, lowercase hex.
+pub fn generate_device_id() -> String {
+    let mut id = [0u8; 16];
+    OsRng.fill_bytes(&mut id);
+    hex::encode(id)
+}
+
+/// A fresh random message key K.
+pub fn generate_message_key() -> [u8; 32] {
+    let mut k = [0u8; 32];
+    OsRng.fill_bytes(&mut k);
+    k
+}
+
+fn body_aad(conv_id: &str, message_id: &str) -> Vec<u8> {
+    let mut aad = conv_id.as_bytes().to_vec();
+    aad.extend_from_slice(message_id.as_bytes());
+    aad
+}
+
+/// AES-256-GCM(K, nonce, plaintext) with AAD `conv_id || message_id` (UTF-8
+/// bytes, plain concatenation). `plaintext` is the JSON
+/// `{"content","attachments"}`.
+pub fn dm_v3_body_seal(
+    message_key: &[u8; 32],
+    nonce: &[u8; 12],
+    conv_id: &str,
+    message_id: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(message_key))
+        .encrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: plaintext,
+                aad: &body_aad(conv_id, message_id),
+            },
+        )
+        .map_err(|e| anyhow!("AES-GCM encrypt: {e}"))
+}
+
+/// Inverse of [`dm_v3_body_seal`]; fails when the key, nonce, conversation
+/// or message id differ from what sealed it.
+pub fn dm_v3_body_open(
+    message_key: &[u8; 32],
+    nonce: &[u8],
+    conv_id: &str,
+    message_id: &str,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>> {
+    if nonce.len() != 12 {
+        return Err(anyhow!("nonce must be 12 bytes"));
+    }
+    Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(message_key))
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad: &body_aad(conv_id, message_id),
+            },
+        )
+        .map_err(|_| anyhow!("decryption failed"))
+}
+
+/// The slot ciphertext: AES-256-GCM(mk, `dr_derive_nonce(mk)`, K), 48 bytes.
+pub fn dm_v3_slot_seal(msg_key: &[u8; 32], message_key: &[u8; 32]) -> Result<Vec<u8>> {
+    dr_message_seal(msg_key, message_key)
+}
+
+/// Opens a slot ciphertext to K.
+pub fn dm_v3_slot_open(msg_key: &[u8; 32], key_ct: &[u8]) -> Result<[u8; 32]> {
+    dr_message_open(msg_key, key_ct)?
+        .try_into()
+        .map_err(|_| anyhow!("slot plaintext must be 32 bytes"))
 }
