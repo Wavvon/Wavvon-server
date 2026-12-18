@@ -526,3 +526,84 @@ async fn remove_role_checks_the_members_rank() {
         .await
         .assert_status_success();
 }
+
+#[tokio::test]
+async fn a_roles_talk_power_is_set_read_and_bounded() {
+    let server = common::setup().await;
+    let token = common::authenticate(&server, &Identity::generate()).await;
+
+    let resp = server
+        .post("/roles")
+        .authorization_bearer(&token)
+        .json(&json!({ "name": "Speaker", "permissions": [], "priority": 10, "talk_power": 75 }))
+        .await;
+    resp.assert_status(axum::http::StatusCode::CREATED);
+    let role: RoleResponse = resp.json();
+    assert_eq!(role.talk_power, 75);
+
+    let plain: RoleResponse = server
+        .post("/roles")
+        .authorization_bearer(&token)
+        .json(&json!({ "name": "Plain", "permissions": [], "priority": 9 }))
+        .await
+        .json();
+    assert_eq!(plain.talk_power, 0, "omitted means no talk power");
+
+    let resp = server
+        .patch(&format!("/roles/{}", role.id))
+        .authorization_bearer(&token)
+        .json(&json!({ "talk_power": 1_000_000 }))
+        .await;
+    resp.assert_status_ok();
+    assert_eq!(resp.json::<RoleResponse>().talk_power, 1_000_000);
+
+    let listed: Vec<RoleResponse> = server
+        .get("/roles")
+        .authorization_bearer(&token)
+        .await
+        .json();
+    let found = listed.iter().find(|r| r.id == role.id).unwrap();
+    assert_eq!(found.talk_power, 1_000_000);
+
+    for bad in [-1i64, 1_000_001] {
+        server
+            .patch(&format!("/roles/{}", role.id))
+            .authorization_bearer(&token)
+            .json(&json!({ "talk_power": bad }))
+            .await
+            .assert_status(axum::http::StatusCode::BAD_REQUEST);
+        server
+            .post("/roles")
+            .authorization_bearer(&token)
+            .json(&json!({ "name": "Bad", "permissions": [], "priority": 8, "talk_power": bad }))
+            .await
+            .assert_status(axum::http::StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn setting_talk_power_needs_roles_manage_and_spares_everyone() {
+    let server = common::setup().await;
+    let owner_token = common::authenticate(&server, &Identity::generate()).await;
+    let member_token = common::authenticate(&server, &Identity::generate()).await;
+
+    let role: RoleResponse = server
+        .post("/roles")
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "name": "Speaker", "permissions": [], "priority": 10 }))
+        .await
+        .json();
+
+    server
+        .patch(&format!("/roles/{}", role.id))
+        .authorization_bearer(&member_token)
+        .json(&json!({ "talk_power": 10 }))
+        .await
+        .assert_status_forbidden();
+    server
+        .patch("/roles/builtin-everyone")
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "talk_power": 10 }))
+        .await
+        .assert_status_forbidden();
+}

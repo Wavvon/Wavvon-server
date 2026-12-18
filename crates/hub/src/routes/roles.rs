@@ -17,7 +17,7 @@ pub async fn list_roles(
     _user: AuthUser,
 ) -> Result<Json<Vec<RoleResponse>>, (StatusCode, String)> {
     let roles = sqlx::query_as::<_, RoleRow>(
-        "SELECT id, name, priority, display_separately, mentionable, created_at, color, icon, category_id
+        "SELECT id, name, priority, display_separately, mentionable, created_at, color, icon, category_id, talk_power
          FROM roles ORDER BY priority DESC",
     )
     .fetch_all(&state.db)
@@ -38,6 +38,7 @@ pub async fn list_roles(
             color: role.color,
             icon: role.icon,
             category_id: role.category_id,
+            talk_power: role.talk_power,
         });
     }
 
@@ -106,6 +107,8 @@ pub async fn create_role(
     permissions::validate_permissions(req.permissions.iter().map(String::as_str))?;
     perms.require_can_grant(req.permissions.iter().map(String::as_str))?;
 
+    crate::routes::input::require_talk_power(req.talk_power, "talk_power")?;
+
     validate_appearance(
         &state.db,
         req.color.as_deref(),
@@ -118,8 +121,8 @@ pub async fn create_role(
     let now = crate::auth::handlers::unix_timestamp();
 
     sqlx::query(
-        "INSERT INTO roles (id, name, priority, display_separately, created_at, color, icon, category_id, mentionable)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        "INSERT INTO roles (id, name, priority, display_separately, created_at, color, icon, category_id, mentionable, talk_power)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
         .bind(&id)
         .bind(&name)
@@ -130,6 +133,7 @@ pub async fn create_role(
         .bind(&req.icon)
         .bind(&req.category_id)
         .bind(req.mentionable)
+        .bind(req.talk_power)
         .execute(&state.db)
         .await
         .map_err(|e| {
@@ -163,6 +167,7 @@ pub async fn create_role(
             color: req.color,
             icon: req.icon,
             category_id: req.category_id,
+            talk_power: req.talk_power,
         }),
     ))
 }
@@ -180,6 +185,7 @@ pub async fn update_role(
             && req.priority.is_none()
             && req.display_separately.is_none()
             && req.mentionable.is_none()
+            && req.talk_power.is_none()
             && req.color.is_none()
             && req.icon.is_none()
             && req.category_id.is_none();
@@ -212,6 +218,10 @@ pub async fn update_role(
     if let Some(ref new_perms) = req.permissions {
         permissions::validate_permissions(new_perms.iter().map(String::as_str))?;
         perms.require_can_grant(new_perms.iter().map(String::as_str))?;
+    }
+
+    if let Some(talk_power) = req.talk_power {
+        crate::routes::input::require_talk_power(talk_power, "talk_power")?;
     }
 
     let appearance_touched = req.color.is_some() || req.icon.is_some() || req.category_id.is_some();
@@ -278,6 +288,15 @@ pub async fn update_role(
     if let Some(flag) = req.mentionable {
         sqlx::query("UPDATE roles SET mentionable = $1 WHERE id = $2")
             .bind(flag)
+            .bind(&role_id)
+            .execute(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    }
+
+    if let Some(talk_power) = req.talk_power {
+        sqlx::query("UPDATE roles SET talk_power = $1 WHERE id = $2")
+            .bind(talk_power)
             .bind(&role_id)
             .execute(&state.db)
             .await
@@ -351,6 +370,7 @@ pub async fn update_role(
         color: updated.color,
         icon: updated.icon,
         category_id: updated.category_id,
+        talk_power: updated.talk_power,
     }))
 }
 
@@ -678,7 +698,7 @@ fn require_not_builtin(role_id: &str) -> Result<(), (StatusCode, String)> {
 
 async fn get_role(db: &sqlx::PgPool, role_id: &str) -> Result<RoleRow, (StatusCode, String)> {
     sqlx::query_as::<_, RoleRow>(
-        "SELECT id, name, priority, display_separately, mentionable, created_at, color, icon, category_id
+        "SELECT id, name, priority, display_separately, mentionable, created_at, color, icon, category_id, talk_power
          FROM roles WHERE id = $1",
     )
     .bind(role_id)
@@ -705,7 +725,7 @@ async fn fetch_user_roles_response(
 ) -> Result<Vec<RoleResponse>, (StatusCode, String)> {
     let roles = sqlx::query_as::<_, RoleRow>(
         "SELECT r.id, r.name, r.priority, r.display_separately, r.mentionable, r.created_at,
-                r.color, r.icon, r.category_id
+                r.color, r.icon, r.category_id, r.talk_power
          FROM roles r
          INNER JOIN member_roles ur ON r.id = ur.role_id
          WHERE ur.user_public_key = $1
@@ -730,6 +750,7 @@ async fn fetch_user_roles_response(
             color: role.color,
             icon: role.icon,
             category_id: role.category_id,
+            talk_power: role.talk_power,
         });
     }
     Ok(result)
@@ -746,4 +767,5 @@ struct RoleRow {
     color: Option<String>,
     icon: Option<String>,
     category_id: Option<String>,
+    talk_power: i64,
 }
