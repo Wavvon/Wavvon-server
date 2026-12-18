@@ -4,15 +4,15 @@ use sha2::{Digest, Sha256};
 
 use crate::verify_signature;
 
-fn write_u32_le(buf: &mut Vec<u8>, v: u32) {
+pub(crate) fn write_u32_le(buf: &mut Vec<u8>, v: u32) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
 
-fn write_u64_le(buf: &mut Vec<u8>, v: u64) {
+pub(crate) fn write_u64_le(buf: &mut Vec<u8>, v: u64) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
 
-fn write_str(buf: &mut Vec<u8>, s: &str) {
+pub(crate) fn write_str(buf: &mut Vec<u8>, s: &str) {
     write_u32_le(buf, s.len() as u32);
     buf.extend_from_slice(s.as_bytes());
 }
@@ -24,7 +24,11 @@ fn write_str_vec(buf: &mut Vec<u8>, v: &[String]) {
     }
 }
 
-fn check_sig(master_pubkey_hex: &str, signing_bytes: &[u8], signature_hex: &str) -> Result<()> {
+pub(crate) fn check_sig(
+    master_pubkey_hex: &str,
+    signing_bytes: &[u8],
+    signature_hex: &str,
+) -> Result<()> {
     let sig = hex::decode(signature_hex).context("Invalid signature hex")?;
     verify_signature(master_pubkey_hex, signing_bytes, &sig)
 }
@@ -74,7 +78,7 @@ impl HomeHubList {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubkeyCert {
     pub master_pubkey: String,
     pub subkey_pubkey: String,
@@ -293,15 +297,18 @@ pub struct PairingComplete {
     pub pairing_token: String,
     pub cert: SubkeyCert,
     pub wrapped_blob_key_hex: String,
-    /// The canonical (subkey-0/entropy) DM DH X25519 **scalar** (not the
-    /// Ed25519 seed), ECIES-wrapped for the claiming subkey with the same
-    /// `wrap_blob_key` primitive as `wrapped_blob_key_hex`. Lets the paired
-    /// device agree on E2E DM keys as the canonical identity without ever
-    /// holding a signing seed. `None` for hubs/clients that predate this
-    /// field — plain JSON addition, no signing-bytes impact (`PairingComplete`
-    /// itself is not signed; only the nested `cert` is).
+    /// The history key H (see `history_sha256`), ECIES-wrapped for the
+    /// claiming subkey with the same `wrap_blob_key` primitive as
+    /// `wrapped_blob_key_hex`. Present only when the confirming device
+    /// uploaded a history bundle. `PairingComplete` itself is not signed;
+    /// only the nested `cert` is.
     #[serde(default)]
-    pub wrapped_dh_seed_hex: Option<String>,
+    pub wrapped_history_key_hex: Option<String>,
+    /// Lowercase hex SHA-256 of the uploaded history ciphertext, so the new
+    /// device can check what it downloaded. Present with
+    /// `wrapped_history_key_hex`.
+    #[serde(default)]
+    pub history_sha256: Option<String>,
 }
 
 /// Status returned by the pairing status endpoint. Both sides poll
@@ -319,7 +326,9 @@ pub enum PairingStatus {
         cert: SubkeyCert,
         wrapped_blob_key_hex: String,
         #[serde(default)]
-        wrapped_dh_seed_hex: Option<String>,
+        wrapped_history_key_hex: Option<String>,
+        #[serde(default)]
+        history_sha256: Option<String>,
     },
     Expired,
 }
@@ -387,6 +396,90 @@ pub fn dr_envelope_signing_bytes(
     write_u32_le(&mut buf, prev_count);
     write_str(&mut buf, ciphertext_hex);
     write_str(&mut buf, dh_pubkey_hex);
+    buf
+}
+
+/// Lowercase hex SHA-256 of a history bundle ciphertext, the value of
+/// `PairingComplete.history_sha256`.
+pub fn history_sha256_hex(ciphertext: &[u8]) -> String {
+    hex::encode(Sha256::digest(ciphertext))
+}
+
+/// One wrap of the message key K, for one device, in an envelope v3.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmSlot {
+    pub device_id: String,
+    /// The ratchet public key of the pair session this slot was sealed in.
+    pub dh_pubkey_hex: String,
+    pub message_index: u32,
+    pub prev_count: u32,
+    pub key_ct_hex: String,
+}
+
+/// A 1:1 encrypted DM envelope, v3: the body once, K wrapped per device.
+/// The hub stores it verbatim in `dm_messages.ciphertext_json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmEnvelopeV3 {
+    pub v: u32,
+    pub conv_id: String,
+    /// Chosen by the sender: a fresh UUID. It becomes the row id.
+    pub message_id: String,
+    /// The sender's canonical (roster) pubkey.
+    pub sender_pubkey: String,
+    pub sender_device_id: String,
+    /// The cert chaining the signing key to the sender's master; absent when
+    /// the signature is by `sender_pubkey` itself.
+    #[serde(default)]
+    pub signer_cert: Option<SubkeyCert>,
+    pub body_nonce_hex: String,
+    pub body_ct_hex: String,
+    pub slots: Vec<DmSlot>,
+    pub signature_hex: String,
+}
+
+impl DmEnvelopeV3 {
+    pub fn to_signing_bytes(&self) -> Vec<u8> {
+        dm_v3_signing_bytes(
+            &self.conv_id,
+            &self.message_id,
+            &self.sender_device_id,
+            &self.body_nonce_hex,
+            &self.body_ct_hex,
+            &self.slots,
+        )
+    }
+}
+
+/// Signing bytes for an envelope v3. Domain tag `wavvon/dm-ciphertext/v3\0`,
+/// then `lp(conv_id)`, `lp(message_id)`, `lp(sender_device_id)`,
+/// `lp(body_nonce_hex)`, `lp(body_ct_hex)`, `u32 slot_count`, and each slot
+/// sorted by `device_id`: `lp(device_id)`, `lp(dh_pubkey_hex)`, `u32
+/// message_index`, `u32 prev_count`, `lp(key_ct_hex)`. Byte strings are
+/// length-prefixed in their hex form, as in the v2 envelope.
+pub fn dm_v3_signing_bytes(
+    conv_id: &str,
+    message_id: &str,
+    sender_device_id: &str,
+    body_nonce_hex: &str,
+    body_ct_hex: &str,
+    slots: &[DmSlot],
+) -> Vec<u8> {
+    let mut sorted: Vec<&DmSlot> = slots.iter().collect();
+    sorted.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    let mut buf = b"wavvon/dm-ciphertext/v3\0".to_vec();
+    write_str(&mut buf, conv_id);
+    write_str(&mut buf, message_id);
+    write_str(&mut buf, sender_device_id);
+    write_str(&mut buf, body_nonce_hex);
+    write_str(&mut buf, body_ct_hex);
+    write_u32_le(&mut buf, sorted.len() as u32);
+    for slot in sorted {
+        write_str(&mut buf, &slot.device_id);
+        write_str(&mut buf, &slot.dh_pubkey_hex);
+        write_u32_le(&mut buf, slot.message_index);
+        write_u32_le(&mut buf, slot.prev_count);
+        write_str(&mut buf, &slot.key_ct_hex);
+    }
     buf
 }
 
