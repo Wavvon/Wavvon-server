@@ -517,6 +517,18 @@ pub(super) async fn handle_socket(
                             removed_from = Some(conversation_id.clone());
                         }
                     }
+                    if let crate::state::DmEvent::DevicesChanged { master, audience } = &dm {
+                        if audience.iter().any(|k| k == &cs.public_key) {
+                            let json = serde_json::to_string(&WsServerMessage::DmDevicesChanged {
+                                master: master.clone(),
+                            })
+                            .unwrap();
+                            if ws_tx.send(Message::Text(json.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     if (dm.suppress_echo() && dm.sender() == cs.public_key)
                         || !cs.my_conversations.contains(dm.conversation_id())
                     {
@@ -541,6 +553,7 @@ pub(super) async fn handle_socket(
                         } => WsServerMessage::DmMemberChanged {
                             conversation_id, added, removed,
                         },
+                        crate::state::DmEvent::DevicesChanged { .. } => continue,
                     };
                     let json = serde_json::to_string(&reply).unwrap();
                     if ws_tx.send(Message::Text(json.into())).await.is_err() {

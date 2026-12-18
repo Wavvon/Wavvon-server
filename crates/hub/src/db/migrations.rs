@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 50;
+pub const SCHEMA_VERSION: i32 = 51;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1069,6 +1069,40 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                 "ALTER TABLE pairing_offers DROP COLUMN IF EXISTS wrapped_dh_seed_hex",
                 "ALTER TABLE pairing_offers ADD COLUMN IF NOT EXISTS wrapped_history_key_hex TEXT",
                 "ALTER TABLE pairing_offers ADD COLUMN IF NOT EXISTS history_sha256 TEXT",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
+        }
+        51 => {
+            // Device DM keys (multi-device-dms.md §3): one row per install, the
+            // verbatim signed record beside the columns the hub queries by.
+            // `max_idle_days` 0 is "never": a device that published no policy
+            // is never detached.
+            for sql in [
+                "CREATE TABLE IF NOT EXISTS device_keys (
+                    master_pubkey    TEXT NOT NULL,
+                    device_id        TEXT NOT NULL,
+                    signer_pubkey    TEXT NOT NULL,
+                    dh_pubkey_hex    TEXT NOT NULL,
+                    record_json      TEXT NOT NULL,
+                    issued_at        BIGINT NOT NULL,
+                    published_at     BIGINT NOT NULL,
+                    last_seen_at     BIGINT NOT NULL,
+                    detached_at      BIGINT,
+                    max_idle_days    INTEGER NOT NULL DEFAULT 0,
+                    idle_sequence    BIGINT NOT NULL DEFAULT 0,
+                    idle_policy_json TEXT,
+                    PRIMARY KEY (master_pubkey, device_id)
+                )",
+                "CREATE INDEX IF NOT EXISTS device_keys_signer ON device_keys (signer_pubkey)",
+                "CREATE TABLE IF NOT EXISTS device_retirements (
+                    master_pubkey   TEXT NOT NULL,
+                    device_id       TEXT NOT NULL,
+                    retired_at      BIGINT NOT NULL,
+                    retirement_json TEXT NOT NULL,
+                    registered_at   BIGINT NOT NULL,
+                    PRIMARY KEY (master_pubkey, device_id)
+                )",
             ] {
                 sqlx::query(sql).execute(&mut *conn).await?;
             }

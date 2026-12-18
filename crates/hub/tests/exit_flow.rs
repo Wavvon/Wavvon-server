@@ -36,6 +36,8 @@ async fn member_who_exits(how: How) -> (common::TestHarness, String, String) {
     for sql in [
         "INSERT INTO push_subscriptions (user_pubkey, endpoint, p256dh, auth, created_at) VALUES ($1, 'https://push.example/1', 'k', 'a', 0)",
         "INSERT INTO dh_keys (pubkey, dh_pubkey_hex, signature_hex, published_at) VALUES ($1, 'dh', 'sig', 0)",
+        "INSERT INTO device_keys (master_pubkey, device_id, signer_pubkey, dh_pubkey_hex, record_json, issued_at, published_at, last_seen_at) VALUES ($1, 'd', 's', 'dh', '{}', 0, 0, 0)",
+        "INSERT INTO device_retirements (master_pubkey, device_id, retired_at, retirement_json, registered_at) VALUES ($1, 'd', 0, '{}', 0)",
         "INSERT INTO prefs_blobs (master_pubkey, blob_version, ciphertext_hex, signature, updated_at) VALUES ($1, 1, 'c', 's', 0)",
         "INSERT INTO home_hub_designations (master_pubkey, hubs_json, issued_at, sequence, signature, updated_at) VALUES ($1, '[]', 0, 1, 's', 0)",
         "INSERT INTO recovery_settings (owner_pubkey, threshold, created_at) VALUES ($1, 1, 0)",
@@ -115,6 +117,8 @@ async fn assert_only_the_record_stays(how: How) {
     for table in [
         "push_subscriptions WHERE user_pubkey",
         "dh_keys WHERE pubkey",
+        "device_keys WHERE master_pubkey",
+        "device_retirements WHERE master_pubkey",
         "prefs_blobs WHERE master_pubkey",
         "home_hub_designations WHERE master_pubkey",
         "recovery_settings WHERE owner_pubkey",

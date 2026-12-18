@@ -115,6 +115,8 @@ pub async fn end_membership_records(
         "DELETE FROM prefs_blobs WHERE master_pubkey = ANY($1)",
         "DELETE FROM home_hub_designations WHERE master_pubkey = ANY($1)",
         "DELETE FROM pairing_offers WHERE master_pubkey = ANY($1)",
+        "DELETE FROM device_keys WHERE master_pubkey = ANY($1)",
+        "DELETE FROM device_retirements WHERE master_pubkey = ANY($1)",
     ] {
         sqlx::query(sql).bind(&keys).execute(&mut *tx).await?;
     }

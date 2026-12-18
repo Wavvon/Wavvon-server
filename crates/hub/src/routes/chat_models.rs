@@ -908,6 +908,8 @@ pub enum WsServerMessage {
         added: Vec<String>,
         removed: Vec<String>,
     },
+    #[serde(rename = "dm_devices_changed")]
+    DmDevicesChanged { master: String },
     #[serde(rename = "screen_share_started")]
     ScreenShareStarted {
         channel_id: String,

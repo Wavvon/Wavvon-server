@@ -855,7 +855,7 @@ pub(crate) async fn master_of(state: &AppState, member: &str) -> Option<String> 
 /// The hubs a master designated, fetched from `hub_url` and verified against
 /// the master's own signature. Best effort: any failure means "fall back to the
 /// stored hub_url", exactly as before this existed.
-async fn fetch_remote_designation(
+pub(crate) async fn fetch_remote_designation(
     state: &AppState,
     hub_url: &str,
     master: &str,

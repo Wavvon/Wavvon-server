@@ -79,7 +79,7 @@ pub async fn get_designation(
 /// it authenticates without a cert (it has none yet), registers one, and
 /// publishes the designation before any auth has carried that cert, so
 /// `users.master_pubkey` is still NULL at that moment.
-async fn master_is_known_here(
+pub(crate) async fn master_is_known_here(
     db: &sqlx::PgPool,
     master: &str,
 ) -> Result<bool, (StatusCode, String)> {
