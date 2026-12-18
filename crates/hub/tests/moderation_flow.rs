@@ -1570,3 +1570,42 @@ async fn ban_and_mute_accept_uppercase_keys_and_store_lowercase() {
     assert_eq!(bans.len(), 1);
     assert_eq!(bans[0].target_public_key, victim.public_key_hex());
 }
+
+#[tokio::test]
+async fn timeout_and_kick_accept_uppercase_keys_like_ban_and_mute() {
+    let server = common::setup().await;
+    let owner_token = common::authenticate(&server, &Identity::generate()).await;
+    let victim = Identity::generate();
+    let _victim_token = common::authenticate(&server, &victim).await;
+    let upper = victim.public_key_hex().to_ascii_uppercase();
+
+    let resp = server
+        .post("/moderation/timeout")
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "target_public_key": upper, "duration_seconds": 600 }))
+        .await;
+    resp.assert_status(axum::http::StatusCode::CREATED);
+    let body: serde_json::Value = resp.json();
+    assert_eq!(body["target_public_key"], victim.public_key_hex());
+
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mutes WHERE target_public_key = $1")
+        .bind(victim.public_key_hex())
+        .fetch_one(&server.state().db)
+        .await
+        .unwrap();
+    assert_eq!(stored, 1, "the timeout is stored under the lowercase key");
+
+    server
+        .post("/moderation/kick")
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "target_public_key": upper }))
+        .await
+        .assert_status_success();
+    let still_member: bool =
+        sqlx::query_scalar("SELECT is_member FROM users WHERE public_key = $1")
+            .bind(victim.public_key_hex())
+            .fetch_one(&server.state().db)
+            .await
+            .unwrap();
+    assert!(!still_member, "an uppercase key kicks the same member");
+}

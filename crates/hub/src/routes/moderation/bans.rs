@@ -335,21 +335,10 @@ pub async fn timeout_user(
     user: AuthUser,
     Json(req): Json<TimeoutRequest>,
 ) -> Result<(StatusCode, Json<MuteResponse>), (StatusCode, String)> {
-    require_can_moderate(
-        &state,
-        &user.public_key,
-        &req.target_public_key,
-        MODERATION_TIMEOUT,
-    )
-    .await?;
-    if is_permanent(&state, "mutes", &req.target_public_key).await? {
-        require_can_moderate(
-            &state,
-            &user.public_key,
-            &req.target_public_key,
-            MODERATION_MUTE,
-        )
-        .await?;
+    let target = req.target_public_key.to_ascii_lowercase();
+    require_can_moderate(&state, &user.public_key, &target, MODERATION_TIMEOUT).await?;
+    if is_permanent(&state, "mutes", &target).await? {
+        require_can_moderate(&state, &user.public_key, &target, MODERATION_MUTE).await?;
     }
 
     let now = crate::auth::handlers::unix_timestamp();
@@ -359,7 +348,7 @@ pub async fn timeout_user(
         "INSERT INTO mutes (target_public_key, muted_by, reason, expires_at, created_at) VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (target_public_key) DO UPDATE SET muted_by = excluded.muted_by, reason = excluded.reason, expires_at = excluded.expires_at, created_at = excluded.created_at",
     )
-    .bind(&req.target_public_key)
+    .bind(&target)
     .bind(&user.public_key)
     .bind(&req.reason)
     .bind(expires_at)
@@ -370,16 +359,14 @@ pub async fn timeout_user(
 
     tracing::info!(
         "Timed out user: {} for {}s",
-        req.target_public_key
-            .get(..16)
-            .unwrap_or(&req.target_public_key),
+        target.get(..16).unwrap_or(&target),
         req.duration_seconds
     );
 
     Ok((
         StatusCode::CREATED,
         Json(MuteResponse {
-            target_public_key: req.target_public_key,
+            target_public_key: target,
             muted_by: user.public_key,
             reason: req.reason,
             expires_at: Some(expires_at),
@@ -395,36 +382,20 @@ pub async fn kick_user(
     user: AuthUser,
     Json(req): Json<KickRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    require_can_moderate(
-        &state,
-        &user.public_key,
-        &req.target_public_key,
-        MODERATION_KICK,
-    )
-    .await?;
+    let target = req.target_public_key.to_ascii_lowercase();
+    require_can_moderate(&state, &user.public_key, &target, MODERATION_KICK).await?;
 
     // A hub kick is a ban that lasts no time: the same cleanup, no ban row.
     // Coming back is a fresh join through the front door.
-    end_membership(
-        &state,
-        &req.target_public_key,
-        Exit::Kicked,
-        Some(&user.public_key),
-    )
-    .await?;
+    end_membership(&state, &target, Exit::Kicked, Some(&user.public_key)).await?;
 
-    tracing::info!(
-        "Kicked user: {}",
-        req.target_public_key
-            .get(..16)
-            .unwrap_or(&req.target_public_key)
-    );
+    tracing::info!("Kicked user: {}", target.get(..16).unwrap_or(&target));
 
     // Publish member.kicked audit event.
     {
         let state_c = state.clone();
         let actor = user.public_key.clone();
-        let target = req.target_public_key.clone();
+        let target = target.clone();
         tokio::spawn(async move {
             crate::apps::events::publish_hub_event(
                 &state_c,

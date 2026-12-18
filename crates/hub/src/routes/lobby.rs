@@ -57,6 +57,35 @@ pub struct UpdateLobbySettingsRequest {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// The one definition of "promoted": every lobby-confined session of the
+/// identity becomes a member session, and the user row records that the
+/// requirement was cleared. `lobby_status` is a client-facing display flag;
+/// `sessions.scope` is what the AuthUser extractor enforces, so it must flip
+/// too or the user stays confined until their next full /auth/verify. All
+/// sessions are promoted, not just this request's, since a device that
+/// finished the requirement should unlock every session the identity holds.
+async fn promote_out_of_lobby(
+    state: &AppState,
+    public_key: &str,
+) -> Result<(), (StatusCode, String)> {
+    let db_err = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
+    let mut tx = state.db.begin().await.map_err(db_err)?;
+    sqlx::query("UPDATE sessions SET scope = 'member' WHERE public_key = $1 AND scope = 'lobby'")
+        .bind(public_key)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    sqlx::query(
+        "UPDATE users SET pow_cleared = TRUE, lobby_status = 'promoted' WHERE public_key = $1",
+    )
+    .bind(public_key)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -94,13 +123,7 @@ pub async fn get_status(
     let requirement_met =
         lobby_status == "promoted" || min_level == 0 || current_level >= min_level;
     if in_lobby && requirement_met {
-        sqlx::query(
-            "UPDATE sessions SET scope = 'member' WHERE public_key = $1 AND scope = 'lobby'",
-        )
-        .bind(&user.public_key)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        promote_out_of_lobby(&state, &user.public_key).await?;
     }
     let effective_status = if in_lobby && !requirement_met {
         "lobby"
@@ -175,27 +198,8 @@ pub async fn submit_pow(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    // Promote lobby -> member in place. `lobby_status` above is a
-    // client-facing display flag; `sessions.scope` is what the AuthUser
-    // extractor actually enforces (lobby-survey.md Feature 1), so it
-    // must flip too or the just-promoted user stays confined until their
-    // next full /auth/verify. Every currently-lobby-scoped session for this
-    // pubkey is promoted, not just the one behind this request's token,
-    // since a device that finished PoW should unlock every session the same
-    // identity is holding.
     if promoted {
-        sqlx::query(
-            "UPDATE sessions SET scope = 'member' WHERE public_key = $1 AND scope = 'lobby'",
-        )
-        .bind(&user.public_key)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-        sqlx::query("UPDATE users SET pow_cleared = TRUE WHERE public_key = $1")
-            .bind(&user.public_key)
-            .execute(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        promote_out_of_lobby(&state, &user.public_key).await?;
     }
 
     Ok(Json(SubmitPowResponse {

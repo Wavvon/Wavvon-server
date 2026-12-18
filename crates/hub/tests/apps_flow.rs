@@ -223,12 +223,16 @@ async fn polling_returns_hub_event_envelopes_after_the_cursor() {
     server
         .put("/me/app/subscriptions")
         .authorization_bearer(&token)
-        .json(&json!({ "subscriptions": [{ "event": "ping.one" }] }))
+        .json(&json!({ "subscriptions": [{ "event": "voice.joined" }] }))
         .await
         .assert_status_success();
 
     let state = server.state_arc();
-    for (event, who) in [("ping.one", "a"), ("ping.two", "a"), ("ping.one", "b")] {
+    for (event, who) in [
+        ("voice.joined", "a"),
+        ("voice.left", "a"),
+        ("voice.joined", "b"),
+    ] {
         wavvon_hub::apps::events::publish_hub_event(
             &state,
             event,
@@ -253,7 +257,7 @@ async fn polling_returns_hub_event_envelopes_after_the_cursor() {
     let all: Vec<serde_json::Value> = poll(String::new()).await.json();
     assert_eq!(all.len(), 2, "only the subscribed event type: {all:?}");
     assert_eq!(all[0]["type"], "hub_event");
-    assert_eq!(all[0]["event"], "ping.one");
+    assert_eq!(all[0]["event"], "voice.joined");
     assert_eq!(all[0]["payload"]["pubkey"], "a");
     assert!(all[0]["seq"].as_i64().unwrap() < all[1]["seq"].as_i64().unwrap());
 
@@ -285,7 +289,7 @@ async fn a_cursor_outside_the_window_is_gone() {
     for _ in 0..3 {
         wavvon_hub::apps::events::publish_hub_event(
             &state,
-            "member.joined",
+            "voice.joined",
             None,
             None,
             None,
@@ -871,12 +875,19 @@ async fn an_event_envelope_names_the_hub_by_its_own_address_or_not_at_all() {
     server
         .put("/me/app/subscriptions")
         .authorization_bearer(&token)
-        .json(&json!({ "subscriptions": [{ "event": "ping.one" }] }))
+        .json(&json!({ "subscriptions": [{ "event": "voice.joined" }] }))
         .await
         .assert_status_success();
     let state = server.state_arc();
     let publish = || {
-        wavvon_hub::apps::events::publish_hub_event(&state, "ping.one", None, None, None, json!({}))
+        wavvon_hub::apps::events::publish_hub_event(
+            &state,
+            "voice.joined",
+            None,
+            None,
+            None,
+            json!({}),
+        )
     };
     let hub_url = || async {
         let all: Vec<serde_json::Value> = server
@@ -898,4 +909,18 @@ async fn an_event_envelope_names_the_hub_by_its_own_address_or_not_at_all() {
     assert_eq!(hub_url().await, "https://setting.example");
     *state.canonical_url.write().await = Some("https://public.example".to_string());
     assert_eq!(hub_url().await, "https://public.example");
+}
+
+#[tokio::test]
+async fn an_unknown_subscription_event_type_is_refused() {
+    let server = common::setup().await;
+    grant_apps_register(&server).await;
+    let (_app, token) = register_app(&server, "Typo").await;
+
+    let resp = server
+        .put("/me/app/subscriptions")
+        .authorization_bearer(&token)
+        .json(&json!({ "subscriptions": [{ "event": "member.joind" }] }))
+        .await;
+    resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
 }
