@@ -469,9 +469,10 @@ pub async fn list_dm_messages(
          FROM dm_messages m
          LEFT JOIN users u ON u.public_key = m.sender
          WHERE m.conversation_id = $1
-           AND ($2::text IS NULL OR (m.created_at, m.id) <
-                ((SELECT created_at FROM dm_messages WHERE id = $2), $2))
-         ORDER BY m.created_at DESC, m.id DESC
+           AND ($2::text IS NULL OR (m.created_at, m.seq) <
+                ((SELECT created_at FROM dm_messages WHERE id = $2),
+                 (SELECT seq FROM dm_messages WHERE id = $2)))
+         ORDER BY m.created_at DESC, m.seq DESC
          LIMIT $3",
     )
     .bind(&conversation_id)

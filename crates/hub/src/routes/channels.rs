@@ -536,9 +536,9 @@ pub async fn update_channel(
     if needs_update {
         let mut qb = sqlx::QueryBuilder::new("UPDATE channels SET ");
         let mut sep = qb.separated(", ");
-        if req.description.is_some() {
+        if let Some(description) = &req.description {
             sep.push("description = ");
-            sep.push_bind_unseparated(req.description.as_deref());
+            sep.push_bind_unseparated(description.as_deref().filter(|d| !d.is_empty()));
         }
         if let Some(icon_opt) = &req.icon {
             sep.push("icon = ");
