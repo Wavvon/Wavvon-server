@@ -85,18 +85,27 @@ pub async fn get_status(
         row.unwrap_or_else(|| ("none".to_string(), None, 0));
     let current_level = pow_level as u32;
 
-    // "lobby" = the session is confined to the waiting room, which is what
-    // the extractor enforces (`sessions.scope`), not the `lobby_status` flag
-    // a newcomer's row may never have had written. Everyone else is a member,
-    // including someone let in before the level was raised.
-    let effective_status = if lobby_status == "promoted"
-        || current_level >= min_level
-        || min_level == 0
-        || user.scope != "lobby"
-    {
-        "member"
-    } else {
+    // The status follows the session's scope, which is what the extractor
+    // enforces: answering "member" while `/channels` still 403s as
+    // `lobby_scope_confined` strands the client. A confined session whose
+    // requirement has since dropped (the admin lowered the floor) is
+    // released here, in place, the way `submit_pow` releases it.
+    let in_lobby = user.scope == "lobby";
+    let requirement_met =
+        lobby_status == "promoted" || min_level == 0 || current_level >= min_level;
+    if in_lobby && requirement_met {
+        sqlx::query(
+            "UPDATE sessions SET scope = 'member' WHERE public_key = $1 AND scope = 'lobby'",
+        )
+        .bind(&user.public_key)
+        .execute(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    }
+    let effective_status = if in_lobby && !requirement_met {
         "lobby"
+    } else {
+        "member"
     }
     .to_string();
 
