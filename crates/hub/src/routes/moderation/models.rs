@@ -46,6 +46,20 @@ pub(super) struct VoiceMuteRow {
 // Shared helper
 // ---------------------------------------------------------------------------
 
+/// Checks the caller's own permission before anything is looked up about the
+/// target, so a member who may not moderate learns nothing about which keys
+/// the hub knows.
+pub(super) async fn require_moderator(
+    state: &AppState,
+    actor_key: &str,
+    permission: &str,
+) -> Result<(), (StatusCode, String)> {
+    permissions::user_permissions(&state.db, actor_key)
+        .await?
+        .require(permission)?;
+    Ok(())
+}
+
 pub(super) async fn require_can_moderate(
     state: &AppState,
     actor_key: &str,

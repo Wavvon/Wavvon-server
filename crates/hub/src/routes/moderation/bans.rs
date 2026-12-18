@@ -14,7 +14,7 @@ use crate::routes::paging::PageQuery;
 use crate::state::AppState;
 
 use super::exit::{end_membership, Exit};
-use super::models::{require_can_moderate, BanRow, MuteRow};
+use super::models::{require_can_moderate, require_moderator, BanRow, MuteRow};
 
 // --- Ban ---
 
@@ -48,18 +48,12 @@ pub async fn ban_user(
         Some(_) => MODERATION_BAN_TEMPORARY,
         None => MODERATION_BAN_PERMANENT,
     };
-    crate::routes::input::require_known_user(&state.db, &req.target_public_key).await?;
-    require_can_moderate(&state, &user.public_key, &req.target_public_key, needed).await?;
-    if needed == MODERATION_BAN_TEMPORARY
-        && is_permanent(&state, "bans", &req.target_public_key).await?
-    {
-        require_can_moderate(
-            &state,
-            &user.public_key,
-            &req.target_public_key,
-            MODERATION_BAN_PERMANENT,
-        )
-        .await?;
+    require_moderator(&state, &user.public_key, needed).await?;
+    let target = req.target_public_key.to_ascii_lowercase();
+    crate::routes::input::require_known_user(&state.db, &target).await?;
+    require_can_moderate(&state, &user.public_key, &target, needed).await?;
+    if needed == MODERATION_BAN_TEMPORARY && is_permanent(&state, "bans", &target).await? {
+        require_can_moderate(&state, &user.public_key, &target, MODERATION_BAN_PERMANENT).await?;
     }
 
     let now = crate::auth::handlers::unix_timestamp();
@@ -80,7 +74,7 @@ pub async fn ban_user(
     ban_member(
         &state,
         &user.public_key,
-        &req.target_public_key,
+        &target,
         req.reason.as_deref(),
         expires_at,
         now,
@@ -91,7 +85,7 @@ pub async fn ban_user(
     Ok((
         StatusCode::CREATED,
         Json(BanResponse {
-            target_public_key: req.target_public_key,
+            target_public_key: target,
             banned_by: user.public_key,
             reason: req.reason,
             expires_at,
@@ -250,14 +244,10 @@ pub async fn mute_user(
     user: AuthUser,
     Json(req): Json<MuteRequest>,
 ) -> Result<(StatusCode, Json<MuteResponse>), (StatusCode, String)> {
-    crate::routes::input::require_known_user(&state.db, &req.target_public_key).await?;
-    require_can_moderate(
-        &state,
-        &user.public_key,
-        &req.target_public_key,
-        MODERATION_MUTE,
-    )
-    .await?;
+    require_moderator(&state, &user.public_key, MODERATION_MUTE).await?;
+    let target = req.target_public_key.to_ascii_lowercase();
+    crate::routes::input::require_known_user(&state.db, &target).await?;
+    require_can_moderate(&state, &user.public_key, &target, MODERATION_MUTE).await?;
 
     let now = crate::auth::handlers::unix_timestamp();
 
@@ -265,7 +255,7 @@ pub async fn mute_user(
         "INSERT INTO mutes (target_public_key, muted_by, reason, expires_at, created_at) VALUES ($1, $2, $3, NULL, $4)
          ON CONFLICT (target_public_key) DO UPDATE SET muted_by = excluded.muted_by, reason = excluded.reason, expires_at = excluded.expires_at, created_at = excluded.created_at",
     )
-    .bind(&req.target_public_key)
+    .bind(&target)
     .bind(&user.public_key)
     .bind(&req.reason)
     .bind(now)
@@ -273,17 +263,12 @@ pub async fn mute_user(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    tracing::info!(
-        "Muted user: {}",
-        req.target_public_key
-            .get(..16)
-            .unwrap_or(&req.target_public_key)
-    );
+    tracing::info!("Muted user: {}", target.get(..16).unwrap_or(&target));
 
     Ok((
         StatusCode::CREATED,
         Json(MuteResponse {
-            target_public_key: req.target_public_key,
+            target_public_key: target,
             muted_by: user.public_key,
             reason: req.reason,
             expires_at: None,
