@@ -544,3 +544,34 @@ async fn lobby_status_follows_the_session_when_the_floor_drops() {
         .await
         .assert_status_ok();
 }
+
+#[tokio::test]
+async fn releasing_through_status_sets_what_submit_pow_sets() {
+    let server = common::setup().await;
+    let owner = Identity::generate();
+    let owner_token = common::authenticate(&server, &owner).await;
+    set_floor(&server, &owner_token, 8, true).await;
+
+    let newcomer = Identity::generate();
+    let body = auth_verify_raw(&server, &newcomer).await;
+    let token = body["token"].as_str().unwrap().to_string();
+
+    set_floor(&server, &owner_token, 0, true).await;
+    server
+        .get("/lobby/status")
+        .authorization_bearer(&token)
+        .await
+        .assert_status_ok();
+
+    let (cleared, status): (bool, String) =
+        sqlx::query_as("SELECT pow_cleared, lobby_status FROM users WHERE public_key = $1")
+            .bind(newcomer.public_key_hex())
+            .fetch_one(&server.state().db)
+            .await
+            .unwrap();
+    assert!(
+        cleared,
+        "a released session counts as having cleared the floor"
+    );
+    assert_eq!(status, "promoted");
+}
