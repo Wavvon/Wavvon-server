@@ -75,7 +75,7 @@ pub fn dr_root_key(
     hkdf32(
         &dh(my_static_secret, their_static_pub),
         Some(conv_id.as_bytes()),
-        b"wavvon/dr-init/v2",
+        b"wavvon/dr-init/v3",
     )
 }
 
