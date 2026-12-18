@@ -5,8 +5,6 @@
     "master_seed": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
     "subkey_seed": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
     "new_key_seed": "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60",
-    "voice_sender_seed": "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80",
-    "voice_recipient_seed": "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0",
     "master_pub": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664",
     "subkey_pub": "e7f162a10bec559afea195e4dce84b69568d5d2cb0963eb446c0685e2b17f2f0",
     "new_pub": "adc14011f82d1c56d956aa4f9d73d8858361a606048525e0d08c638dc75dd8c7",
@@ -18,9 +16,19 @@
     "ecies_eph_secret": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
     "ecies_nonce": "c0c1c2c3c4c5c6c7c8c9cacb",
     "ecies_blob_key": "d0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef",
-    "dm_v1_nonce": "1112131415161718191a1b1c",
     "dr_alice_eph_secret": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
-    "dr_bob_eph_secret": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"
+    "dr_bob_eph_secret": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "device_id_a": "00112233445566778899aabbccddeeff",
+    "device_id_b": "ffeeddccbbaa99887766554433221100",
+    "device_id_c": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+    "device_pub_a": "d89e3bad79437dbed9f843418304f460ff05c7fe81fe4a9577a804cb9367ff66",
+    "device_pub_b": "34e42d4af5ef94a07a3a84201b889d4cd1a743cb27b11b6a10438a8feb8e5847",
+    "device_secret_a": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+    "device_secret_b": "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f",
+    "dm_body_nonce": "707172737475767778797a7b",
+    "dm_message_key": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+    "history_bundle": "6f70617175652d686973746f72792d62756e646c65",
+    "history_key": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
   },
   "vectors": {
     "master_pubkey": {
@@ -51,13 +59,6 @@
         "seed": "@subkey_seed"
       },
       "public_key": "@subkey_pub"
-    },
-    "master_dh_pubkey": {
-      "description": "X25519 public key derived from an Ed25519 seed: SHA-512(seed)[0..32], clamped.",
-      "inputs": {
-        "seed": "@master_seed"
-      },
-      "dh_pubkey": "@master_dh_pub"
     },
     "home_hub_list": {
       "description": "HomeHubList signed by the master key.",
@@ -158,7 +159,7 @@
       "proof": "cea1002c8bcad922848865158e5e7b2a7241929fcb13ce4a288e52cfecf912b71e2527ee0929198c2450027fb06ae04ac5f82acfffca28494feca7d253e22709"
     },
     "ecies_wrap": {
-      "description": "ECIES wrap behind PairingComplete.wrapped_blob_key_hex and wrapped_dh_seed_hex, with the ephemeral X25519 secret and the AES-GCM nonce fixed. Output: eph_x25519_pub[32] || nonce[12] || ciphertext+tag[48]. The recipient unwraps with subkey_seed.",
+      "description": "ECIES wrap behind PairingComplete.wrapped_blob_key_hex and wrapped_history_key_hex, with the ephemeral X25519 secret and the AES-GCM nonce fixed. Output: eph_x25519_pub[32] || nonce[12] || ciphertext+tag[48]. The recipient unwraps with subkey_seed.",
       "inputs": {
         "blob_key": "@ecies_blob_key",
         "recipient_pubkey": "@subkey_pub",
@@ -329,19 +330,6 @@
         "webhook_id": "X-Wavvon-Webhook-Id"
       }
     },
-    "voice_key_wrap": {
-      "description": "Voice E2E key wrap: the sender wraps a channel sender-key to the recipient (ECDH of the two X25519 keys derived from the seeds, fixed nonce). ciphertext is the wrapped key material.",
-      "inputs": {
-        "sender_seed": "@voice_sender_seed",
-        "recipient_seed": "@voice_recipient_seed",
-        "channel_id": "chan-vector-1",
-        "sender_key": "@voice_sender_key",
-        "nonce_salt": "@voice_nonce_salt",
-        "key_id": 99,
-        "wrap_nonce": "@voice_wrap_nonce"
-      },
-      "ciphertext": "98c781916feb2ea99f7dbf23f15fd58bb9ab8613ec348ebe8c93814ee695a11de59ce0341e00d354b9ff665b5ab38d27a0ab526c71cf495e"
-    },
     "voice_packet_ctr0": {
       "description": "Sealed voice datagram (counter 0).",
       "inputs": {
@@ -366,45 +354,136 @@
       },
       "packet": "0000006300000000000000070000138823adf6d5a771baa49d8de5ed1c99e5d5f12e9fffa9ba4fb471ca80882171360024"
     },
-    "dm_key_v1": {
-      "description": "1:1 static-key DM (dm-ciphertext/v1, receive-only today). key = HKDF-SHA256(X25519(a, b pub), salt = conversation_id UTF-8, info wavvon/dm-key/v1); symmetric, so either side derives it. ciphertext = AES-256-GCM(key, nonce, plaintext UTF-8), tag appended. Seeds are Ed25519 seeds; the X25519 scalar is SHA-512(seed)[0..32] clamped.",
+    "device_dh_key": {
+      "description": "DeviceKeyRecord, tag wavvon/device-dh-key/v1: master_pubkey, device_id, signer_pubkey, dh_pubkey_hex, label (each length-prefixed), issued_at (u64 LE). Signed by the device's subkey; signer_cert (the subkey_cert vector, signed by the master) travels beside it and is not part of the signing bytes.",
       "inputs": {
-        "alice_seed": "@master_seed",
-        "bob_seed": "@subkey_seed",
-        "conversation_id": "conv-dm-v1",
-        "nonce": "@dm_v1_nonce",
-        "plaintext": "{\"content\":\"hello v1\"}"
+        "device_id": "@device_id_a",
+        "dh_pubkey": "@device_pub_a",
+        "issued_at": 1700000100,
+        "label": "laptop",
+        "master_pubkey": "@master_pub",
+        "signer_cert": "subkey_cert",
+        "signer_pubkey": "@subkey_pub",
+        "signer_seed": "@subkey_seed"
       },
-      "key": "3a33dc463278816b87bdf6cc3adfa65faba3f35f7959c369b0d492f97522dfa6",
-      "ciphertext": "34cf2582effa166ebdfe5fdb52b4bc64a55d11079c94af32232dfa5ca113bb6403b7ef71213c"
+      "signature": "c2500e761c560cf6dbfc27e732e8790d7663ab14f648c454d10f14b4096ee92340bd51f4ecbad6946b80933b5d1a014e4f846fec0a3af0fbb9a657d76c32ac0c",
+      "signing_bytes": "776176766f6e2f6465766963652d64682d6b65792f763100400000003739623535363265386665363534663934303738623131326538613938626137393031663835336165363935626564376530653339313062616430343936363420000000303031313232333334343535363637373838393961616262636364646565666640000000653766313632613130626563353539616665613139356534646365383462363935363864356432636230393633656234343663303638356532623137663266304000000064383965336261643739343337646265643966383433343138333034663436306666303563376665383166653461393537376138303463623933363766663636060000006c6170746f7064f1536500000000"
     },
-    "dr_session": {
-      "description": "1:1 double ratchet (dm-ciphertext/v2). Alice initiates: rk0 = HKDF(X25519(alice, bob static), salt conv, info wavvon/dr-init/v2); (rk, cks) = KDF_RK(rk0, X25519(alice_eph, bob static)). Message 0 uses (message_key, next_cks) = KDF_CK(cks), nonce = derive_nonce(message_key), AES-256-GCM. Bob initialises from alice_eph_pub: (rk1, ckr) = KDF_RK(rk0, X25519(bob static, alice_eph_pub)), then (bob_rk, bob_cks) = KDF_RK(rk1, X25519(bob_eph, alice_eph_pub)); bob_ckr equals alice_cks. Bob's reply is message 0 of bob_cks. Alice, on the reply's new ratchet key, steps (reply_step_rk, reply_step_ckr) = KDF_RK(alice_rk, X25519(alice_eph, bob_eph_pub)), which equal bob_rk and bob_cks.",
+    "device_idle": {
+      "description": "DeviceIdlePolicy, tag wavvon/device-idle/v1: master_pubkey, device_id (length-prefixed), max_idle_days (u32 LE, 0 = never), sequence (u64 LE), issued_at (u64 LE). Signed by the master (signature) or by the device's own subkey (signature_by_device).",
       "inputs": {
-        "alice_seed": "@master_seed",
-        "bob_seed": "@subkey_seed",
-        "conversation_id": "conv-dr-vector",
-        "alice_eph_secret": "@dr_alice_eph_secret",
-        "bob_eph_secret": "@dr_bob_eph_secret",
-        "plaintext": "{\"content\":\"hello dr\"}",
-        "reply_plaintext": "{\"content\":\"reply dr\"}"
+        "device_id": "@device_id_a",
+        "device_signer_seed": "@subkey_seed",
+        "issued_at": 1700000300,
+        "master_pubkey": "@master_pub",
+        "max_idle_days": 90,
+        "sequence": 3,
+        "signer_seed": "@master_seed"
       },
-      "rk0": "d713c37a816c36c0a0318825c3bec38ec41bf55dc76a15630b50b1c994120e6f",
+      "signature": "079291b57f923baf9a180769636a7a627a98a1c226a5c20fe34e45c31513c549fe5626cf5e5348e2c16acfe05488d960efef3d3a413b0b7a0035dc989f87a608",
+      "signature_by_device": "74226c47f060b6fe46356eb6c8f1b48266745b996cfdac31a027f7bfa87517006efaefcf95f7cba4f5ad2446a6140d522b8a5ee75670357f22681d60a888d50b",
+      "signing_bytes": "776176766f6e2f6465766963652d69646c652f76310040000000373962353536326538666536353466393430373862313132653861393862613739303166383533616536393562656437653065333931306261643034393636342000000030303131323233333434353536363737383839396161626263636464656566665a00000003000000000000002cf2536500000000"
+    },
+    "device_retire": {
+      "description": "DeviceKeyRetirement, tag wavvon/device-retire/v1: master_pubkey, device_id (length-prefixed), retired_at (u64 LE). The same bytes are signed by the master (signature) or by the retired device's own subkey (signature_by_device); the verifier takes the device's record to know which key that is.",
+      "inputs": {
+        "device_id": "@device_id_a",
+        "device_signer_seed": "@subkey_seed",
+        "master_pubkey": "@master_pub",
+        "retired_at": 1700000200,
+        "signer_seed": "@master_seed"
+      },
+      "signature": "793190d6e1bb3ac5bb48bcaa38bde98f9a4888ef55460ae2c08646811cc71564393d60b2a1849b92f6da8eebaf48c2d5a2310c2920e917a534d3e01d9f18420b",
+      "signature_by_device": "f90a48d21e5a734e51c6de16baf574fbaf4fe8cb443e5fe3c9a85e75be38217ac22c4ae1a81f6803c3178a4feb99ecb29081ffcfd802d8f0368f0f6dbd3ba800",
+      "signing_bytes": "776176766f6e2f6465766963652d7265746972652f7631004000000037396235353632653866653635346639343037386231313265386139386261373930316638353361653639356265643765306533393130626164303439363634200000003030313132323333343435353636373738383939616162626363646465656666c8f1536500000000"
+    },
+    "dm_envelope_v3": {
+      "body_ciphertext": "0381a5a27ed53f7c55e8c4219096ab338872a7dc63e5f1d6881c80607a513beb17897514e32452c1d82a3327a4c4d132025f1787e5a85a",
+      "description": "DM envelope v3, tag wavvon/dm-ciphertext/v3: lp(conv_id), lp(message_id), lp(sender_device_id), lp(body_nonce_hex), lp(body_ct_hex), u32 slot_count, then each slot sorted by device_id (byte order of the hex string): lp(device_id), lp(dh_pubkey_hex), u32 message_index, u32 prev_count, lp(key_ct_hex); lp is a u32 LE length then the UTF-8 bytes, and byte strings are length-prefixed in their lowercase hex form. body_ct = AES-256-GCM(message_key, body_nonce, plaintext) with AAD = conv_id UTF-8 bytes followed by message_id UTF-8 bytes. Each slot's key_ct = AES-256-GCM(mk, derive_nonce(mk), message_key) with mk the ratchet message key. The slots are listed unsorted on purpose. Signed by the sending device's subkey.",
+      "inputs": {
+        "body_nonce": "@dm_body_nonce",
+        "conversation_id": "conv-v3-vector",
+        "message_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+        "message_key": "@dm_message_key",
+        "plaintext": "{\"content\":\"hello v3\",\"attachments\":[]}",
+        "sender_device_id": "@device_id_c",
+        "signer_seed": "@subkey_seed",
+        "slots": [
+          {
+            "device_id": "ffeeddccbbaa99887766554433221100",
+            "dh_pubkey": "34e42d4af5ef94a07a3a84201b889d4cd1a743cb27b11b6a10438a8feb8e5847",
+            "message_index": 0,
+            "message_key": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+            "prev_count": 0
+          },
+          {
+            "device_id": "00112233445566778899aabbccddeeff",
+            "dh_pubkey": "d89e3bad79437dbed9f843418304f460ff05c7fe81fe4a9577a804cb9367ff66",
+            "message_index": 2,
+            "message_key": "b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
+            "prev_count": 1
+          }
+        ]
+      },
+      "signature": "5d3ea24f75ac473e03fec6581d5d5feeace7f09041f41164070b71d41f1e0e507c8cacb7ffbdc8b67dd98b38b4530b0ca29862764574116568cd8626bb514b0c",
+      "signing_bytes": "776176766f6e2f646d2d636970686572746578742f7633000e000000636f6e762d76332d766563746f722400000037633965363637392d373432352d343064652d393434622d653037666331663930616537200000003066316532643363346235613639373838373936613562346333643265316630180000003730373137323733373437353736373737383739376137626e00000030333831613561323765643533663763353565386334323139303936616233333838373261376463363365356631643638383163383036303761353133626562313738393735313465333234353263316438326133333237613463346431333230323566313738376535613835610200000020000000303031313232333334343535363637373838393961616262636364646565666640000000643839653362616437393433376462656439663834333431383330346634363066663035633766653831666534613935373761383034636239333637666636360200000001000000600000003435303331623539656233376438343961336664316638383063336336343436656633373735343537653464666239356635356265623738363536646338326337323435636262666535393865363763346366333537613231633664383332622000000066666565646463636262616139393838373736363535343433333232313130304000000033346534326434616635656639346130376133613834323031623838396434636431613734336362323762313162366131303433386138666562386535383437000000000000000060000000653637636632363133386661623938623630633934363866653830663565646164633536363338333936306135663236366636656230623936623464316238613438383931393665306230333038306337666530396265376437383366623966",
+      "slot_key_ciphertexts": [
+        "e67cf26138fab98b60c9468fe80f5edadc566383960a5f266f6eb0b96b4d1b8a4889196e0b03080c7fe09be7d783fb9f",
+        "45031b59eb37d849a3fd1f880c3c6446ef3775457e4dfb95f55beb78656dc82c7245cbbfe598e67c4cf357a21c6d832b"
+      ]
+    },
+    "dr_session_v3": {
+      "alice_cks": "cc91d7d29076f1e2ed643954cd811af15b853879485ffff93c6dfe3b28cfa617",
       "alice_eph_pub": "675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f",
-      "alice_rk": "cacd0a073342ab8df7752ba4a9a9a22aa58970f56a9d4c300500faff2cfca15d",
-      "alice_cks": "5f0deebf1c43aca3fd43856973d30587f003c28df8989210465f0fe9fed9be7a",
-      "message_key": "43a5a026f2e9f5577bee708d73bca01ae0bb8ce5942437e65a7322d0c75c2efa",
-      "nonce": "caef665d51eab6fc083c195e",
-      "next_cks": "9a56c471c8934f94554d4e94cfb79e406d8d448a55440509f90702e505812a80",
-      "ciphertext": "7bef06715d3c574372e50a61426cb3927a2dbf99058a871ec531dade854ddfbad516c7a4c0f3",
-      "bob_rk": "5e04d0f8ac09fbd100d84d4021b5d5241670b1fd77f70fc5f0978a5cc72df80b",
-      "bob_ckr": "5f0deebf1c43aca3fd43856973d30587f003c28df8989210465f0fe9fed9be7a",
-      "bob_cks": "d829c77d6e9203e664982636beec769291cfc52039551453dd5247f931dd0633",
+      "alice_rk": "79c11bb1b1fb5b77439e15b0751d5333222aab1ff55ff22336d56fd8e6aa24f2",
+      "bob_ckr": "cc91d7d29076f1e2ed643954cd811af15b853879485ffff93c6dfe3b28cfa617",
+      "bob_cks": "318b47cf79bc0e949e4d066033161c29762e4f32bdf796cd001498c9e7740e7b",
       "bob_eph_pub": "79a631eede1bf9c98f12032cdeadd0e7a079398fc786b88cc846ec89af85a51a",
-      "reply_message_key": "e70f3c900db45b6baec50fa55a2b7dc9c66f55c0c223f3c13d402c4b3c05bf39",
-      "reply_ciphertext": "02b4235397984593ad16c180c01453b9454d189d5a379ba49105fb7b22821c9ed86aae559f68",
-      "reply_step_rk": "5e04d0f8ac09fbd100d84d4021b5d5241670b1fd77f70fc5f0978a5cc72df80b",
-      "reply_step_ckr": "d829c77d6e9203e664982636beec769291cfc52039551453dd5247f931dd0633"
+      "bob_rk": "cffafaaf785adc906f41d9d29aa65541ee784a1c9b171e506ff2d37c815bf543",
+      "ciphertext": "b91711b12d5aba550fdccc2807c6b5f41544680552530d758a6777b77c4ba3bb98770324f273ab",
+      "description": "Pairwise double ratchet between two DEVICE DM keys (dm-ciphertext/v3). Identical to the v2 construction except the statics are the devices' random X25519 keys (raw 32-byte scalars) and the init info is wavvon/dr-init/v3. Alice initiates: rk0 = HKDF(X25519(alice device, bob device pub), salt conv, info wavvon/dr-init/v3); (rk, cks) = KDF_RK(rk0, X25519(alice_eph, bob device pub)). Message 0 uses (message_key, next_cks) = KDF_CK(cks), nonce = derive_nonce(message_key), AES-256-GCM. Bob initialises from alice_eph_pub: (rk1, ckr) = KDF_RK(rk0, X25519(bob device, alice_eph_pub)), then (bob_rk, bob_cks) = KDF_RK(rk1, X25519(bob_eph, alice_eph_pub)). Bob's reply is message 0 of bob_cks; Alice steps (reply_step_rk, reply_step_ckr) = KDF_RK(alice_rk, X25519(alice_eph, bob_eph_pub)).",
+      "inputs": {
+        "alice_device_secret": "@device_secret_a",
+        "alice_eph_secret": "@dr_alice_eph_secret",
+        "bob_device_secret": "@device_secret_b",
+        "bob_eph_secret": "@dr_bob_eph_secret",
+        "conversation_id": "conv-dr-v3-vector",
+        "plaintext": "{\"content\":\"hello dr3\"}",
+        "reply_plaintext": "{\"content\":\"reply dr3\"}"
+      },
+      "message_key": "a1102b24b6d503d6a6aa782acec27bfa3774302d0813e6e5b780fb88d3fc2d29",
+      "next_cks": "35c45494a693c02d4fe3c9ecce76370b23e4697c2f691c281e6dc10cfadd196c",
+      "nonce": "4c54ba85e435030c5a73d06f",
+      "reply_ciphertext": "8c78b3809a6dee167db2123c29bd620892f48750a63d7bc1a82812ffff269b7b951f06f3de1240",
+      "reply_message_key": "af64138609cbe1c9b1b2ad03dfdb3c5cb34478ce80a47e3e57c2dba561ec1106",
+      "reply_step_ckr": "318b47cf79bc0e949e4d066033161c29762e4f32bdf796cd001498c9e7740e7b",
+      "reply_step_rk": "cffafaaf785adc906f41d9d29aa65541ee784a1c9b171e506ff2d37c815bf543",
+      "rk0": "1f161002a4a0d24eddb36c3fb0b72529b5e97b4998684bb327021c0399290f4e"
+    },
+    "history_wrap": {
+      "description": "History transfer at pairing: the confirming device ECIES-wraps the history key H for the claiming subkey exactly like wrapped_blob_key_hex (wrapped_history_key_hex) and publishes the lowercase hex SHA-256 of the uploaded ciphertext bundle as history_sha256.",
+      "history_sha256": "afa0f09073c1a6b4de91e142871798dfb87af6c7ba08fe59cc51e1bfc38fe114",
+      "inputs": {
+        "bundle_ciphertext": "@history_bundle",
+        "eph_secret": "@ecies_eph_secret",
+        "history_key": "@history_key",
+        "nonce": "@ecies_nonce",
+        "recipient_pubkey": "@subkey_pub"
+      },
+      "wrapped_history_key_hex": "605a725d2a4adfeeb1a29e17edd621c1b7593ee8cdbc44ac6c4ab6e2f805d23cc0c1c2c3c4c5c6c7c8c9cacb81c9163512b07cd8e1874c41845ec20918daecd0cb86c1ef998655e58f58733065b814d7aea28a79ff116c422e72e27d"
+    },
+    "voice_key_wrap_v2": {
+      "ciphertext": "273e6d1e83933ccb3ea2f2bd34bf8256d3d71f77d4eaff37925e69f9d93a79b8ee2a29f84f112683ca594109d83ee02bac09b8dc86de5ecd",
+      "description": "Voice E2E key wrap to a device: wrap_key = HKDF-SHA256(X25519(sender device secret, recipient device pub), salt = channel_id UTF-8, info wavvon/voice-key/v2); ciphertext = AES-256-GCM(wrap_key, wrap_nonce, sender_key[32] || nonce_salt[4] || key_id u32 BE).",
+      "inputs": {
+        "channel_id": "chan-vector-2",
+        "key_id": 99,
+        "nonce_salt": "@voice_nonce_salt",
+        "recipient_device_secret": "@device_secret_b",
+        "sender_device_secret": "@device_secret_a",
+        "sender_key": "@voice_sender_key",
+        "wrap_nonce": "@voice_wrap_nonce"
+      }
     }
   }
 }

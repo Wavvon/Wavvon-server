@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 49;
+pub const SCHEMA_VERSION: i32 = 50;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1061,6 +1061,17 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             )
             .execute(&mut *conn)
             .await?;
+        }
+        50 => {
+            // Multi-device DMs: the canonical DH scalar is no longer handed to
+            // a paired device; pairing carries a history key instead.
+            for sql in [
+                "ALTER TABLE pairing_offers DROP COLUMN IF EXISTS wrapped_dh_seed_hex",
+                "ALTER TABLE pairing_offers ADD COLUMN IF NOT EXISTS wrapped_history_key_hex TEXT",
+                "ALTER TABLE pairing_offers ADD COLUMN IF NOT EXISTS history_sha256 TEXT",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
         }
         _ => unreachable!("no schema step {version}"),
     }
@@ -2323,8 +2334,7 @@ async fn baseline(pool: &PgPool) -> Result<()> {
             cert_json       TEXT,
             wrapped_key_hex TEXT,
             created_at      BIGINT NOT NULL,
-            updated_at      BIGINT NOT NULL,
-            wrapped_dh_seed_hex TEXT -- ECIES-wrapped canonical DH scalar (Mechanism A)
+            updated_at      BIGINT NOT NULL
         )",
     )
     .execute(pool)
