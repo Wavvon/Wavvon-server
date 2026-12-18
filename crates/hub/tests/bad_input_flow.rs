@@ -191,3 +191,68 @@ async fn talk_power_and_role_input_is_checked() {
             .assert_status(StatusCode::BAD_REQUEST);
     }
 }
+
+#[tokio::test]
+async fn alliance_name_is_checked() {
+    let (server, token) = common::setup_with_owner().await;
+    for name in ["", "  ", &"x".repeat(5000)] {
+        server
+            .post("/alliances")
+            .authorization_bearer(&token)
+            .json(&json!({ "name": name }))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+    }
+    server
+        .post("/alliances")
+        .authorization_bearer(&token)
+        .json(&json!({ "name": "Friends" }))
+        .await
+        .assert_status(StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn outgoing_webhook_name_and_event_types_are_checked() {
+    let (server, token) = common::setup_with_owner().await;
+    server
+        .post("/admin/outgoing-webhooks")
+        .authorization_bearer(&token)
+        .json(&json!({ "url": "https://example.com/hook", "display_name": "x".repeat(500) }))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    let created: Value = server
+        .post("/admin/outgoing-webhooks")
+        .authorization_bearer(&token)
+        .json(&json!({ "url": "https://example.com/hook", "display_name": "ok" }))
+        .await
+        .json();
+    let id = created["id"].as_str().unwrap();
+    let path = format!("/admin/outgoing-webhooks/{id}/subscriptions");
+    server
+        .put(&path)
+        .authorization_bearer(&token)
+        .json(&json!({ "subscriptions": [{ "event": "bogus.event" }] }))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    server
+        .put(&path)
+        .authorization_bearer(&token)
+        .json(&json!({ "subscriptions": [{ "event": "member.joined" }] }))
+        .await
+        .assert_status_ok();
+}
+
+#[tokio::test]
+async fn a_refused_patch_me_changes_nothing() {
+    let (server, token) = common::setup_with_owner().await;
+    let before: Value = server.get("/me").authorization_bearer(&token).await.json();
+    server
+        .patch("/me")
+        .authorization_bearer(&token)
+        .json(&json!({ "display_name": "Zed", "bio": "b".repeat(5000) }))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    let after: Value = server.get("/me").authorization_bearer(&token).await.json();
+    assert_eq!(before["display_name"], after["display_name"]);
+    assert_ne!(after["display_name"], "Zed");
+}

@@ -19,13 +19,14 @@ pub async fn create_alliance(
 ) -> Result<(StatusCode, Json<AllianceResponse>), (StatusCode, String)> {
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(ALLIANCES_MANAGE)?;
+    let name = crate::routes::input::clean_name(&req.name, "Alliance name")?;
 
     let id = Uuid::new_v4().to_string();
     let now = crate::auth::handlers::unix_timestamp();
 
     sqlx::query("INSERT INTO alliances (id, name, created_by, created_at) VALUES ($1, $2, $3, $4)")
         .bind(&id)
-        .bind(&req.name)
+        .bind(&name)
         .bind(&user.public_key)
         .bind(now)
         .execute(&state.db)
@@ -47,13 +48,13 @@ pub async fn create_alliance(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    tracing::info!("Created alliance '{}'", req.name);
+    tracing::info!("Created alliance '{name}'");
 
     Ok((
         StatusCode::CREATED,
         Json(AllianceResponse {
             id,
-            name: req.name,
+            name,
             created_by: user.public_key,
             created_at: now,
             member_hub_names: Vec::new(),
