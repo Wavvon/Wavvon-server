@@ -590,12 +590,22 @@ pub async fn local_list(
 pub async fn get_device_keys(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(master): Path<String>,
+    Path(key): Path<String>,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<DeviceKeysResponse>, (StatusCode, String)> {
-    if master_is_known_here(&state.db, &master).await? {
-        let owner = is_owner_session(&state, &headers, &master).await;
-        return Ok(Json(local_list(&state, &master, owner).await?));
+    // A conversation names a peer by its roster pubkey, which for an account
+    // made from a phrase is never its master: the client asks with that key
+    // and the hub answers for the master behind it (multi-device-dms.md §3).
+    let master = if master_is_known_here(&state.db, &key).await? {
+        Some(key.clone())
+    } else {
+        crate::routes::dms::master_of(&state, &key).await
+    };
+    if let Some(master) = &master {
+        if master_is_known_here(&state.db, master).await? {
+            let owner = is_owner_session(&state, &headers, master).await;
+            return Ok(Json(local_list(&state, master, owner).await?));
+        }
     }
     let Some(hub) = q.hub else {
         return Err((
@@ -603,9 +613,13 @@ pub async fn get_device_keys(
             "This hub is not a home hub of that master; pass ?hub=".to_string(),
         ));
     };
-    remote_list(&state, &master, hub.trim_end_matches('/'))
-        .await
-        .map(Json)
+    remote_list(
+        &state,
+        master.as_deref().unwrap_or(&key),
+        hub.trim_end_matches('/'),
+    )
+    .await
+    .map(Json)
 }
 
 /// A hub the caller may point us at: one this hub already talks to, so the
@@ -623,10 +637,10 @@ async fn is_known_hub(state: &AppState, url: &str) -> Result<bool, (StatusCode, 
 
 async fn remote_list(
     state: &AppState,
-    master: &str,
+    key: &str,
     hint: &str,
 ) -> Result<DeviceKeysResponse, (StatusCode, String)> {
-    if let Some((at, cached)) = state.remote_device_keys.read().await.get(master) {
+    if let Some((at, cached)) = state.remote_device_keys.read().await.get(key) {
         if at.elapsed() < REMOTE_CACHE_TTL {
             return Ok(cached.clone());
         }
@@ -634,12 +648,34 @@ async fn remote_list(
     if !is_known_hub(state, hint).await? {
         return Err(bad("hub is not a hub this one knows"));
     }
-    let hubs = crate::routes::dms::fetch_remote_designation(state, hint, master)
-        .await
-        .ok_or((
-            StatusCode::NOT_FOUND,
-            "No designation for that master at that hub".to_string(),
-        ))?;
+    let (master, hubs) = match crate::routes::dms::fetch_remote_designation(state, hint, key).await
+    {
+        Some(hubs) => (key.to_string(), hubs),
+        // `key` may be a roster pubkey: the hinted hub resolves it, and its
+        // records name the master whose designation is then read.
+        None => {
+            let one = fetch_device_keys(state, hint, key).await.ok_or((
+                StatusCode::NOT_FOUND,
+                "No designation for that key at that hub".to_string(),
+            ))?;
+            let master = one
+                .devices
+                .iter()
+                .map(|d| &d.record)
+                .chain(one.detached.iter().map(|d| &d.record))
+                .find(|r| r.verify().is_ok())
+                .map(|r| r.master_pubkey.clone())
+                .ok_or((
+                    StatusCode::NOT_FOUND,
+                    "No device of that key at that hub".to_string(),
+                ))?;
+            let hubs = crate::routes::dms::fetch_remote_designation(state, hint, &master)
+                .await
+                .unwrap_or_else(|| vec![hint.to_string()]);
+            (master, hubs)
+        }
+    };
+    let master = master.as_str();
 
     let mut merged = DeviceKeysResponse::default();
     let mut reached = false;
@@ -656,11 +692,15 @@ async fn remote_list(
             "No home hub of that master could be reached".to_string(),
         ));
     }
+    // A home hub answers for one master; anything else it sent is not ours.
+    merged.devices.retain(|d| d.record.master_pubkey == master);
+    merged.detached.retain(|d| d.record.master_pubkey == master);
+    merged.retirements.retain(|r| r.master_pubkey == master);
     state
         .remote_device_keys
         .write()
         .await
-        .insert(master.to_string(), (Instant::now(), merged.clone()));
+        .insert(key.to_string(), (Instant::now(), merged.clone()));
     Ok(merged)
 }
 

@@ -202,6 +202,28 @@ async fn a_device_publishes_its_record_and_anyone_reads_it() {
 }
 
 #[tokio::test]
+async fn a_roster_pubkey_answers_for_its_master() {
+    let server = common::setup().await;
+    let me = Identity::generate();
+    let (master, _) = join_and_link(&server, &me).await;
+    let laptop = device(&master, same_key(&me), "laptop");
+    let record = laptop.record(&master, T0 + 1);
+    put(&server, &master, &record, None)
+        .await
+        .assert_status_ok();
+
+    // A conversation names the member by its roster key, which is not the master.
+    assert_ne!(me.public_key_hex(), master.public_key_hex());
+    let resp = server
+        .get(&format!("/identity/{}/device-keys", me.public_key_hex()))
+        .await;
+    resp.assert_status_ok();
+    let got: DeviceKeysResponse = resp.json();
+    assert_eq!(got.devices.len(), 1);
+    assert_eq!(got.devices[0].record, record);
+}
+
+#[tokio::test]
 async fn a_record_is_refused_when_its_chain_or_target_is_wrong() {
     let server = common::setup().await;
     let me = Identity::generate();
@@ -803,6 +825,22 @@ async fn a_remote_masters_devices_are_read_from_its_home_hubs() {
     let got: DeviceKeysResponse = client.get(&url).send().await.unwrap().json().await.unwrap();
     assert_eq!(got.devices.len(), 1);
     assert_eq!(got.devices[0].record, laptop.record(&master, T0));
+
+    // Asked by the roster key a conversation names, through the same hint.
+    let by_roster = format!(
+        "{hub_b}/identity/{}/device-keys?hub={hub_a}",
+        me.public_key_hex()
+    );
+    let got: DeviceKeysResponse = client
+        .get(&by_roster)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got.devices.len(), 1);
+    assert_eq!(got.devices[0].record.master_pubkey, master.public_key_hex());
 
     // Cached for ten minutes: it survives the source going away.
     sqlx::query("DELETE FROM device_keys")
