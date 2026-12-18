@@ -509,3 +509,38 @@ async fn a_member_who_left_meets_the_floor_again() {
     set_floor(&server, &owner_token, 8, true).await;
     assert_eq!(auth_verify_raw(&server, &member).await["scope"], "lobby");
 }
+
+#[tokio::test]
+async fn lobby_status_follows_the_session_when_the_floor_drops() {
+    let server = common::setup().await;
+    let owner = Identity::generate();
+    let owner_token = common::authenticate(&server, &owner).await;
+    set_floor(&server, &owner_token, 8, true).await;
+
+    let newcomer = Identity::generate();
+    let body = auth_verify_raw(&server, &newcomer).await;
+    assert_eq!(body["scope"], "lobby");
+    let token = body["token"].as_str().unwrap().to_string();
+
+    let status: Value = server
+        .get("/lobby/status")
+        .authorization_bearer(&token)
+        .await
+        .json();
+    assert_eq!(status["status"], "lobby");
+
+    set_floor(&server, &owner_token, 0, true).await;
+
+    // Never "member" while the session is still confined: asking releases it.
+    let status: Value = server
+        .get("/lobby/status")
+        .authorization_bearer(&token)
+        .await
+        .json();
+    assert_eq!(status["status"], "member");
+    server
+        .get("/channels")
+        .authorization_bearer(&token)
+        .await
+        .assert_status_ok();
+}
