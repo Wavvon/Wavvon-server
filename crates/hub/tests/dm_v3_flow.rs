@@ -45,6 +45,7 @@ fn envelope(conv: &str, sender: &Identity, sender_device: &str, slots: &[&str]) 
 struct Pair {
     server: common::TestHarness,
     alice: Identity,
+    bob: Identity,
     alice_token: String,
     bob_token: String,
     alice_laptop: Device,
@@ -82,6 +83,7 @@ async fn pair() -> Pair {
     Pair {
         server,
         alice,
+        bob,
         alice_token,
         bob_token,
         alice_laptop,
@@ -98,6 +100,33 @@ impl Pair {
             .authorization_bearer(&self.alice_token)
             .json(&json!({ "encrypted_envelope": env }))
             .await
+    }
+
+    async fn send_leaving_out(
+        &self,
+        env: &Value,
+        left_out: &[&str],
+    ) -> wavvon_test_server::TestResponse {
+        self.server
+            .post(&format!("/conversations/{}/messages", self.conv))
+            .authorization_bearer(&self.alice_token)
+            .json(&json!({ "encrypted_envelope": env, "left_out_devices": left_out }))
+            .await
+    }
+
+    /// A second device of Bob's, published here.
+    async fn bob_laptop(&self) -> Device {
+        let master = self.bob.master().unwrap();
+        let laptop = device(&master, same_key(&self.bob), "laptop");
+        put(
+            &self.server,
+            &master,
+            &laptop.record(&master, crate::device_keys_flow::T0),
+            None,
+        )
+        .await
+        .assert_status_ok();
+        laptop
     }
 }
 
@@ -194,6 +223,94 @@ async fn a_missing_slot_is_a_409_carrying_the_current_lists() {
         .assert_status(StatusCode::CONFLICT);
 
     // Nothing was stored by either refusal.
+    let rows: Value = p
+        .server
+        .get(&format!("/conversations/{}/messages", p.conv))
+        .authorization_bearer(&p.bob_token)
+        .await
+        .json();
+    assert!(rows.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_blocked_device_left_out_does_not_stop_the_send_to_the_others() {
+    // Wavvon-server#656: one of Bob's two devices is blocked, so Alice seals
+    // for the other and names the blocked one as left out.
+    let p = pair().await;
+    let blocked = p.bob_laptop().await;
+    let env = envelope(
+        &p.conv,
+        &p.alice,
+        &p.alice_laptop.device_id,
+        &[&p.alice_phone.device_id, &p.bob_phone.device_id],
+    );
+    p.send_leaving_out(&env, &[&blocked.device_id])
+        .await
+        .assert_status(StatusCode::CREATED);
+
+    // The message reaches Bob with a slot for the device that is not blocked.
+    let rows: Value = p
+        .server
+        .get(&format!("/conversations/{}/messages", p.conv))
+        .authorization_bearer(&p.bob_token)
+        .await
+        .json();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], env["message_id"]);
+    let slots: Vec<&str> = rows[0]["encrypted_envelope"]["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["device_id"].as_str().unwrap())
+        .collect();
+    assert!(slots.contains(&p.bob_phone.device_id.as_str()));
+    assert!(!slots.contains(&blocked.device_id.as_str()));
+}
+
+#[tokio::test]
+async fn a_live_device_neither_slotted_nor_left_out_is_still_a_409() {
+    let p = pair().await;
+    let blocked = p.bob_laptop().await;
+    // Bob's phone has no slot and is not listed.
+    let env = envelope(
+        &p.conv,
+        &p.alice,
+        &p.alice_laptop.device_id,
+        &[&p.alice_phone.device_id],
+    );
+    let resp = p.send_leaving_out(&env, &[&blocked.device_id]).await;
+    resp.assert_status(StatusCode::CONFLICT);
+    let body: Value = serde_json::from_str(&resp.text()).unwrap();
+    assert_eq!(body["error"], "devices_changed");
+}
+
+#[tokio::test]
+async fn a_bad_left_out_list_is_a_400() {
+    let p = pair().await;
+    let blocked = p.bob_laptop().await;
+    let env = || {
+        envelope(
+            &p.conv,
+            &p.alice,
+            &p.alice_laptop.device_id,
+            &[&p.alice_phone.device_id, &p.bob_phone.device_id],
+        )
+    };
+    let unknown = generate_device_id();
+    let cases: Vec<Vec<&str>> = vec![
+        // Not a live device of either member, and the hub knows both lists.
+        vec![&blocked.device_id, &unknown],
+        vec!["not-a-device-id"],
+        vec![&blocked.device_id, &blocked.device_id],
+        // A device cannot be both slotted and left out.
+        vec![&p.bob_phone.device_id],
+    ];
+    for left_out in cases {
+        p.send_leaving_out(&env(), &left_out)
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+    }
     let rows: Value = p
         .server
         .get(&format!("/conversations/{}/messages", p.conv))

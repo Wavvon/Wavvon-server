@@ -10,7 +10,7 @@ use crate::auth::middleware::AuthUser;
 
 /// Largest number of slots an envelope may carry. There is no device limit
 /// (the user's direction); this only keeps one request from being unbounded.
-const MAX_SLOTS: usize = 8192;
+pub(super) const MAX_SLOTS: usize = 8192;
 
 fn is_lower_hex(s: &str, bytes: usize) -> bool {
     s.len() == bytes * 2
