@@ -1058,9 +1058,10 @@ pub async fn list_members(
         Option<String>,
         Option<String>,
         Option<String>,
+        i64,
     )> = sqlx::query_as(
         "SELECT ur.user_public_key, r.id, r.name, r.priority, r.display_separately, r.mentionable, r.created_at,
-                r.color, r.icon, r.category_id
+                r.color, r.icon, r.category_id, r.talk_power
          FROM member_roles ur
          INNER JOIN roles r ON r.id = ur.role_id
          WHERE ur.user_public_key = ANY($1)
@@ -1106,6 +1107,7 @@ pub async fn list_members(
         color,
         icon,
         category_id,
+        talk_power,
     ) in user_role_rows
     {
         let permissions = perms_by_role.get(&role_id).cloned().unwrap_or_default();
@@ -1123,6 +1125,7 @@ pub async fn list_members(
                 color,
                 icon,
                 category_id,
+                talk_power,
             });
     }
 
