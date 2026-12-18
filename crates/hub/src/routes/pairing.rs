@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
+use axum::response::IntoResponse;
 use axum::Json;
 use sqlx::Row;
 use wavvon_identity::{PairingClaim, PairingComplete, PairingOffer, PairingStatus, SubkeyCert};
@@ -12,9 +14,22 @@ use crate::state::AppState;
 
 const MAX_OFFER_LIFETIME_SECS: u64 = 300;
 
+/// Largest history bundle the hub keeps for a pairing: the ciphertext of the
+/// confirming device's local messages, attachments included
+/// (multi-device-dms-plan.md §1).
+pub const HISTORY_BODY_LIMIT: usize = 100 * 1024 * 1024;
+
+/// How long a bundle outlives its offer, so a slow download still finds it.
+const HISTORY_GRACE_SECS: i64 = 3600;
+
 async fn prune_expired(pool: &sqlx::PgPool) {
+    let now = unix_timestamp();
     let _ = sqlx::query("DELETE FROM pairing_offers WHERE expires_at < $1")
-        .bind(unix_timestamp())
+        .bind(now)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM pairing_history WHERE expires_at < $1")
+        .bind(now)
         .execute(pool)
         .await;
 }
@@ -273,4 +288,72 @@ pub async fn get_status(
     };
 
     Ok(Json(status))
+}
+
+/// The confirming device uploads the history bundle it encrypted under a fresh
+/// key H, after the new device has claimed the offer. The hub holds opaque
+/// ciphertext for at most an hour past the offer's expiry and never the key:
+/// H travels in `PairingComplete.wrapped_history_key_hex`. The token is the
+/// unguessable secret, as for the status route.
+pub async fn post_history(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+    body: Bytes,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if body.is_empty() {
+        return Err(bad("empty history bundle"));
+    }
+    prune_expired(&state.db).await;
+    let row = sqlx::query("SELECT state, expires_at FROM pairing_offers WHERE pairing_token = $1")
+        .bind(&token)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(db_err)?
+        .ok_or((StatusCode::NOT_FOUND, "Unknown token".to_string()))?;
+    let state_str: String = row.get("state");
+    if state_str != "claimed" && state_str != "complete" {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("Offer not claimed yet (current: '{state_str}')"),
+        ));
+    }
+    let expires_at: i64 = row.get("expires_at");
+    let inserted = sqlx::query(
+        "INSERT INTO pairing_history (pairing_token, data, sha256, expires_at)
+         VALUES ($1, $2, $3, $4) ON CONFLICT (pairing_token) DO NOTHING",
+    )
+    .bind(&token)
+    .bind(body.as_ref())
+    .bind(wavvon_identity::history_sha256_hex(&body))
+    .bind(expires_at + HISTORY_GRACE_SECS)
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?
+    .rows_affected();
+    if inserted == 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            "A history bundle was already uploaded".to_string(),
+        ));
+    }
+    Ok(StatusCode::OK)
+}
+
+/// The new device downloads the bundle once; it is deleted as it is read.
+pub async fn get_history(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    prune_expired(&state.db).await;
+    let data: Option<Vec<u8>> =
+        sqlx::query_scalar("DELETE FROM pairing_history WHERE pairing_token = $1 RETURNING data")
+            .bind(&token)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(db_err)?;
+    let data = data.ok_or((
+        StatusCode::NOT_FOUND,
+        "No history for that token".to_string(),
+    ))?;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], data))
 }

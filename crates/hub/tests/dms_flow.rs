@@ -1437,9 +1437,7 @@ async fn unreadable_outbox_row_bounces_without_stalling_the_queue() {
         "the unreadable row should be bounced, not delivered hollow"
     );
     assert!(
-        last_error
-            .unwrap_or_default()
-            .contains("EncryptedDmEnvelope"),
+        last_error.unwrap_or_default().contains("DmEnvelopeV3"),
         "the bounce should say what could not be read"
     );
 
@@ -1769,11 +1767,14 @@ async fn encrypted_dm_refuses_attachments_outside_the_ciphertext() {
 
     // Refused before the signature is looked at, so any envelope will do.
     let envelope = json!({
-        "sender_pubkey": alice.public_key_hex(),
+        "v": 3,
         "conv_id": conv.id,
-        "ciphertext_hex": "00",
-        "nonce_hex": "00".repeat(12),
-        "dh_pubkey_hex": "aa".repeat(32),
+        "message_id": uuid::Uuid::new_v4().to_string(),
+        "sender_pubkey": alice.public_key_hex(),
+        "sender_device_id": "22".repeat(16),
+        "body_nonce_hex": "00".repeat(12),
+        "body_ct_hex": "00".repeat(20),
+        "slots": [],
         "signature_hex": "00".repeat(64),
     });
     let resp = server

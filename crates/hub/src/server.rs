@@ -884,6 +884,12 @@ pub fn create_router_full(
             "/federation/device-seen/{master}",
             get(routes::device_keys::get_device_seen),
         )
+        .route(
+            "/identity/pairing/history/{token}",
+            post(routes::pairing::post_history)
+                .get(routes::pairing::get_history)
+                .layer(DefaultBodyLimit::max(routes::pairing::HISTORY_BODY_LIMIT)),
+        )
         .route("/identity/pairing/offer", post(routes::pairing::post_offer))
         .route("/identity/pairing/claim", post(routes::pairing::post_claim))
         .route(

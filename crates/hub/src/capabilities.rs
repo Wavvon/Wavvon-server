@@ -145,6 +145,14 @@ pub const CAPABILITIES: &[&str] = &[
     // pack managers. Gated so a client offers the edit only where re-creating,
     // which would change the id, is not the hub's only answer.
     "content.edit",
+    // Every linked device reads and writes every DM (multi-device-dms.md):
+    // device DM keys under `/identity/{pubkey}/device-keys`, the v3 envelope
+    // (one body, one wrap of its key per device) on send and on federation,
+    // 409 `devices_changed` with the current lists, the sender's own home
+    // hubs mirrored, `dm_devices_changed` over the socket and the history
+    // bundle route at pairing. A client sends v3 only where this is advertised
+    // and the peer has at least one device record; v1 and v2 are gone.
+    "dms.devices",
     // A plaintext DM may carry `plaintext_signer_cert`, so a paired device can
     // sign it with its subkey. Gated because an older hub verifies the
     // signature against the canonical key alone and refuses the send.

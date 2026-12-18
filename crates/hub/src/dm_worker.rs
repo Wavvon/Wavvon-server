@@ -163,7 +163,7 @@ async fn load_envelope(
     state: &AppState,
     message_id: &str,
 ) -> Result<Option<FederatedDmRequest>, LoadEnvelopeError> {
-    use crate::routes::dm_models::EncryptedDmEnvelope;
+    use wavvon_identity::DmEnvelopeV3;
 
     #[allow(clippy::type_complexity)]
     let Some(msg): Option<(
@@ -225,12 +225,13 @@ async fn load_envelope(
         })
     };
 
-    let encrypted_envelope = match envelope_json(is_encrypted, "is_encrypted")? {
-        Some(s) => Some(serde_json::from_str::<EncryptedDmEnvelope>(s).map_err(|e| {
-            LoadEnvelopeError::Unreadable(format!("unparsable EncryptedDmEnvelope: {e}"))
-        })?),
-        None => None,
-    };
+    let encrypted_envelope =
+        match envelope_json(is_encrypted, "is_encrypted")? {
+            Some(s) => Some(serde_json::from_str::<DmEnvelopeV3>(s).map_err(|e| {
+                LoadEnvelopeError::Unreadable(format!("unparsable DmEnvelopeV3: {e}"))
+            })?),
+            None => None,
+        };
 
     // Re-derive the top-level signer_cert from the stored envelope so a
     // retried delivery carries the same cert-chained attribution proof the

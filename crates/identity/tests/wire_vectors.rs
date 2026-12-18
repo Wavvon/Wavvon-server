@@ -14,16 +14,15 @@ use ed25519_dalek::{Signer, SigningKey, Verifier};
 use serde_json::Value;
 use std::sync::OnceLock;
 use wavvon_identity::{
-    auth_challenge_signing_bytes, bound_auth_challenge_signing_bytes, dm_envelope_signing_bytes,
-    dm_v3_signing_bytes, dr_envelope_signing_bytes, federated_plaintext_dm_signing_bytes,
-    federated_plaintext_dm_v2_signing_bytes, history_sha256_hex, hub_rotation_signing_bytes,
-    outgoing_webhook_signing_key, recovery_attestation_signing_bytes,
-    recovery_request_signing_bytes, unwrap_blob_key, voice_grant_signing_bytes, voice_key_unwrap,
-    voice_key_wrap_with_nonce, voice_packet_open, voice_packet_seal,
-    webhook_delivery_signing_bytes, webhook_hmac_sha256, wrap_blob_key_with, DeviceIdlePolicy,
-    DeviceKeyRecord, DeviceKeyRetirement, DhKeyRecord, DmSlot, HomeHubList, MasterIdentity,
-    PairingClaim, PairingComplete, PairingOffer, PairingStatus, PublicHubEntry, PublicHubProfile,
-    RevocationEntry, SignedPrefsBlob, SubkeyCert,
+    auth_challenge_signing_bytes, bound_auth_challenge_signing_bytes, dm_v3_signing_bytes,
+    federated_plaintext_dm_signing_bytes, federated_plaintext_dm_v2_signing_bytes,
+    history_sha256_hex, hub_rotation_signing_bytes, outgoing_webhook_signing_key,
+    recovery_attestation_signing_bytes, recovery_request_signing_bytes, unwrap_blob_key,
+    voice_grant_signing_bytes, voice_key_unwrap, voice_key_wrap_with_nonce, voice_packet_open,
+    voice_packet_seal, webhook_delivery_signing_bytes, webhook_hmac_sha256, wrap_blob_key_with,
+    DeviceIdlePolicy, DeviceKeyRecord, DeviceKeyRetirement, DhKeyRecord, DmSlot, HomeHubList,
+    MasterIdentity, PairingClaim, PairingComplete, PairingOffer, PairingStatus, PublicHubEntry,
+    PublicHubProfile, RevocationEntry, SignedPrefsBlob, SubkeyCert,
 };
 
 fn doc() -> &'static Value {
@@ -376,31 +375,6 @@ fn ecies_wrap_vector() {
 // ---------------------------------------------------------------------------
 // DMs
 // ---------------------------------------------------------------------------
-
-#[test]
-fn dm_envelope_vector() {
-    let v = vec_("dm_envelope");
-    let sb = dm_envelope_signing_bytes(
-        &s(v, "conversation_id"),
-        &s(v, "ciphertext"),
-        &s(v, "nonce"),
-        &s(v, "sender_dh_pubkey"),
-    );
-    check_signed("dm_envelope", "signature", &sb);
-}
-
-#[test]
-fn dr_envelope_vector() {
-    let v = vec_("dr_envelope");
-    let sb = dr_envelope_signing_bytes(
-        &s(v, "conversation_id"),
-        n(v, "message_index") as u32,
-        n(v, "prev_count") as u32,
-        &s(v, "ciphertext"),
-        &s(v, "dh_pubkey"),
-    );
-    check_signed("dr_envelope", "signature", &sb);
-}
 
 #[test]
 fn federated_plaintext_dm_vector() {

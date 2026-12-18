@@ -43,6 +43,7 @@ mod directory_flow;
 mod dm_attribution_flow;
 mod dm_block_flow;
 mod dm_live_membership_flow;
+mod dm_v3_flow;
 mod dms_flow;
 mod embedded_pg_flow;
 mod emoji_flow;

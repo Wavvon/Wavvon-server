@@ -114,6 +114,8 @@ pub async fn end_membership_records(
     for sql in [
         "DELETE FROM prefs_blobs WHERE master_pubkey = ANY($1)",
         "DELETE FROM home_hub_designations WHERE master_pubkey = ANY($1)",
+        "DELETE FROM pairing_history WHERE pairing_token IN
+            (SELECT pairing_token FROM pairing_offers WHERE master_pubkey = ANY($1))",
         "DELETE FROM pairing_offers WHERE master_pubkey = ANY($1)",
         "DELETE FROM device_keys WHERE master_pubkey = ANY($1)",
         "DELETE FROM device_retirements WHERE master_pubkey = ANY($1)",

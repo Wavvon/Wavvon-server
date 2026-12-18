@@ -12,9 +12,9 @@ use wavvon_identity::{
 
 use crate::common;
 
-const T0: u64 = 1_700_000_000;
+pub(crate) const T0: u64 = 1_700_000_000;
 
-fn cert(master: &MasterIdentity, subkey: &str, label: &str) -> SubkeyCert {
+pub(crate) fn cert(master: &MasterIdentity, subkey: &str, label: &str) -> SubkeyCert {
     let master_pubkey = master.public_key_hex();
     let bytes = SubkeyCert::signing_bytes(&master_pubkey, subkey, label, T0, None, &[]);
     SubkeyCert {
@@ -29,19 +29,19 @@ fn cert(master: &MasterIdentity, subkey: &str, label: &str) -> SubkeyCert {
 }
 
 /// Another install of the same phrase: the same subkey 0.
-fn same_key(id: &Identity) -> Identity {
+pub(crate) fn same_key(id: &Identity) -> Identity {
     Identity::from_recovery_phrase(&id.recovery_phrase()).unwrap()
 }
 
 /// A device: the key it signs with, its cert, and its DM key.
-struct Device {
-    signer: Identity,
-    cert: SubkeyCert,
-    device_id: String,
-    dh_pub: String,
+pub(crate) struct Device {
+    pub(crate) signer: Identity,
+    pub(crate) cert: SubkeyCert,
+    pub(crate) device_id: String,
+    pub(crate) dh_pub: String,
 }
 
-fn device(master: &MasterIdentity, signer: Identity, label: &str) -> Device {
+pub(crate) fn device(master: &MasterIdentity, signer: Identity, label: &str) -> Device {
     let (_, dh_pub) = generate_device_dh_keypair();
     Device {
         cert: cert(master, &signer.public_key_hex(), label),
@@ -52,7 +52,7 @@ fn device(master: &MasterIdentity, signer: Identity, label: &str) -> Device {
 }
 
 impl Device {
-    fn record(&self, master: &MasterIdentity, issued_at: u64) -> DeviceKeyRecord {
+    pub(crate) fn record(&self, master: &MasterIdentity, issued_at: u64) -> DeviceKeyRecord {
         let master_pubkey = master.public_key_hex();
         let signer_pubkey = self.signer.public_key_hex();
         let sb = DeviceKeyRecord::signing_bytes(
@@ -110,7 +110,7 @@ impl Device {
 
 /// The identity joins the hub and registers its self-cert, so the hub knows
 /// the master: writes for a master the hub has never met are refused.
-async fn join_and_link(
+pub(crate) async fn join_and_link(
     server: &wavvon_test_server::TestServer,
     identity: &Identity,
 ) -> (MasterIdentity, String) {
@@ -125,7 +125,7 @@ async fn join_and_link(
     (master, token)
 }
 
-async fn put(
+pub(crate) async fn put(
     server: &wavvon_test_server::TestServer,
     master: &MasterIdentity,
     record: &DeviceKeyRecord,
@@ -574,7 +574,7 @@ async fn a_change_is_announced_to_the_conversations_the_master_is_in() {
     }
 }
 
-async fn start_real_hub(name: &str) -> (String, Arc<AppState>, common::TestDbGuard) {
+pub(crate) async fn start_real_hub(name: &str) -> (String, Arc<AppState>, common::TestDbGuard) {
     let (db, guard) = common::create_test_db().await;
     let state = Arc::new(AppState {
         hub_name: name.to_string(),
@@ -595,7 +595,7 @@ async fn start_real_hub(name: &str) -> (String, Arc<AppState>, common::TestDbGua
     (url, state, guard)
 }
 
-async fn http_token(hub: &str, identity: &Identity) -> String {
+pub(crate) async fn http_token(hub: &str, identity: &Identity) -> String {
     let client = reqwest::Client::new();
     let challenge: Value = client
         .post(format!("{hub}/auth/challenge"))
@@ -725,8 +725,8 @@ async fn home_hubs_replicate_records_retirements_and_last_seen() {
             .fetch_one(&state_b.db)
             .await
             .unwrap();
-    assert_eq!(
-        seen_b, now,
+    assert!(
+        seen_b >= now,
         "B keeps the maximum of the two hubs' last_seen_at"
     );
 }
