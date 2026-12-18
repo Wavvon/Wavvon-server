@@ -105,8 +105,9 @@ fn shown_by_default() -> bool {
 pub struct UpdateChannelRequest {
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
+    /// Tri-state: absent = keep, `null` or an empty string = clear.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub description: Option<Option<String>>,
     /// Tri-state: absent = don't touch, `Some(Some(id))` = set parent,
     /// `Some(None)` = move to top level.
     #[serde(default, deserialize_with = "deserialize_some")]

@@ -106,6 +106,7 @@ mod roles_updated_broadcast_flow;
 mod screen_share_flow;
 mod search_flow;
 mod slowmode_flow;
+mod small_behaviours_flow;
 mod soundboard_flow;
 mod squad_rooms_flow;
 mod stickers_flow;

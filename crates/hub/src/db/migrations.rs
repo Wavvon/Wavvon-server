@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 47;
+pub const SCHEMA_VERSION: i32 = 48;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1036,6 +1036,13 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             ] {
                 sqlx::query(sql).execute(&mut *conn).await?;
             }
+        }
+        // `created_at` is whole seconds and the id is random, so DMs sent within
+        // one second had no stable order; insertion order breaks the tie.
+        48 => {
+            sqlx::query("ALTER TABLE dm_messages ADD COLUMN IF NOT EXISTS seq BIGSERIAL")
+                .execute(&mut *conn)
+                .await?;
         }
         _ => unreachable!("no schema step {version}"),
     }

@@ -831,7 +831,7 @@ pub async fn get_messages(
     let mut reactions_map = batch_load_reactions(&state.db, &msg_ids, &user.public_key).await?;
     let mut attachment_map =
         crate::attachments::load(&state.db, crate::attachments::Owner::Message, &msg_ids).await?;
-    let mut reply_map = batch_load_reply_contexts(&state.db, &reply_ids).await?;
+    let reply_map = batch_load_reply_contexts(&state.db, &reply_ids).await?;
     let sticker_ids: Vec<String> = rows.iter().filter_map(|r| r.sticker_id.clone()).collect();
     let sticker_map = crate::routes::stickers::load_refs(&state.db, &sticker_ids).await?;
 
@@ -839,7 +839,10 @@ pub async fn get_messages(
         .into_iter()
         .map(|r| {
             let reactions = reactions_map.remove(&r.id).unwrap_or_default();
-            let reply_to = r.reply_to.as_deref().and_then(|id| reply_map.remove(id));
+            let reply_to = r
+                .reply_to
+                .as_deref()
+                .and_then(|id| reply_map.get(id).cloned());
             let attachments = attachment_map.remove(&r.id).unwrap_or_default();
             MessageResponse {
                 id: r.id,

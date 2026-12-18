@@ -85,23 +85,20 @@ pub async fn get_status(
         row.unwrap_or_else(|| ("none".to_string(), None, 0));
     let current_level = pow_level as u32;
 
-    // Determine effective status from the user perspective:
-    // "member" = fully joined (no lobby system, or already promoted, or pow meets level)
-    // "promoted" = passed the lobby gate
-    // "lobby" = currently in the lobby waiting room
-    let effective_status =
-        if lobby_status == "promoted" || current_level >= min_level || min_level == 0 {
-            "member".to_string()
-        } else if lobby_status == "lobby" {
-            "lobby".to_string()
-        } else {
-            // none — not in lobby yet; from client perspective show as member if no gate
-            if min_level == 0 {
-                "member".to_string()
-            } else {
-                lobby_status
-            }
-        };
+    // "lobby" = the session is confined to the waiting room, which is what
+    // the extractor enforces (`sessions.scope`), not the `lobby_status` flag
+    // a newcomer's row may never have had written. Everyone else is a member,
+    // including someone let in before the level was raised.
+    let effective_status = if lobby_status == "promoted"
+        || current_level >= min_level
+        || min_level == 0
+        || user.scope != "lobby"
+    {
+        "member"
+    } else {
+        "lobby"
+    }
+    .to_string();
 
     Ok(Json(LobbyStatusResponse {
         status: effective_status,

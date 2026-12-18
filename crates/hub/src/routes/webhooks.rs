@@ -66,14 +66,22 @@ pub struct WebhookInfoResponse {
     pub created_at: i64,
 }
 
-/// Read `hub_url` from settings, mirroring create_webhook / dispatch.rs.
-async fn hub_base_url(db: &sqlx::PgPool) -> String {
+/// The public address webhook URLs are built on: the hub's own public URL,
+/// else the `hub_url` setting. Empty when the hub knows neither, which makes
+/// the URL a path relative to the address the admin reached the hub at —
+/// usable, where a made-up host never is.
+async fn hub_base_url(state: &AppState) -> String {
+    let canonical = state.canonical_url.read().await.clone();
+    if let Some(url) = canonical.filter(|u| !u.is_empty()) {
+        return url.trim_end_matches('/').to_string();
+    }
     sqlx::query_scalar::<_, String>("SELECT value FROM hub_settings WHERE key = 'hub_url'")
-        .fetch_optional(db)
+        .fetch_optional(&state.db)
         .await
         .ok()
         .flatten()
-        .unwrap_or_else(|| "https://unknown-hub".to_string())
+        .map(|u| u.trim_end_matches('/').to_string())
+        .unwrap_or_default()
 }
 
 fn new_secret_token() -> String {
@@ -170,15 +178,7 @@ pub async fn create_webhook(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    // Build the public-facing webhook URL. We read hub_url from settings, or
-    // use the same placeholder as dispatch.rs.
-    let hub_base: String =
-        sqlx::query_scalar::<_, String>("SELECT value FROM hub_settings WHERE key = 'hub_url'")
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "https://unknown-hub".to_string());
+    let hub_base = hub_base_url(&state).await;
 
     let webhook_url = format!("{hub_base}/webhooks/{id}/{secret_token}");
 
@@ -224,7 +224,7 @@ pub async fn list_webhooks(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    let hub_base = hub_base_url(&state.db).await;
+    let hub_base = hub_base_url(&state).await;
     Ok(Json(
         rows.into_iter()
             .map(|r| WebhookInfoResponse {
@@ -266,7 +266,7 @@ pub async fn regenerate_webhook(
     let display_name =
         display_name.ok_or((StatusCode::NOT_FOUND, "Webhook not found".to_string()))?;
 
-    let hub_base = hub_base_url(&state.db).await;
+    let hub_base = hub_base_url(&state).await;
     let webhook_url = format!("{hub_base}/webhooks/{webhook_id}/{secret_token}");
 
     Ok(Json(CreateWebhookResponse {
