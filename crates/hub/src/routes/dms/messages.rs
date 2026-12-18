@@ -17,7 +17,10 @@ use crate::auth::middleware::{AuthUser, PeerHub};
 use crate::routes::dm_models::*;
 use crate::state::{AppState, DmEvent};
 
-use super::keys::{bind_cert_master, verify_envelope_sender, verify_tiered_signature};
+use super::devices::check_slot_coverage;
+use super::keys::{
+    bind_cert_master, check_envelope_shape, verify_envelope_sender, verify_tiered_signature,
+};
 use super::models::{
     ensure_user_stub, load_members, parse_dm_attachments, ConvMember, DmMessageRow,
 };
@@ -146,27 +149,17 @@ pub async fn send_dm(
             "encrypted_envelope missing".to_string(),
         ))?;
 
-        // Tiered signature verification (docs/docs/decisions.md
-        // "Paired-device DMs attribute to canonical via cert-chained
-        // envelopes"): no signer_cert verifies the signature against the
-        // authenticated canonical identity directly (today's behavior,
-        // unchanged); a signer_cert verifies against the cert's subkey and
-        // returns the cert's master for the binding check below.
+        // The same shape and signature checks every hub applies, then the
+        // device-set check, which only a hub that knows the lists can make:
+        // the slots must cover every live device of both sides, or the sender
+        // refreshes its device lists and seals again (409 devices_changed).
+        check_envelope_shape(env, &conversation_id, &env.message_id)?;
+        // A signer_cert verifies against the cert's subkey and returns its
+        // master for the binding check; without one the signature is the
+        // authenticated canonical identity's own.
         let cert_master = verify_envelope_sender(env, &user.public_key)?;
         bind_cert_master(cert_master, &user)?;
-        // The envelope always claims the canonical pubkey as sender —
-        // whether signed directly (no cert) or via a paired device's
-        // subkey (cert present) — never the authenticated session's own
-        // auth pubkey when that differs (a paired device's session is
-        // already resolved to canonical by `resolve_canonical_identity`,
-        // so `user.public_key` below IS canonical).
-        if env.sender_pubkey != user.public_key {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "encrypted_envelope.sender_pubkey must match the authenticated identity"
-                    .to_string(),
-            ));
-        }
+        check_slot_coverage(&state, env, &user.public_key, &members).await?;
     }
 
     let attachments_json = if req.attachments.is_empty() {
@@ -207,7 +200,15 @@ pub async fn send_dm(
                     .to_string(),
             ))
         }
-        (false, _, _) => (Uuid::new_v4().to_string(), hub_now),
+        // The id of an encrypted message is the sender's: it is signed, and it
+        // is what dedupes mirror copies.
+        (false, _, _) => (
+            req.encrypted_envelope
+                .as_ref()
+                .map(|e| e.message_id.clone())
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            hub_now,
+        ),
     };
 
     if is_encrypted {
@@ -221,9 +222,10 @@ pub async fn send_dm(
                 format!("Encode envelope: {e}"),
             )
         })?;
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO dm_messages (id, conversation_id, sender, content, attachments, signature, created_at, is_encrypted, ciphertext_json)
-             VALUES ($1, $2, $3, NULL, $4, NULL, $5, TRUE, $6)",
+             VALUES ($1, $2, $3, NULL, $4, NULL, $5, TRUE, $6)
+             ON CONFLICT (id) DO NOTHING",
         )
         .bind(&message_id)
         .bind(&conversation_id)
@@ -233,7 +235,11 @@ pub async fn send_dm(
         .bind(&ciphertext_json)
         .execute(&state.db)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
+        .rows_affected();
+        if inserted == 0 {
+            return Err((StatusCode::CONFLICT, "message_id_taken".to_string()));
+        }
     } else {
         let content = req.content.as_deref().unwrap_or("");
 
@@ -409,6 +415,13 @@ pub async fn send_dm(
         }
     }
 
+    // The sender's own other home hubs keep the message too, or a device of
+    // theirs that reads from one of them never sees what its sibling sent.
+    // Encrypted messages only: the plaintext path is unchanged.
+    if is_encrypted {
+        queue_sender_mirrors(&state, &user.public_key, &message_id, now).await;
+    }
+
     Ok((
         StatusCode::CREATED,
         Json(DmMessageResponse {
@@ -489,7 +502,7 @@ pub async fn list_dm_messages(
         let encrypted_envelope = if is_enc {
             r.ciphertext_json
                 .as_deref()
-                .and_then(|s| serde_json::from_str::<EncryptedDmEnvelope>(s).ok())
+                .and_then(|s| serde_json::from_str::<wavvon_identity::DmEnvelopeV3>(s).ok())
         } else {
             None
         };
@@ -658,6 +671,7 @@ pub async fn receive_federated_dm(
         // "Paired-device DMs attribute to canonical via cert-chained
         // envelopes"). No signer_cert verifies against `req.sender`
         // directly — today's behavior, unchanged.
+        check_envelope_shape(env, &req.conversation_id, &req.message_id)?;
         let cert_master = verify_envelope_sender(env, &req.sender)?;
         // Prefer the per-envelope cert; fall back to the top-level
         // forwarded cert for a peer that only set that one.
@@ -868,6 +882,52 @@ pub(crate) async fn fetch_remote_designation(
     .ok()?
     .ok()?;
     (list.master_pubkey == master && list.verify().is_ok()).then_some(list.hubs)
+}
+
+/// Queue a copy of `message_id` to every other home hub of the **sender**:
+/// the hub that accepts a message is the only one that has it, and the
+/// sender's other devices may read from any hub on its list. Same outbox, same
+/// one-hop rule (`mirror`) as the recipient side.
+async fn queue_sender_mirrors(state: &AppState, sender: &str, message_id: &str, now: i64) {
+    let Some(master) = master_of(state, sender).await else {
+        return;
+    };
+    let hubs_json: Option<String> =
+        sqlx::query_scalar("SELECT hubs_json FROM home_hub_designations WHERE master_pubkey = $1")
+            .bind(&master)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+    let Some(hubs) = hubs_json.and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok()) else {
+        return;
+    };
+    let own_url = state
+        .canonical_url
+        .read()
+        .await
+        .clone()
+        .map(|u| u.trim_end_matches('/').to_string());
+    for hub in hubs {
+        let hub = hub.trim_end_matches('/').to_string();
+        if hub.is_empty() || Some(&hub) == own_url.as_ref() {
+            continue;
+        }
+        let queued = sqlx::query(
+            "INSERT INTO dm_outbox
+             (message_id, recipient_hub_url, attempts, next_attempt_at, mirror)
+             VALUES ($1, $2, 0, $3, TRUE)
+             ON CONFLICT (message_id, recipient_hub_url) DO NOTHING",
+        )
+        .bind(message_id)
+        .bind(&hub)
+        .bind(now)
+        .execute(&state.db)
+        .await;
+        if let Err(e) = queued {
+            tracing::warn!("DM mirror to the sender's hub {hub} could not be queued: {e}");
+        }
+    }
 }
 
 async fn queue_home_hub_mirrors(state: &AppState, req: &FederatedDmRequest, now: i64) {

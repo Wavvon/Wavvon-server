@@ -1,4 +1,5 @@
 mod conversations;
+mod devices;
 mod keys;
 mod messages;
 mod models;

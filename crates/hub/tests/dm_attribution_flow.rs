@@ -1,6 +1,6 @@
 //! Paired-device DM attribution & cert-chained verification
 //! (docs/docs/decisions.md "Paired-device DMs attribute to canonical via
-//! cert-chained envelopes; DH capability is a wrapped canonical scalar").
+//! cert-chained envelopes").
 //!
 //! Covers: a paired device (subkey, no cert) attaching a `signer_cert` to an
 //! encrypted 1:1 DM envelope attributes the stored/broadcast message to the
@@ -72,35 +72,46 @@ async fn auth_with_cert(
     verify.token
 }
 
-/// Build a valid 1:1 encrypted DM envelope signed by `signer` (the actual
+/// Build a valid v3 1:1 encrypted DM envelope signed by `signer` (the actual
 /// signing key used) with `sender_pubkey` (the canonical identity the
-/// envelope claims to be from) and an optional `signer_cert`.
+/// envelope claims to be from) and an optional `signer_cert`. The slots are
+/// opaque to the hub, so one for a made-up device stands in for them.
 fn make_encrypted_envelope(
     signer: &dyn Fn(&[u8]) -> Vec<u8>,
     sender_pubkey: &str,
     conv_id: &str,
     signer_cert: Option<&SubkeyCert>,
 ) -> serde_json::Value {
-    let ciphertext_hex = "63697068657274657874".to_string(); // hex("ciphertext")
-    let nonce_hex = "0102030405060708090a0b0c".to_string();
-    let dh_pubkey_hex = "aa".repeat(32);
-
-    let signing_bytes = wavvon_identity::dm_envelope_signing_bytes(
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let slots = vec![wavvon_identity::DmSlot {
+        device_id: "11".repeat(16),
+        dh_pubkey_hex: "aa".repeat(32),
+        message_index: 0,
+        prev_count: 0,
+        key_ct_hex: "bb".repeat(48),
+    }];
+    let body_nonce_hex = "01".repeat(12);
+    let body_ct_hex = "cc".repeat(20);
+    let sender_device_id = "22".repeat(16);
+    let signing_bytes = wavvon_identity::dm_v3_signing_bytes(
         conv_id,
-        &ciphertext_hex,
-        &nonce_hex,
-        &dh_pubkey_hex,
+        &message_id,
+        &sender_device_id,
+        &body_nonce_hex,
+        &body_ct_hex,
+        &slots,
     );
-    let sig_hex = hex::encode(signer(&signing_bytes));
 
     let mut env = json!({
-        "sender_pubkey": sender_pubkey,
+        "v": 3,
         "conv_id": conv_id,
-        "ciphertext_hex": ciphertext_hex,
-        "nonce_hex": nonce_hex,
-        "dh_pubkey_hex": dh_pubkey_hex,
-        "signature_hex": sig_hex,
-        "v": 1,
+        "message_id": message_id,
+        "sender_pubkey": sender_pubkey,
+        "sender_device_id": sender_device_id,
+        "body_nonce_hex": body_nonce_hex,
+        "body_ct_hex": body_ct_hex,
+        "slots": slots,
+        "signature_hex": hex::encode(signer(&signing_bytes)),
     });
     if let Some(cert) = signer_cert {
         env["signer_cert"] = serde_json::to_value(cert).unwrap();

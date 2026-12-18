@@ -361,44 +361,6 @@ impl DhKeyRecord {
     }
 }
 
-/// Signing bytes for a 1:1 encrypted DM envelope
-/// (`EncryptedDmEnvelope`). Signed by the sender's identity key; both
-/// the sender and the hub compute these bytes.
-pub fn dm_envelope_signing_bytes(
-    conv_id: &str,
-    ciphertext_hex: &str,
-    nonce_hex: &str,
-    dh_pubkey_hex: &str,
-) -> Vec<u8> {
-    let mut buf = b"wavvon/dm-ciphertext/v1\0".to_vec();
-    write_str(&mut buf, conv_id);
-    write_str(&mut buf, ciphertext_hex);
-    write_str(&mut buf, nonce_hex);
-    write_str(&mut buf, dh_pubkey_hex);
-    buf
-}
-
-/// Signing bytes for a Double Ratchet (v2) encrypted DM envelope.
-/// Domain tag: "wavvon/dm-ciphertext/v2\0"
-/// Fields: conv_id, message_index (u32 LE), prev_count (u32 LE),
-///         ciphertext_hex, dh_pubkey_hex.
-/// No nonce_hex — the nonce is derived from the message key, not transmitted.
-pub fn dr_envelope_signing_bytes(
-    conv_id: &str,
-    message_index: u32,
-    prev_count: u32,
-    ciphertext_hex: &str,
-    dh_pubkey_hex: &str,
-) -> Vec<u8> {
-    let mut buf = b"wavvon/dm-ciphertext/v2\0".to_vec();
-    write_str(&mut buf, conv_id);
-    write_u32_le(&mut buf, message_index);
-    write_u32_le(&mut buf, prev_count);
-    write_str(&mut buf, ciphertext_hex);
-    write_str(&mut buf, dh_pubkey_hex);
-    buf
-}
-
 /// Lowercase hex SHA-256 of a history bundle ciphertext, the value of
 /// `PairingComplete.history_sha256`.
 pub fn history_sha256_hex(ciphertext: &[u8]) -> String {

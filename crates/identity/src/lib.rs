@@ -65,16 +65,16 @@ pub use voice::{
     voice_packet_seal,
 };
 pub use wire::{
-    auth_challenge_signing_bytes, bound_auth_challenge_signing_bytes, dm_envelope_signing_bytes,
-    dm_v3_signing_bytes, dr_envelope_signing_bytes, federated_plaintext_dm_signing_bytes,
-    federated_plaintext_dm_v2_signing_bytes, history_sha256_hex, hub_rotation_signing_bytes,
-    outgoing_webhook_signing_key, recovery_attestation_signing_bytes,
-    recovery_request_signing_bytes, verify_auth_challenge, verify_bound_auth_challenge,
-    voice_grant_signing_bytes, webhook_delivery_signing_bytes, webhook_hmac_sha256, DhKeyRecord,
-    DmEnvelopeV3, DmSlot, HomeHubList, PairingClaim, PairingComplete, PairingOffer, PairingStatus,
-    PublicHubEntry, PublicHubProfile, RevocationEntry, SignedPrefsBlob, SubkeyCert,
-    AUTH_CHALLENGE_LEN, AUTH_CHALLENGE_SCHEME, BOUND_AUTH_CHALLENGE_SCHEME, HEADER_HUB_PUBKEY,
-    HEADER_SIGNATURE_V1, HEADER_TIMESTAMP, HEADER_WEBHOOK_ID,
+    auth_challenge_signing_bytes, bound_auth_challenge_signing_bytes, dm_v3_signing_bytes,
+    federated_plaintext_dm_signing_bytes, federated_plaintext_dm_v2_signing_bytes,
+    history_sha256_hex, hub_rotation_signing_bytes, outgoing_webhook_signing_key,
+    recovery_attestation_signing_bytes, recovery_request_signing_bytes, verify_auth_challenge,
+    verify_bound_auth_challenge, voice_grant_signing_bytes, webhook_delivery_signing_bytes,
+    webhook_hmac_sha256, DhKeyRecord, DmEnvelopeV3, DmSlot, HomeHubList, PairingClaim,
+    PairingComplete, PairingOffer, PairingStatus, PublicHubEntry, PublicHubProfile,
+    RevocationEntry, SignedPrefsBlob, SubkeyCert, AUTH_CHALLENGE_LEN, AUTH_CHALLENGE_SCHEME,
+    BOUND_AUTH_CHALLENGE_SCHEME, HEADER_HUB_PUBKEY, HEADER_SIGNATURE_V1, HEADER_TIMESTAMP,
+    HEADER_WEBHOOK_ID,
 };
 
 pub struct Identity {

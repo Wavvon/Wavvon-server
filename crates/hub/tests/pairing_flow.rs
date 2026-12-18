@@ -339,3 +339,67 @@ async fn complete_rejects_master_mismatch() {
         .await;
     assert_eq!(resp.status_code(), StatusCode::BAD_REQUEST);
 }
+
+/// History at pairing: the confirming device uploads an opaque bundle after the
+/// claim, the new device downloads it once, and it is gone afterwards.
+#[tokio::test]
+async fn a_history_bundle_is_uploaded_after_the_claim_and_read_once() {
+    let server = common::setup().await;
+    let master = Identity::generate().master().unwrap();
+    let token = random_token();
+    server
+        .post("/identity/pairing/offer")
+        .json(&make_offer(&master, &token, 60))
+        .await
+        .assert_status_ok();
+    let url = format!("/identity/pairing/history/{token}");
+
+    // Not before the new device has claimed.
+    server
+        .post(&url)
+        .bytes("sealed".into())
+        .await
+        .assert_status(StatusCode::CONFLICT);
+
+    let phone = DeviceSubkey::generate("phone".into());
+    server
+        .post("/identity/pairing/claim")
+        .json(&make_claim(&phone, &token, "phone"))
+        .await
+        .assert_status_ok();
+
+    server
+        .post(&url)
+        .bytes("sealed".into())
+        .await
+        .assert_status_ok();
+    server
+        .post(&url)
+        .bytes("again".into())
+        .await
+        .assert_status(StatusCode::CONFLICT);
+    server
+        .post(&url)
+        .bytes("".into())
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+
+    let got = server.get(&url).await;
+    got.assert_status_ok();
+    assert_eq!(got.as_bytes().as_ref(), b"sealed");
+    server.get(&url).await.assert_status(StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_history_bundle_for_an_unknown_offer_is_refused() {
+    let server = common::setup().await;
+    server
+        .post(&format!("/identity/pairing/history/{}", random_token()))
+        .bytes("sealed".into())
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
+    server
+        .get(&format!("/identity/pairing/history/{}", random_token()))
+        .await
+        .assert_status(StatusCode::NOT_FOUND);
+}
