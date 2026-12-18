@@ -20,9 +20,9 @@ use wavvon_identity::{
     recovery_attestation_signing_bytes, recovery_request_signing_bytes, unwrap_blob_key,
     voice_grant_signing_bytes, voice_key_unwrap, voice_key_wrap_with_nonce, voice_packet_open,
     voice_packet_seal, webhook_delivery_signing_bytes, webhook_hmac_sha256, wrap_blob_key_with,
-    DeviceIdlePolicy, DeviceKeyRecord, DeviceKeyRetirement, DhKeyRecord, DmSlot, HomeHubList,
-    MasterIdentity, PairingClaim, PairingComplete, PairingOffer, PairingStatus, PublicHubEntry,
-    PublicHubProfile, RevocationEntry, SignedPrefsBlob, SubkeyCert,
+    DeviceIdlePolicy, DeviceKeyRecord, DeviceKeyRetirement, DmSlot, HomeHubList, MasterIdentity,
+    PairingClaim, PairingComplete, PairingOffer, PairingStatus, PublicHubEntry, PublicHubProfile,
+    RevocationEntry, SignedPrefsBlob, SubkeyCert,
 };
 
 fn doc() -> &'static Value {
@@ -254,21 +254,6 @@ fn pairing_claim_vector() {
         proof,
     };
     assert!(claim.verify().is_ok());
-}
-
-#[test]
-fn dh_key_record_vector() {
-    let v = vec_("dh_key_record");
-    let (pubkey, dh_pub, at) = (s(v, "pubkey"), s(v, "dh_pubkey"), n(v, "published_at"));
-    let sb = DhKeyRecord::signing_bytes(&pubkey, &dh_pub);
-    let signature_hex = check_signed("dh_key_record", "signature", &sb);
-    let record = DhKeyRecord {
-        pubkey,
-        dh_pubkey_hex: dh_pub,
-        signature_hex,
-        published_at: at as i64,
-    };
-    assert!(record.verify().is_ok());
 }
 
 // ---------------------------------------------------------------------------

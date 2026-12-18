@@ -860,11 +860,7 @@ pub fn create_router_full(
             "/identity/{pubkey}/prefs",
             get(routes::identity::get_prefs).put(routes::identity::put_prefs),
         )
-        .route(
-            "/identity/{pubkey}/dh-key",
-            get(routes::dh_keys::get_dh_key).put(routes::dh_keys::put_dh_key),
-        )
-        .route(
+                .route(
             "/identity/{pubkey}/device-keys",
             get(routes::device_keys::get_device_keys).put(routes::device_keys::put_device_key),
         )

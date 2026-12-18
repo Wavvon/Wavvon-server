@@ -104,6 +104,7 @@ pub async fn get_voice_participants(
         .cloned()
         .unwrap_or_default();
 
+    let records = state.voice_device_records.read().await.clone();
     let mut result = Vec::new();
     for pk in keys
         .iter()
@@ -125,6 +126,7 @@ pub async fn get_voice_participants(
             visiting_from,
             muted,
             deafened,
+            device_record: records.get(pk).cloned(),
         });
     }
     result

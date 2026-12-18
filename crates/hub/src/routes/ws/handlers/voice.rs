@@ -21,10 +21,23 @@ pub(in crate::routes::ws) async fn handle_voice_join(
     ws_tx: &mut WsTx,
     msg: WsClientMessage,
 ) -> DispatchResult {
-    let mut channel_id = match msg {
-        WsClientMessage::VoiceJoin { channel_id } => channel_id,
+    let (mut channel_id, device_record) = match msg {
+        WsClientMessage::VoiceJoin {
+            channel_id,
+            device_record,
+        } => (channel_id, device_record),
         _ => return DispatchResult::Continue,
     };
+
+    // The device record is checked before anything is touched, so a refused
+    // join evicts and registers nothing.
+    if let Some(record) = &device_record {
+        if let Err(reason) =
+            crate::routes::device_keys::verify_voice_record(state, record, &cs.public_key).await
+        {
+            return send_error(ws_tx, "voice_join", reason).await;
+        }
+    }
 
     // Mini-app-scoped sessions (mini-apps.md "Scoped session token")
     // never had voice in scope — same block the now-deleted `/voice/ws`
@@ -450,6 +463,17 @@ pub(in crate::routes::ws) async fn handle_voice_join(
         .entry(channel_id.clone())
         .or_default()
         .insert(cs.public_key.clone(), sender_id);
+    {
+        let mut records = state.voice_device_records.write().await;
+        match &device_record {
+            Some(r) => {
+                records.insert(cs.public_key.clone(), r.clone());
+            }
+            None => {
+                records.remove(&cs.public_key);
+            }
+        }
+    }
 
     let participants = get_voice_participants(state, &channel_id, Some(&cs.public_key)).await;
 
@@ -481,6 +505,7 @@ pub(in crate::routes::ws) async fn handle_voice_join(
                     visiting_from,
                     muted: false,
                     deafened: false,
+                    device_record: device_record.clone(),
                 },
             },
         ));
@@ -515,6 +540,7 @@ pub(in crate::routes::ws) async fn handle_voice_join(
             channel_id: channel_id.clone(),
             new_sender_id: sender_id,
             new_pubkey: cs.public_key.clone(),
+            new_device_id: device_record.as_ref().map(|r| r.device_id.clone()),
         };
         for pk in &existing_pubkeys {
             state.send_to_user(pk, req.clone()).await;
@@ -1537,6 +1563,16 @@ pub(in crate::routes::ws) async fn handle_voice_key_offer(
 
     // A key is for the people in the call, from someone in it. Without this
     // anyone could queue bundles into any member's socket.
+    let Some(sender_record) = state
+        .voice_device_records
+        .read()
+        .await
+        .get(&cs.public_key)
+        .cloned()
+    else {
+        // A keyless join has no device to wrap from.
+        return DispatchResult::Continue;
+    };
     let (from_sender_id, in_call) = {
         let ids = state.voice_sender_ids.read().await;
         let Some(room) = ids.get(&channel_id) else {
@@ -1557,10 +1593,24 @@ pub(in crate::routes::ws) async fn handle_voice_key_offer(
         if !in_call.contains(&bundle.recipient_pubkey) {
             continue;
         }
+        // Only to the device the recipient joined with: a wrap to any other
+        // device could not be opened, and a mismatch means the sender holds a
+        // stale roster.
+        let joined_device = state
+            .voice_device_records
+            .read()
+            .await
+            .get(&bundle.recipient_pubkey)
+            .map(|r| r.device_id.clone());
+        if joined_device.as_deref() != Some(bundle.recipient_device_id.as_str()) {
+            continue;
+        }
         let delivery = WsServerMessage::VoiceKeyReceived {
             channel_id: channel_id.clone(),
             from_sender_id,
             from_pubkey: cs.public_key.clone(),
+            sender_device_id: sender_record.device_id.clone(),
+            recipient_device_id: bundle.recipient_device_id,
             ciphertext_hex: bundle.ciphertext_hex,
             nonce_hex: bundle.nonce_hex,
         };

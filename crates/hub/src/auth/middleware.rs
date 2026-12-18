@@ -129,21 +129,17 @@ const MINI_APP_ALLOWED_PATHS: &[&str] = &[];
 ///
 /// - `/info` — the capability list, which tells the client how to reach the
 ///   relay at all (`voice.webrtc`).
-/// - the two DH-key routes — E2E voice keys are wrapped static-static X25519, so
-///   the visitor must be able to publish its own key and read its peers'. Both
-///   directions are needed; with only one, a visitor can be heard or can hear,
-///   never both.
+///
+/// A visitor's voice key needs no route: its device record travels inside
+/// `voice_join` and reaches the room's peers with the roster.
 ///
 /// `/ws` is not a path here: it authenticates through `validate_ws_token` and
 /// is confined separately, per-message.
-const ALLIANCE_VOICE_ALLOWED_PATHS: &[&str] = &["/info", "/identity/me/dh-key"];
+const ALLIANCE_VOICE_ALLOWED_PATHS: &[&str] = &["/info"];
 
-/// Prefix-matched companion to the above, for `/identity/{pubkey}/dh-key`.
-/// Kept separate from the exact list so a prefix can never be mistaken for one.
+/// Prefix-matched companion to the above. Kept separate from the exact list so
+/// a prefix can never be mistaken for one.
 fn alliance_voice_prefix_allowed(path: &str) -> bool {
-    if path.starts_with("/identity/") && path.ends_with("/dh-key") {
-        return true;
-    }
     // Moderation in the one room a visitor was admitted to, when the channel
     // grants it to their roles. The handlers check the grant and the room.
     let seg: Vec<&str> = path.trim_matches('/').split('/').collect();

@@ -402,6 +402,10 @@ pub struct AppState {
     /// `routes/ws/voice.rs`) so an opted-out pubkey is filtered out of every
     /// target set. Opting out only affects receiving -- an opted-out user can
     /// still start a whisper of their own.
+    /// The device record each voice participant joined with, by roster pubkey
+    /// (a pubkey is in at most one room). Verified at join; removed in
+    /// `leave_voice`.
+    pub voice_device_records: RwLock<HashMap<String, wavvon_identity::DeviceKeyRecord>>,
     pub whisper_optouts: RwLock<HashSet<String>>,
 
     /// Pubkeys that currently own a live voice relay slot.

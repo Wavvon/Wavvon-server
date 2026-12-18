@@ -213,6 +213,60 @@ pub async fn accept_record(
     Ok(changed)
 }
 
+/// The check a voice join makes of the record it carries
+/// (multi-device-dms-plan.md section 3): the signatures chain to the master, the
+/// session is that master (or the very device that signed the record), and
+/// nothing this hub knows says the device is gone. Unlike publishing, it does
+/// not need the master to be a member here: an alliance visitor's record is
+/// checked the same way, which is why it travels inline.
+pub async fn verify_voice_record(
+    state: &AppState,
+    record: &DeviceKeyRecord,
+    session_pubkey: &str,
+) -> Result<(), String> {
+    record
+        .verify()
+        .map_err(|e| format!("Bad device key record: {e}"))?;
+    let now = unix_timestamp();
+    if record
+        .signer_cert
+        .not_after
+        .is_some_and(|exp| now as u64 >= exp)
+    {
+        return Err("The signer's cert has expired".to_string());
+    }
+    let master = &record.master_pubkey;
+    let is_session = session_pubkey == master
+        || session_pubkey == record.signer_pubkey
+        || super::dms::master_of(state, session_pubkey)
+            .await
+            .as_deref()
+            == Some(master.as_str());
+    if !is_session {
+        return Err("The device record does not belong to this session".to_string());
+    }
+    let gone: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM subkey_revocations
+                         WHERE master_pubkey = $1 AND subkey_pubkey = $2)
+             OR EXISTS (SELECT 1 FROM device_retirements
+                         WHERE master_pubkey = $1 AND device_id = $3)
+             OR EXISTS (SELECT 1 FROM device_keys
+                         WHERE master_pubkey = $1 AND device_id = $3
+                           AND (detached_at IS NOT NULL OR dh_pubkey_hex <> $4))",
+    )
+    .bind(master)
+    .bind(&record.signer_pubkey)
+    .bind(&record.device_id)
+    .bind(&record.dh_pubkey_hex)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| format!("DB error: {e}"))?;
+    if gone {
+        return Err("This device was revoked, retired or detached".to_string());
+    }
+    Ok(())
+}
+
 /// Stores an idle policy when its sequence beats the stored one. `record` is
 /// the device's record, which says who may sign for it.
 pub async fn accept_policy(

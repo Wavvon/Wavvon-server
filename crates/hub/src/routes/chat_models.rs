@@ -514,7 +514,16 @@ pub enum WsClientMessage {
     #[serde(rename = "unsubscribe")]
     Unsubscribe { channel_id: String },
     #[serde(rename = "voice_join")]
-    VoiceJoin { channel_id: String },
+    VoiceJoin {
+        channel_id: String,
+        /// The joining device's DM/voice key record (multi-device-dms-plan.md
+        /// section 3). The hub checks its chain and that it belongs to this
+        /// session, then hands it to the room's peers with the roster, so no
+        /// peer needs a device-list lookup. Without one the join is keyless:
+        /// peers wrap nothing for it.
+        #[serde(default)]
+        device_record: Option<wavvon_identity::DeviceKeyRecord>,
+    },
     #[serde(rename = "voice_watch")]
     VoiceWatch { channel_id: String },
     #[serde(rename = "voice_unwatch")]
@@ -1136,6 +1145,12 @@ pub enum WsServerMessage {
         channel_id: String,
         from_sender_id: u16,
         from_pubkey: String,
+        /// The sending device, filled by the hub from the record it joined
+        /// with; the recipient picks the right pairwise key with it.
+        sender_device_id: String,
+        /// The device the key was wrapped to, so a client with several
+        /// sockets in one account knows which of its devices this is for.
+        recipient_device_id: String,
         /// AES key ciphertext (hex), encrypted with X25519 ECDH.
         ciphertext_hex: String,
         nonce_hex: String,
@@ -1148,6 +1163,9 @@ pub enum WsServerMessage {
         channel_id: String,
         new_sender_id: u16,
         new_pubkey: String,
+        /// The joining device, whose record came with the roster.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_device_id: Option<String>,
     },
 
     // ---- Bot mini-apps: hub → client ----
@@ -1224,6 +1242,10 @@ pub struct VoiceParticipantInfo {
     pub muted: bool,
     #[serde(default)]
     pub deafened: bool,
+    /// The device record this participant joined with: what a peer wraps the
+    /// voice key to. Absent for a keyless join.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_record: Option<wavvon_identity::DeviceKeyRecord>,
 }
 
 #[derive(Serialize, Clone)]
@@ -1286,6 +1308,9 @@ pub struct VoiceZoneSnapshot {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct VoiceKeyBundle {
     pub recipient_pubkey: String,
+    /// The device the key is wrapped to. The hub drops the bundle when the
+    /// recipient joined with another device, since the wrap would be unusable.
+    pub recipient_device_id: String,
     /// AES key ciphertext (hex), encrypted with X25519 ECDH.
     pub ciphertext_hex: String,
     pub nonce_hex: String,

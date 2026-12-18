@@ -473,6 +473,7 @@ pub async fn run(
         screen_shares: RwLock::new(HashMap::new()),
         federated_masters: RwLock::new(HashMap::new()),
         remote_device_keys: RwLock::new(HashMap::new()),
+        voice_device_records: RwLock::new(HashMap::new()),
         app_sessions: RwLock::new(HashMap::new()),
         farm_url,
         cached_farm_pubkey,

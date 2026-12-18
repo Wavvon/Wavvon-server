@@ -15,7 +15,6 @@ pub mod channels;
 pub mod chat_models;
 pub mod crest;
 pub mod device_keys;
-pub mod dh_keys;
 pub mod directory;
 pub mod dm_models;
 pub mod dms;
