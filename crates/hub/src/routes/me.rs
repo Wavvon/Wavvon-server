@@ -569,7 +569,7 @@ async fn fetch_user_roles(
 ) -> Result<Vec<RoleResponse>, (StatusCode, String)> {
     let roles = sqlx::query_as::<_, RoleRow>(
         "SELECT r.id, r.name, r.priority, r.display_separately, r.mentionable, r.created_at,
-                r.color, r.icon, r.category_id
+                r.color, r.icon, r.category_id, r.talk_power
          FROM roles r
          INNER JOIN member_roles ur ON r.id = ur.role_id
          WHERE ur.user_public_key = $1
@@ -600,6 +600,7 @@ async fn fetch_user_roles(
             color: role.color,
             icon: role.icon,
             category_id: role.category_id,
+            talk_power: role.talk_power,
         });
     }
     Ok(result)
@@ -710,6 +711,7 @@ struct RoleRow {
     color: Option<String>,
     icon: Option<String>,
     category_id: Option<String>,
+    talk_power: i64,
 }
 
 /// Leave this hub: `DELETE /me`.

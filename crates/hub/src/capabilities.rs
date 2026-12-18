@@ -326,6 +326,10 @@ pub const CAPABILITIES: &[&str] = &[
     // `PUT /roles/order` takes `builtin-everyone` too, so a role can rank
     // below it.
     "roles.order.everyone",
+    // A role carries `talk_power` (0 to 1,000,000), read on every role and
+    // set on `POST /roles` and `PATCH /roles/{id}`. Without it a hub can have
+    // a channel `min_talk_power` that no role can meet.
+    "roles.talkpower",
     // `screen_share_start` takes `audience: "room"`: the stream is listed,
     // announced and relayed only to the sharer's voice room.
     "screenshare.audience",

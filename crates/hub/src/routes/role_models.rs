@@ -18,6 +18,11 @@ pub struct RoleResponse {
     pub icon: Option<String>,
     #[serde(default)]
     pub category_id: Option<String>,
+    /// What this role adds to its holders' talk power: a voice channel with a
+    /// `min_talk_power` lets a member transmit when the highest value across
+    /// their roles reaches it. 0 to 1,000,000. Capability `roles.talkpower`.
+    #[serde(default)]
+    pub talk_power: i64,
 }
 
 #[derive(Deserialize)]
@@ -36,6 +41,8 @@ pub struct CreateRoleRequest {
     pub icon: Option<String>,
     #[serde(default)]
     pub category_id: Option<String>,
+    #[serde(default)]
+    pub talk_power: i64,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +52,7 @@ pub struct UpdateRoleRequest {
     pub priority: Option<i64>,
     pub display_separately: Option<bool>,
     pub mentionable: Option<bool>,
+    pub talk_power: Option<i64>,
     /// Tri-state: absent = don't touch, `Some(Some(v))` = set, `Some(None)` = clear.
     #[serde(default, deserialize_with = "deserialize_some")]
     pub color: Option<Option<String>>,
