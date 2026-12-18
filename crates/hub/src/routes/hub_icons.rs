@@ -34,37 +34,29 @@ const ALLOWED_ELEMENTS: &[&str] = &[
     "stop",
 ];
 
+/// True when every `url(` in the value points at a fragment (`url(#id)`).
+fn only_local_urls(lower: &str) -> bool {
+    lower
+        .match_indices("url(")
+        .all(|(at, m)| lower[at + m.len()..].starts_with('#'))
+}
+
 /// Refuses anything that could run script or pull in outside content when the
 /// icon is rendered inline: only a fixed set of drawing elements is accepted,
 /// no event handlers, and links may only point inside the document.
 fn validate_svg(svg: &str) -> Result<(), String> {
+    // An icon needs no comments, processing instructions, DOCTYPE, CDATA or
+    // character references, and each is a way to make the HTML parser and this
+    // scanner disagree about where a tag ends or what a value says.
+    if svg.contains("<!") || svg.contains("<?") || svg.contains('&') {
+        return Err("comments, declarations, CDATA and entities are not allowed".into());
+    }
     let bytes = svg.as_bytes();
     let mut i = 0;
     let mut saw_root = false;
     while let Some(off) = svg[i..].find('<') {
         i += off + 1;
         let rest = &svg[i..];
-        if rest.starts_with("!--") {
-            match rest.find("-->") {
-                Some(end) => {
-                    i += end + 3;
-                    continue;
-                }
-                None => return Err("unterminated comment".into()),
-            }
-        }
-        if rest.starts_with('?') {
-            match rest.find("?>") {
-                Some(end) => {
-                    i += end + 2;
-                    continue;
-                }
-                None => return Err("unterminated declaration".into()),
-            }
-        }
-        if rest.starts_with('!') {
-            return Err("DOCTYPE and CDATA sections are not allowed".into());
-        }
         let closing = rest.starts_with('/');
         let mut j = i + usize::from(closing);
         let name_start = j;
@@ -144,7 +136,8 @@ fn validate_svg(svg: &str) -> Result<(), String> {
             } else if lower.contains("javascript:")
                 || lower.contains("data:")
                 || lower.contains("expression(")
-                || (lower.contains("url(") && !lower.contains("url(#"))
+                || lower.contains('\\')
+                || !only_local_urls(&lower)
             {
                 return Err(format!("attribute {attr} has a disallowed value"));
             }
