@@ -1,57 +1,8 @@
-# Build the hub binary (and optionally the web client).
+# Build the hub binary. The image carries no web client: set WAVVON_WEB_CLIENT
+# (an https:// address of a built client, or a path mounted into the container)
+# to host one.
 #
-# Normal CI/release build — Wavvon-client checked out to web-client-src/:
-#
-#   docker build -f hub/Dockerfile -t ghcr.io/wavvon/hub:latest .
-#
-# Local build WITHOUT the web client source (produces an API-only image):
-#
-#   docker build -f hub/Dockerfile -t wavvon-hub:dev .
-#
-# docker-compose from the workspace root:
-#
-#   docker compose up
-
-# ── web client build stage ────────────────────────────────────────────────────
-# Technique: a dedicated node:22-slim stage copies the entire build context
-# (which includes web-client-src/ when checked out by CI, or just the Rust
-# workspace otherwise).  The RUN command checks whether the web source landed
-# and only runs npm when it is present.  /web-client always exists in the
-# resulting layer so COPY --from=web-builder in the runtime stage never fails.
-#
-# CI/release: actions/checkout puts Wavvon-client at web-client-src/ in the context
-#   → pnpm install --frozen-lockfile && pnpm --filter wavvon-web build:hub
-#   → /web-client contains the built SPA from apps/web/dist-hub/.
-#   → The *hub* target, not the default one: a hub serves the client for itself
-#     alone, with no add-hub, no directory and no home-hub editor. The user
-#     build (apps/web/dist) is the multi-hub client, hosted elsewhere.
-#   → ENV WAVVON_WEB_CLIENT_DIR=/web-client activates serving.
-#
-# Local `docker build` without web-client-src/:
-#   → /web-client is created but empty; index.html is absent.
-#   → WAVVON_WEB_CLIENT_DIR=/web-client is still set, but the hub's startup
-#     validation will detect the missing index.html and exit with a clear error.
-#   → Override at runtime with -e WAVVON_WEB_CLIENT_DIR= to run API-only.
-FROM node:22-slim AS web-builder
-
-WORKDIR /build-web
-
-# Enable corepack so the pnpm version declared in package.json#packageManager is
-# used automatically (avoids a separate npm install -g pnpm step).
-RUN corepack enable
-
-# Copy the entire build context so we get web-client-src/ when it exists.
-# COPY with a wildcard tolerates absence: `web-client-src*` copies the directory
-# when present and silently skips when absent (Docker copies matching entries only).
-COPY web-client-src* /build-web/web-client-src/
-
-RUN mkdir -p /web-client && \
-    if [ -f /build-web/web-client-src/apps/web/package.json ]; then \
-        cd /build-web/web-client-src && \
-        pnpm install --frozen-lockfile && \
-        pnpm --filter wavvon-web build:hub && \
-        cp -r apps/web/dist-hub/. /web-client/; \
-    fi
+#   docker build -f crates/hub/Dockerfile -t ghcr.io/wavvon/hub:latest .
 
 # ── Rust build stage ──────────────────────────────────────────────────────────
 # Builder and runtime MUST be pinned to the same Debian release: a floating
@@ -101,13 +52,6 @@ VOLUME ["/data"]
 
 COPY --from=builder /build/target/release/wavvon-hub /usr/local/bin/wavvon-hub
 
-# Copy the pre-built web client assets produced by the web-builder stage.
-# The directory always exists (populated in CI builds; empty in local builds
-# without web-client-src/).  WAVVON_WEB_CLIENT_DIR is set to /web-client below;
-# if /web-client is empty (no index.html), the hub will exit with a clear error
-# at startup — override with -e WAVVON_WEB_CLIENT_DIR= to run API-only.
-COPY --from=web-builder /web-client /web-client
-
 # HTTP API
 EXPOSE 3000
 # Voice UDP relay
@@ -121,10 +65,6 @@ ENV WAVVON_VOICE_UDP_PORT=3001
 # ENV WAVVON_FARM_URL=http://farm:4000
 # ENV WAVVON_LOG_FORMAT=json
 # ENV WAVVON_OTLP_ENDPOINT=http://otel-collector:4318
-
-# When the web client was baked in (index.html present), serve it automatically.
-# Overridable at runtime: -e WAVVON_WEB_CLIENT_DIR= (empty) disables serving.
-ENV WAVVON_WEB_CLIENT_DIR=/web-client
 
 USER wavvon
 

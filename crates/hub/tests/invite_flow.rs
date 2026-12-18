@@ -1167,10 +1167,10 @@ async fn join_link_serves_the_web_client_to_a_browser() {
     assert!(json["hub_name"].is_string());
 }
 
-/// With no web client configured there is nothing better to answer with, so
-/// the endpoint keeps its old behaviour rather than 404ing a browser.
+/// With no hosted client and nothing listed, a browser gets the hub's own page
+/// (the hub address to enter in any client); a program still gets the JSON.
 #[tokio::test]
-async fn join_link_falls_back_to_json_when_no_web_client_is_served() {
+async fn join_link_without_a_hosted_client_shows_the_hub_page_to_a_browser() {
     let (server, owner_token) = common::setup_with_owner().await;
 
     let invite: serde_json::Value = server
@@ -1184,6 +1184,13 @@ async fn join_link_falls_back_to_json_when_no_web_client_is_served() {
     let resp = server
         .get(&format!("/join/{code}"))
         .add_header("accept", "text/html")
+        .await;
+    resp.assert_status_success();
+    assert!(resp.text().contains("enter the hub's address"));
+
+    let resp = server
+        .get(&format!("/join/{code}"))
+        .add_header("accept", "application/json")
         .await;
     resp.assert_status_success();
     let json: serde_json::Value = resp.json();

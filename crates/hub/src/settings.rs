@@ -163,28 +163,16 @@ pub const ENV_VAR_HELP: &[(&str, &str, &str)] = &[
          burst above is the allowance for a crowd arriving together.",
     ),
     (
-        "WAVVON_WEB_CLIENT_DIR",
+        "WAVVON_WEB_CLIENT",
         "(unset)",
-        "Path to a directory of pre-built web-client assets. When set, the hub serves the \
-         client at / with SPA fallback (Accept: text/html gets index.html; other requests get \
-         a plain 404). Unset = API-only, no static serving. The official Docker image sets \
-         this to /web-client automatically.",
-    ),
-    (
-        "WAVVON_WEB_CLIENT_URL",
-        "(unset)",
-        "https URL of a built web client (.tar.gz or .zip) to serve at / instead of a local \
-         directory. Requires WAVVON_WEB_CLIENT_SHA256 and cannot be combined with \
-         WAVVON_WEB_CLIENT_DIR. Downloaded once, verified, and cached under \
-         web-client-cache/ in the working directory; a hash mismatch or failed download \
-         stops the hub rather than falling back.",
-    ),
-    (
-        "WAVVON_WEB_CLIENT_SHA256",
-        "(unset)",
-        "Hex SHA-256 of the archive named by WAVVON_WEB_CLIENT_URL. Required with it: the \
-         web client holds its users' keys, so the operator pins an exact build. To upgrade, \
-         change URL and hash together.",
+        "The web client this hub serves at /, if any. With `https://` or `http://` it is \
+         downloaded once (a .tar.gz of the built client) and the copy kept under \
+         web-client-cache/, served on later starts without a download and fetched again only \
+         when this value changes. Any other `<scheme>://` is refused. Without a scheme it is a \
+         path on this machine: a directory with index.html, or a .tar.gz of one (a Windows \
+         drive or UNC path is a path). Unset or empty = no hosted client; a failed download or \
+         a missing index.html stops the hub rather than falling back. Invites then offer the \
+         clients the admin lists in the hub settings.",
     ),
     (
         "WAVVON_APPS_ALLOW_CAMERA",
@@ -320,25 +308,15 @@ pub struct Settings {
     pub trusted_proxy: bool,
     /// Env: WAVVON_TRUSTED_PROXY_FROM
     pub trusted_proxy_from: Option<String>,
-    /// Path to a directory of pre-built web-client assets.
-    ///
-    /// When set, the hub serves the browser client from `/` with SPA fallback:
-    /// unmatched paths that carry `Accept: text/html` get `index.html`; other
+    /// The web client the hub serves from `/`, named by one value: an
+    /// `https://` or `http://` address (downloaded once, the copy kept), or a
+    /// path to a directory with `index.html` or to a `.tar.gz` of one. Unset
+    /// or empty: no hosted client, and no fallback is registered at all.
+    /// Unmatched paths that carry `Accept: text/html` get `index.html`; other
     /// unmatched paths get a plain 404 so API error semantics are preserved.
-    /// When unset the hub is API-only and no fallback is registered at all.
     ///
-    /// Env: WAVVON_WEB_CLIENT_DIR
-    pub web_client_dir: Option<String>,
-    /// `https` URL of a built web client (`.tar.gz` or `.zip`) the hub downloads
-    /// at boot and serves in place of `WAVVON_WEB_CLIENT_DIR`. Needs
-    /// `web_client_sha256`; exclusive with `web_client_dir`.
-    ///
-    /// Env: WAVVON_WEB_CLIENT_URL
-    pub web_client_url: Option<String>,
-    /// SHA-256 (hex) the archive at `web_client_url` must have.
-    ///
-    /// Env: WAVVON_WEB_CLIENT_SHA256
-    pub web_client_sha256: Option<String>,
+    /// Env: WAVVON_WEB_CLIENT
+    pub web_client: Option<String>,
     /// Allow bot mini-apps that declare `requires_camera: true` to receive
     /// camera access in client webview/iframe sandboxes.
     ///
@@ -423,12 +401,9 @@ pub fn load() -> Result<Settings> {
         .set_default("lan_mdns", true)?
         .add_source(config::File::with_name("hub").required(false))
         // `ignore_empty` because in a container an empty value is the *only*
-        // way to clear a baked-in `ENV`. The hub image sets
-        // `WAVVON_WEB_CLIENT_DIR=/web-client` and its own Dockerfile documents
-        // `-e WAVVON_WEB_CLIENT_DIR=` as how to run API-only — which failed
-        // with `'' does not exist`, because without this an empty variable
-        // deserialises as `Some("")` rather than `None`. No setting here wants
-        // an empty string to mean something other than "unset".
+        // way to clear an `ENV` set by the image or the compose file. No
+        // setting here wants an empty string to mean something other than
+        // "unset".
         .add_source(config::Environment::with_prefix("WAVVON").ignore_empty(true))
         .build()?
         .try_deserialize::<Settings>()?;
@@ -608,20 +583,16 @@ mod tests {
     }
 
     /// An empty variable means "unset", because in a container that is the only
-    /// way to clear a baked-in `ENV`. The hub image ships
-    /// `WAVVON_WEB_CLIENT_DIR=/web-client` and its Dockerfile documents
-    /// `-e WAVVON_WEB_CLIENT_DIR=` as the API-only switch; that exited with
-    /// "WAVVON_WEB_CLIENT_DIR '' does not exist" instead, so the documented
-    /// escape hatch did not exist.
+    /// way to clear an `ENV` set elsewhere.
     #[test]
     fn load_treats_an_empty_env_var_as_unset() {
-        std::env::set_var("WAVVON_WEB_CLIENT_DIR", "");
+        std::env::set_var("WAVVON_WEB_CLIENT", "");
         let s = load().expect("an empty variable must not fail the load");
         assert_eq!(
-            s.web_client_dir, None,
-            "empty WAVVON_WEB_CLIENT_DIR must mean API-only, not a path called ''"
+            s.web_client, None,
+            "empty WAVVON_WEB_CLIENT must mean no hosted client, not a path called ''"
         );
-        std::env::remove_var("WAVVON_WEB_CLIENT_DIR");
+        std::env::remove_var("WAVVON_WEB_CLIENT");
     }
 
     /// `config::Environment::with_prefix("WAVVON")` maps `WAVVON_FOO_BAR` to

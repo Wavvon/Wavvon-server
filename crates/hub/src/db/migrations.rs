@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 48;
+pub const SCHEMA_VERSION: i32 = 49;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1043,6 +1043,24 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             sqlx::query("ALTER TABLE dm_messages ADD COLUMN IF NOT EXISTS seq BIGSERIAL")
                 .execute(&mut *conn)
                 .await?;
+        }
+        // The clients an invite offers ("Open with..."), set by the hub admin.
+        // `address` is empty for an installed-app entry; `position` is the
+        // order the admin gave.
+        49 => {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS invite_clients (
+                    id          TEXT PRIMARY KEY,
+                    name        TEXT NOT NULL,
+                    address     TEXT NOT NULL DEFAULT '',
+                    kind        TEXT NOT NULL,
+                    recommended BOOLEAN NOT NULL DEFAULT FALSE,
+                    position    BIGINT NOT NULL DEFAULT 0,
+                    created_at  BIGINT NOT NULL DEFAULT 0
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
         }
         _ => unreachable!("no schema step {version}"),
     }

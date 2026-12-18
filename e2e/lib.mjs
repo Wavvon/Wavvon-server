@@ -283,9 +283,8 @@ export async function hub(name, owner, extraEnv = {}) {
     WAVVON_VOICE_UDP_PORT: String(voicePort),
     WAVVON_PUBLIC_URL: url,
     WAVVON_OWNER_PUBKEY: owner.pubkey,
-    // API-only: nothing here drives a browser, and a hub that insists on a
-    // web-client directory it has not got refuses to start.
-    WAVVON_WEB_CLIENT_DIR: "",
+    // No hosted client: nothing here drives a browser.
+    WAVVON_WEB_CLIENT: "",
     ...extraEnv,
   };
   const boot = async () => {

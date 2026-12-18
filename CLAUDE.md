@@ -134,9 +134,15 @@ of the hub's version; an unchanged version is skipped. It is packaged and
 compiled in one job and published with `--no-verify` from another, so the
 OIDC credential never sits beside a build.
 
-The hub image bundles the web client from the Wavvon-clients tag named in
-`clients.ref`, not from its `develop`: **bump `clients.ref` to the latest
-clients release before a hub release**, or the image ships the older client.
+The hub image carries no web client. `WAVVON_WEB_CLIENT` (and the `web_client`
+key of `hub.toml`) names the one a hub hosts: with `https://` or `http://` it
+is downloaded once and the copy kept under `web-client-cache/` (a changed value
+downloads again), any other `<scheme>://` refuses to start, no scheme is a
+path (a directory with `index.html`, or a `.tar.gz` of one), unset or empty
+hosts nothing. `wavvon-hub setup` asks for it and `--doctor` reports it. Each
+clients release publishes the address to copy; nothing in this repo pins a
+clients version. An invite page (`/join/<code>`) lists the hosted client and
+the entries the admin keeps in `invite_clients` (`/admin/invite-clients`).
 
 Defines every signed envelope type: `HomeHubList`, `SubkeyCert`, `PairingOffer`,
 DM envelopes, prefs blob, recovery request/attestation
