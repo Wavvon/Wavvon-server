@@ -10,6 +10,153 @@ use uuid::Uuid;
 
 const MAX_SVG_BYTES: usize = 50 * 1024;
 
+const ALLOWED_ELEMENTS: &[&str] = &[
+    "svg",
+    "g",
+    "defs",
+    "title",
+    "desc",
+    "path",
+    "circle",
+    "ellipse",
+    "line",
+    "polyline",
+    "polygon",
+    "rect",
+    "text",
+    "tspan",
+    "use",
+    "symbol",
+    "clippath",
+    "mask",
+    "lineargradient",
+    "radialgradient",
+    "stop",
+];
+
+/// Refuses anything that could run script or pull in outside content when the
+/// icon is rendered inline: only a fixed set of drawing elements is accepted,
+/// no event handlers, and links may only point inside the document.
+fn validate_svg(svg: &str) -> Result<(), String> {
+    let bytes = svg.as_bytes();
+    let mut i = 0;
+    let mut saw_root = false;
+    while let Some(off) = svg[i..].find('<') {
+        i += off + 1;
+        let rest = &svg[i..];
+        if rest.starts_with("!--") {
+            match rest.find("-->") {
+                Some(end) => {
+                    i += end + 3;
+                    continue;
+                }
+                None => return Err("unterminated comment".into()),
+            }
+        }
+        if rest.starts_with('?') {
+            match rest.find("?>") {
+                Some(end) => {
+                    i += end + 2;
+                    continue;
+                }
+                None => return Err("unterminated declaration".into()),
+            }
+        }
+        if rest.starts_with('!') {
+            return Err("DOCTYPE and CDATA sections are not allowed".into());
+        }
+        let closing = rest.starts_with('/');
+        let mut j = i + usize::from(closing);
+        let name_start = j;
+        while j < bytes.len()
+            && !bytes[j].is_ascii_whitespace()
+            && bytes[j] != b'>'
+            && bytes[j] != b'/'
+        {
+            j += 1;
+        }
+        let name = svg[name_start..j].to_ascii_lowercase();
+        if !ALLOWED_ELEMENTS.contains(&name.as_str()) {
+            return Err(format!("element <{name}> is not allowed in an icon"));
+        }
+        if !saw_root {
+            if closing || name != "svg" {
+                return Err("the root element must be <svg>".into());
+            }
+            saw_root = true;
+        }
+        loop {
+            while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b'/') {
+                j += 1;
+            }
+            if j >= bytes.len() {
+                return Err("unterminated tag".into());
+            }
+            if bytes[j] == b'>' {
+                j += 1;
+                break;
+            }
+            let attr_start = j;
+            while j < bytes.len()
+                && !bytes[j].is_ascii_whitespace()
+                && bytes[j] != b'='
+                && bytes[j] != b'>'
+                && bytes[j] != b'/'
+            {
+                j += 1;
+            }
+            let attr = svg[attr_start..j].to_ascii_lowercase();
+            let mut value = String::new();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let q = bytes[j];
+                    let vs = j + 1;
+                    match bytes[vs..].iter().position(|&b| b == q) {
+                        Some(len) => {
+                            value = svg[vs..vs + len].to_string();
+                            j = vs + len + 1;
+                        }
+                        None => return Err("unterminated attribute value".into()),
+                    }
+                } else {
+                    let vs = j;
+                    while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                        j += 1;
+                    }
+                    value = svg[vs..j].to_string();
+                }
+            }
+            let lower = value.to_ascii_lowercase();
+            if attr.starts_with("on") {
+                return Err(format!("event handler attribute {attr} is not allowed"));
+            }
+            if attr == "href" || attr == "xlink:href" {
+                if !value.trim_start().starts_with('#') {
+                    return Err("links must point inside the icon".into());
+                }
+            } else if lower.contains("javascript:")
+                || lower.contains("data:")
+                || lower.contains("expression(")
+                || (lower.contains("url(") && !lower.contains("url(#"))
+            {
+                return Err(format!("attribute {attr} has a disallowed value"));
+            }
+        }
+        i = j;
+    }
+    if !saw_root {
+        return Err("content is not an SVG document".into());
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct HubIconResponse {
     pub id: String,
@@ -81,6 +228,12 @@ pub async fn create_icon(
             "SVG content exceeds 50 KB limit".into(),
         ));
     }
+    validate_svg(&req.svg_content).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("Unsafe or invalid SVG: {e}"),
+        )
+    })?;
 
     let id = Uuid::new_v4().to_string();
     let now = crate::auth::handlers::unix_timestamp();
