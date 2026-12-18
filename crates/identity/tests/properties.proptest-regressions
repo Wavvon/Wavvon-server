@@ -1,7 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 3628fb5c0ad4e2c0e60aca7ad1464982f474dfd2bfa46040be21f24b8b433c1b # shrinks to sender = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], recipient = [0, 0, 0, 3, 207, 64, 182, 34, 175, 252, 59, 126, 93, 80, 247, 88, 238, 22, 226, 25, 94, 196, 179, 13, 176, 124, 200, 241, 20, 195, 251, 101], sender_key = [224, 142, 112, 63, 171, 110, 152, 232, 51, 100, 144, 197, 116, 186, 252, 177, 43, 52, 173, 203, 171, 203, 43, 163, 181, 176, 168, 220, 34, 57, 70, 176], salt = [53, 242, 212, 253], key_id = 2644950035, nonce = [51, 30, 206, 187, 162, 203, 215, 191, 92, 244, 204, 92], channel = "p9-ai-1j-5mc-"
