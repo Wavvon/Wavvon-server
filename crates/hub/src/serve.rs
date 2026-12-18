@@ -141,14 +141,15 @@ pub async fn run(
          voice fails silently when the port is blocked.",
         voice_udp_port
     );
-    match settings.web_client_dir.as_deref() {
-        Some(dir) => tracing::info!("web client: serving from {dir}"),
-        None => match settings.web_client_url.as_deref() {
-            Some(url) => tracing::info!("web client: serving the pinned download from {url}"),
-            None => tracing::info!(
-                "web client: disabled (set WAVVON_WEB_CLIENT_DIR or WAVVON_WEB_CLIENT_URL to enable)"
-            ),
-        },
+    match settings
+        .web_client
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+    {
+        Some(value) => tracing::info!("web client: {value}"),
+        None => tracing::info!(
+            "web client: none hosted (set WAVVON_WEB_CLIENT to an address or a path to serve one)"
+        ),
     }
 
     if is_new {
@@ -696,13 +697,14 @@ pub async fn run(
     // Load and validate the web client directory when configured.
     // Fail fast here so a misconfigured path doesn't silently result in a
     // running hub that 404s everything at /.
-    let web_client_dir = match wavvon_hub::web_client_fetch::resolve_settings(&settings).await {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::error!("web client configuration error: {e:#}");
-            std::process::exit(1);
-        }
-    };
+    let web_client_dir =
+        match wavvon_hub::web_client_fetch::resolve(settings.web_client.as_deref()).await {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::error!("web client configuration error: {e:#}");
+                std::process::exit(1);
+            }
+        };
     let web_client_cfg = match web_client_dir {
         Some(dir) => match wavvon_hub::web_client::WebClientConfig::load(&dir) {
             Ok(cfg) => {

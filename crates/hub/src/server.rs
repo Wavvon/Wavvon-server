@@ -136,10 +136,12 @@ pub fn create_router_full(
             get(
                 move |state: axum::extract::State<Arc<AppState>>,
                       path: axum::extract::Path<String>,
+                      query: axum::extract::Query<std::collections::HashMap<String, String>>,
                       headers: axum::http::HeaderMap| {
                     let index = join_index_html.clone();
                     async move {
-                        routes::invites::get_join_page_or_info(state, path, headers, index).await
+                        routes::invites::get_join_page_or_info(state, path, query, headers, index)
+                            .await
                     }
                 },
             )
@@ -210,6 +212,7 @@ pub fn create_router_full(
     let api_router = Router::new()
         .route("/health", get(routes::health::get_health))
         .route("/info", get(routes::health::info))
+        .route("/invite-clients", get(routes::invite_clients::list_public))
         .route("/metrics", get(routes::metrics::metrics))
         .route("/hub", axum::routing::patch(routes::hub::update_hub))
         .route("/hub/members", get(routes::hub::list_members))
@@ -544,6 +547,19 @@ pub fn create_router_full(
         .route(
             "/users/{pubkey}/roles/{role_id}",
             put(routes::roles::assign_role).delete(routes::roles::remove_role),
+        )
+        .route(
+            "/admin/invite-clients",
+            get(routes::invite_clients::list_admin).post(routes::invite_clients::create),
+        )
+        .route(
+            "/admin/invite-clients/order",
+            axum::routing::put(routes::invite_clients::reorder),
+        )
+        .route(
+            "/admin/invite-clients/{id}",
+            axum::routing::patch(routes::invite_clients::update)
+                .delete(routes::invite_clients::remove),
         )
         .route(
             "/invites",

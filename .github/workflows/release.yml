@@ -60,18 +60,6 @@ jobs:
       - name: Checkout hub repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Read the pinned clients release
-        id: clients-ref
-        run: echo "ref=$(tr -d '[:space:]' < clients.ref)" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout Wavvon-clients (for web client build)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: Wavvon/Wavvon-clients
-          ref: ${{ steps.clients-ref.outputs.ref }}
-          path: web-client-src
-          persist-credentials: false
-
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:

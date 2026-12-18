@@ -66,6 +66,7 @@ mod hub_wizard_flow;
 mod identity_flow;
 mod incoming_webhooks_flow;
 mod internal_error_body_flow;
+mod invite_clients_flow;
 mod invite_flow;
 mod lan_mode_flow;
 mod leave_hub_flow;

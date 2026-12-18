@@ -1,23 +1,35 @@
-//! Pinned web-client download: verify, refuse, cache. A local axum server
-//! stands in for the archive host, so no internet is needed.
+//! The hosted web client's source (`WAVVON_WEB_CLIENT`): download once, keep,
+//! serve a path, refuse the rest. A local axum server stands in for the archive
+//! host, so no internet is needed.
 
 use std::path::Path;
 
 use axum::routing::get;
 use axum::Router;
-use sha2::{Digest, Sha256};
-use wavvon_hub::web_client_fetch::ensure;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
-async fn serve(body: Vec<u8>) -> String {
-    let app = Router::new().route("/c.tgz", get(move || async move { body.clone() }));
+use wavvon_hub::web_client_fetch::resolve_in;
+
+/// Serves `body` at `/c.tgz` and counts the requests it gets.
+async fn serve(body: Vec<u8>) -> (String, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = Router::new().route(
+        "/c.tgz",
+        get(move || {
+            let body = body.clone();
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                body
+            }
+        }),
+    );
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-    format!("http://{addr}/c.tgz")
-}
-
-fn sha(b: &[u8]) -> String {
-    hex::encode(Sha256::digest(b))
+    (format!("http://{addr}/c.tgz"), hits)
 }
 
 fn tgz(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -57,84 +69,131 @@ fn read(dir: &Path, f: &str) -> String {
 }
 
 #[tokio::test]
-async fn matching_hash_unpacks_and_second_boot_needs_no_network() {
+async fn an_address_is_downloaded_once_and_the_copy_serves_the_next_start() {
     let archive = tgz(&[("index.html", b"<html></html>"), ("app/a.js", b"1")]);
-    let url = serve(archive.clone()).await;
+    let (url, hits) = serve(archive).await;
     let c = cache();
-    let dir = ensure(&url, &sha(&archive), true, c.path()).await.unwrap();
+    let dir = resolve_in(Some(&url), c.path()).await.unwrap().unwrap();
     assert_eq!(read(&dir, "index.html"), "<html></html>");
     assert_eq!(read(&dir, "app/a.js"), "1");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    let again = ensure(
-        "http://127.0.0.1:1/gone.tgz",
-        &sha(&archive),
-        true,
-        c.path(),
-    )
-    .await
-    .unwrap();
+    let again = resolve_in(Some(&url), c.path()).await.unwrap().unwrap();
     assert_eq!(again, dir);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "the kept copy needs no request"
+    );
 }
 
 #[tokio::test]
-async fn zip_with_a_single_top_level_directory_works() {
-    let archive = zipped(&[("dist/index.html", b"hi")]);
-    let url = serve(archive.clone()).await;
+async fn a_changed_address_downloads_the_new_client_and_drops_the_old_copy() {
+    let (first, _) = serve(tgz(&[("index.html", b"one")])).await;
+    let (second, hits) = serve(tgz(&[("index.html", b"two")])).await;
     let c = cache();
-    let dir = ensure(&url, &sha(&archive), true, c.path()).await.unwrap();
+    let a = resolve_in(Some(&first), c.path()).await.unwrap().unwrap();
+    let b = resolve_in(Some(&second), c.path()).await.unwrap().unwrap();
+    assert_eq!(read(&b, "index.html"), "two");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(
+        !a.exists(),
+        "the copy of an address no longer configured goes"
+    );
+}
+
+#[tokio::test]
+async fn a_zip_with_a_single_top_level_directory_works() {
+    let (url, _) = serve(zipped(&[("dist/index.html", b"hi")])).await;
+    let c = cache();
+    let dir = resolve_in(Some(&url), c.path()).await.unwrap().unwrap();
     assert_eq!(read(&dir, "index.html"), "hi");
 }
 
 #[tokio::test]
-async fn mismatch_is_refused_naming_url_and_both_hashes() {
-    let archive = tgz(&[("index.html", b"x")]);
-    let url = serve(archive.clone()).await;
-    let pin = "ab".repeat(32);
+async fn another_scheme_stops_the_start_and_names_what_is_supported() {
     let c = cache();
-    let e = format!(
-        "{:#}",
-        ensure(&url, &pin, true, c.path()).await.unwrap_err()
-    );
+    let e = resolve_in(Some("ftp://nas/web.tar.gz"), c.path())
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(
-        e.contains(&url) && e.contains(&pin) && e.contains(&sha(&archive)),
+        e.contains("ftp://") && e.contains("https://") && e.contains("path"),
         "{e}"
     );
-    assert!(!c.path().join(&pin).exists(), "nothing cached on mismatch");
 }
 
 #[tokio::test]
-async fn unreachable_url_is_an_error() {
+async fn unset_or_empty_hosts_nothing() {
     let c = cache();
-    let pin = "cd".repeat(32);
-    let e = ensure("http://127.0.0.1:1/c.tgz", &pin, true, c.path()).await;
-    assert!(e.is_err());
+    assert!(resolve_in(None, c.path()).await.unwrap().is_none());
+    assert!(resolve_in(Some(""), c.path()).await.unwrap().is_none());
 }
 
 #[tokio::test]
-async fn private_hosts_and_plain_http_need_the_operator_opt_in() {
-    let archive = tgz(&[("index.html", b"x")]);
-    let url = serve(archive.clone()).await;
+async fn a_directory_path_is_served_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("index.html"), "x").unwrap();
     let c = cache();
-    assert!(ensure(&url, &sha(&archive), false, c.path()).await.is_err());
+    let got = resolve_in(Some(dir.path().to_str().unwrap()), c.path())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, dir.path());
+}
+
+#[tokio::test]
+async fn a_tar_gz_path_is_unpacked_on_each_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("client.tar.gz");
+    std::fs::write(&file, tgz(&[("index.html", b"v1")])).unwrap();
+    let c = cache();
+    let got = resolve_in(Some(file.to_str().unwrap()), c.path())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read(&got, "index.html"), "v1");
+
+    std::fs::write(&file, tgz(&[("index.html", b"v2")])).unwrap();
+    let got = resolve_in(Some(file.to_str().unwrap()), c.path())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read(&got, "index.html"), "v2");
+}
+
+#[tokio::test]
+async fn a_missing_path_or_a_directory_without_index_html_is_an_error() {
+    let c = cache();
+    assert!(resolve_in(Some("/nonexistent/wavvon-client"), c.path())
+        .await
+        .is_err());
+    let empty = tempfile::tempdir().unwrap();
+    assert!(resolve_in(Some(empty.path().to_str().unwrap()), c.path())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn an_unreachable_address_is_an_error_not_a_fallback() {
+    let c = cache();
+    assert!(resolve_in(Some("http://127.0.0.1:1/c.tgz"), c.path())
+        .await
+        .is_err());
 }
 
 #[tokio::test]
 async fn parent_dir_entries_are_refused() {
-    let archive = tgz(&[("index.html", b"x"), ("../evil", b"y")]);
-    let url = serve(archive.clone()).await;
+    let (url, _) = serve(tgz(&[("index.html", b"x"), ("../evil", b"y")])).await;
     let c = cache();
-    let e = ensure(&url, &sha(&archive), true, c.path())
-        .await
-        .unwrap_err();
+    let e = resolve_in(Some(&url), c.path()).await.unwrap_err();
     assert!(format!("{e:#}").contains("escapes"), "{e:#}");
     assert!(!c.path().join("evil").exists());
-    assert!(!c.path().join(sha(&archive)).exists());
 }
 
 #[tokio::test]
 async fn an_archive_without_index_html_is_refused() {
-    let archive = tgz(&[("readme.txt", b"x")]);
-    let url = serve(archive.clone()).await;
+    let (url, _) = serve(tgz(&[("readme.txt", b"x")])).await;
     let c = cache();
-    assert!(ensure(&url, &sha(&archive), true, c.path()).await.is_err());
+    assert!(resolve_in(Some(&url), c.path()).await.is_err());
 }

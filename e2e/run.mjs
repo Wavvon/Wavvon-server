@@ -907,7 +907,7 @@ try {
       WAVVON_VOICE_UDP_PORT: String(voicePort),
       WAVVON_PUBLIC_URL: url,
       WAVVON_OWNER_PUBKEY: owner.pubkey,
-      WAVVON_WEB_CLIENT_DIR: "",
+      WAVVON_WEB_CLIENT: "",
     };
     const startHub = (name, bin) => start(name, bin, [], { cwd: root, env: bundledEnv });
     const runHub = (name, bin, args) => run(name, bin, args, { cwd: root, env: bundledEnv });
@@ -3285,7 +3285,7 @@ try {
         WAVVON_VOICE_UDP_PORT: String(voicePort),
         WAVVON_PUBLIC_URL: url,
         WAVVON_OWNER_PUBKEY: owner.pubkey,
-        WAVVON_WEB_CLIENT_DIR: "",
+        WAVVON_WEB_CLIENT: "",
       };
       const boot = async (name) => {
         const e = start(name, hubBinary(), [], { cwd: root, env });

@@ -221,6 +221,10 @@ pub const CAPABILITIES: &[&str] = &[
     // `note`, and no longer `lang`: the field set changed, and the input
     // refuses unknown fields, so a client sends the new ones only here.
     "hub.widgets.layout",
+    // `GET /invite-clients` (public) lists the clients an invite offers, and
+    // `/admin/invite-clients` lets `hub.settings` list, add, edit, reorder and
+    // remove them. A client shows the editor only where this is present.
+    "invite.clients",
     // `POST /invites` accepts `bound_pubkey`: the invite admits that identity
     // and nobody else, and redeeming it also satisfies the admission
     // challenge. A client that cannot see this string must not offer the

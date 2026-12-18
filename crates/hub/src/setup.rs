@@ -58,6 +58,9 @@ OPTIONS:
   --template <PRESET>      Starting template: gaming | community | minimal
   --mode <MODE>            Deployment mode: public | lan
   --domain <DOMAIN>        Public domain (required when --mode public)
+  --web-client <VALUE>     Web client the hub hosts: an https:// or http:// address of a
+                           built client (.tar.gz), or a path. Omit for none; invites then
+                           offer the clients you list in the hub settings
   --out <DIR>              Output directory (default: ./wavvon-hub)
   --start                  Run `docker compose up -d` after generating files
   --non-interactive, --yes Never prompt, even on a TTY; fail on missing fields
@@ -65,7 +68,7 @@ OPTIONS:
 
 Every flag has a matching environment variable, so the wizard is fully
 scriptable with no TTY: WAVVON_SETUP_NAME, WAVVON_SETUP_TEMPLATE,
-WAVVON_SETUP_MODE, WAVVON_SETUP_DOMAIN, WAVVON_SETUP_OUT,
+WAVVON_SETUP_MODE, WAVVON_SETUP_DOMAIN, WAVVON_SETUP_WEB_CLIENT, WAVVON_SETUP_OUT,
 WAVVON_SETUP_START (true/1), WAVVON_SETUP_NON_INTERACTIVE (true/1).
 Flags take precedence over environment variables. When stdin is not a TTY,
 the wizard behaves as if --non-interactive were passed.
@@ -79,6 +82,7 @@ pub struct SetupInputs {
     pub template: Option<String>,
     pub mode: Option<String>,
     pub domain: Option<String>,
+    pub web_client: Option<String>,
     pub out_dir: Option<String>,
     pub start: bool,
     pub non_interactive: bool,
@@ -103,6 +107,8 @@ pub struct SetupConfig {
     pub name: String,
     pub template: String,
     pub mode: DeploymentMode,
+    /// Value for `WAVVON_WEB_CLIENT`; `None` hosts no client.
+    pub web_client: Option<String>,
     pub out_dir: PathBuf,
     pub start: bool,
 }
@@ -153,6 +159,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<SetupInputs, String> {
             "--template" => inputs.template = Some(next_value(args, &mut i, "--template")?),
             "--mode" => inputs.mode = Some(next_value(args, &mut i, "--mode")?),
             "--domain" => inputs.domain = Some(next_value(args, &mut i, "--domain")?),
+            "--web-client" => inputs.web_client = Some(next_value(args, &mut i, "--web-client")?),
             "--out" => inputs.out_dir = Some(next_value(args, &mut i, "--out")?),
             "--start" => {
                 inputs.start = true;
@@ -196,6 +203,9 @@ pub fn merge_env(inputs: &mut SetupInputs) {
     }
     if inputs.domain.is_none() {
         inputs.domain = std::env::var("WAVVON_SETUP_DOMAIN").ok();
+    }
+    if inputs.web_client.is_none() {
+        inputs.web_client = std::env::var("WAVVON_SETUP_WEB_CLIENT").ok();
     }
     if inputs.out_dir.is_none() {
         inputs.out_dir = std::env::var("WAVVON_SETUP_OUT").ok();
@@ -270,6 +280,15 @@ fn prompt_missing(inputs: &mut SetupInputs) -> Result<(), String> {
         inputs.domain = Some(domain);
     }
 
+    if inputs.web_client.is_none() {
+        let client: String = Input::with_theme(&theme)
+            .with_prompt("Web client to host (https:// address of a built client; empty for none)")
+            .allow_empty(true)
+            .interact_text()
+            .map_err(prompt_err)?;
+        inputs.web_client = Some(client);
+    }
+
     if inputs.out_dir.is_none() {
         let out: String = Input::with_theme(&theme)
             .with_prompt("Output directory")
@@ -339,10 +358,17 @@ pub fn validate(inputs: SetupInputs) -> Result<SetupConfig, String> {
 
     let out_dir = PathBuf::from(inputs.out_dir.unwrap_or_else(|| "./wavvon-hub".to_string()));
 
+    let web_client = inputs
+        .web_client
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    crate::web_client_fetch::classify(web_client.as_deref()).map_err(|e| e.to_string())?;
+
     Ok(SetupConfig {
         name,
         template,
         mode,
+        web_client,
         out_dir,
         start: inputs.start,
     })
@@ -410,6 +436,28 @@ fn render_env(cfg: &SetupConfig, db_password: &str) -> String {
             out.push_str("# LAN mode: self-signed trust, private-address guard, mDNS advert.\n");
             out.push_str("# See docs/docs/lan-mode.md.\n");
             out.push_str("WAVVON_LAN_MODE=true\n");
+        }
+    }
+    out.push('\n');
+    match &cfg.web_client {
+        Some(value) => {
+            out.push_str(
+                "# The web client this hub hosts (an https:// address is downloaded once and\n",
+            );
+            out.push_str(
+                "# kept; change the value to fetch another). Remove the line to host none.\n",
+            );
+            out.push_str(&format!("WAVVON_WEB_CLIENT={value}\n"));
+        }
+        None => {
+            out.push_str(
+                "# No web client is hosted. Set WAVVON_WEB_CLIENT to an https:// address of a\n",
+            );
+            out.push_str(
+                "# built client (.tar.gz) to serve one; until then invites offer the clients\n",
+            );
+            out.push_str("# listed in the hub settings.\n");
+            out.push_str("# WAVVON_WEB_CLIENT=\n");
         }
     }
     out.push('\n');
@@ -576,6 +624,7 @@ mod tests {
             template: Some(template.to_string()),
             mode: Some(mode.to_string()),
             domain: domain.map(|d| d.to_string()),
+            web_client: None,
             out_dir: None,
             start: false,
             non_interactive: true,
@@ -642,6 +691,7 @@ mod tests {
             template: Some("gaming".to_string()), // flag already set — env must not override
             mode: None,
             domain: None,
+            web_client: None,
             out_dir: None,
             start: false,
             non_interactive: false,

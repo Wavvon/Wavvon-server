@@ -802,18 +802,21 @@ struct InviteRow {
 
 /// GET /join/:code — the same URL for a person and for a program.
 ///
-/// This is the link an operator pastes into a chat, so opening it in a browser
-/// has to land in the web client. It used to answer JSON unconditionally, which
-/// meant a new user’s first contact with Wavvon was
-/// `{"code":…,"hub_name":…}` on a white page. A request that accepts HTML now
-/// gets the client (which reads the code back out of the path); anything else,
-/// including every API caller, still gets the preview JSON.
+/// This is the link an operator pastes into a chat. A request that does not
+/// accept HTML (every API caller) gets the preview JSON. A browser gets:
 ///
-/// `index_html` is `None` when the hub serves no web client, and then there is
-/// nothing better to answer with than the JSON.
+/// - the hosted web client straight away, when the hub hosts one and the admin
+///   lists no other client (the client reads the code back out of the path), or
+///   when it asks for it with `?client=hosted`;
+/// - otherwise the hub's own "Open with..." page: the hosted client if there
+///   is one, then the admin's entries, or the hub's address to enter in any
+///   client when there is nothing to list.
+///
+/// `index_html` is `None` when the hub hosts no client.
 pub async fn get_join_page_or_info(
     State(state): State<Arc<AppState>>,
     Path(code): Path<String>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
     headers: HeaderMap,
     index_html: Option<Arc<[u8]>>,
 ) -> Response {
@@ -821,23 +824,81 @@ pub async fn get_join_page_or_info(
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|accept| accept.contains("text/html"));
+    if !wants_html {
+        return join_info_response(state, code).await;
+    }
 
-    if wants_html {
-        if let Some(bytes) = index_html {
-            return crate::web_client::with_html_csp(
-                (
-                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                    bytes.to_vec(),
-                )
-                    .into_response(),
-            );
+    let serve_client = |bytes: &Arc<[u8]>| {
+        crate::web_client::with_html_csp(
+            (
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                bytes.to_vec(),
+            )
+                .into_response(),
+        )
+    };
+    if let Some(bytes) = &index_html {
+        if query.get("client").map(String::as_str) == Some("hosted") {
+            return serve_client(bytes);
+        }
+    }
+    let entries = match crate::routes::invite_clients::list_entries(&state.db).await {
+        Ok(entries) => entries,
+        Err((status, message)) => return (status, message).into_response(),
+    };
+    if let Some(bytes) = &index_html {
+        if entries.is_empty() {
+            return serve_client(bytes);
         }
     }
 
+    let info = match get_join_info(State(state.clone()), Path(code.clone())).await {
+        Ok(json) => json.0,
+        Err((status, message)) => return (status, message).into_response(),
+    };
+    let code = normalize_code(&code);
+    let base = hub_base(&state, &headers).await;
+    let hosted_href = index_html
+        .is_some()
+        .then(|| format!("{base}/join/{code}?client=hosted"));
+    let page = crate::routes::join_page::render(
+        info["hub_name"].as_str().unwrap_or_default(),
+        &base,
+        &code,
+        hosted_href.as_deref(),
+        &entries,
+    );
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                crate::routes::join_page::PAGE_CSP,
+            ),
+        ],
+        page,
+    )
+        .into_response()
+}
+
+async fn join_info_response(state: Arc<AppState>, code: String) -> Response {
     match get_join_info(State(state), Path(code)).await {
         Ok(json) => json.into_response(),
         Err((status, message)) => (status, message).into_response(),
     }
+}
+
+/// The hub's own address for the links the page builds: its public URL, else
+/// what the browser reached it by.
+async fn hub_base(state: &AppState, headers: &HeaderMap) -> String {
+    let public = state.public_url().await;
+    if !public.is_empty() {
+        return public;
+    }
+    let header_str = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let host = header_str("host").unwrap_or("localhost");
+    let scheme = header_str("x-forwarded-proto").unwrap_or("http");
+    format!("{scheme}://{host}")
 }
 
 /// Members, and connected members minus the invisible ones as the roster
