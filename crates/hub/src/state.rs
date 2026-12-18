@@ -520,6 +520,23 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// The hub's own public address, without a trailing slash: its public URL,
+    /// else the `hub_url` setting. Empty when it knows neither, so callers
+    /// emit a relative path or an empty field rather than a made-up host.
+    pub async fn public_url(&self) -> String {
+        let canonical = self.canonical_url.read().await.clone();
+        if let Some(url) = canonical.filter(|u| !u.is_empty()) {
+            return url.trim_end_matches('/').to_string();
+        }
+        sqlx::query_scalar::<_, String>("SELECT value FROM hub_settings WHERE key = 'hub_url'")
+            .fetch_optional(&self.db)
+            .await
+            .ok()
+            .flatten()
+            .map(|u| u.trim_end_matches('/').to_string())
+            .unwrap_or_default()
+    }
+
     /// Close every WebSocket a pubkey has open, voice included.
     ///
     /// A socket is authenticated once, at the handshake, so deleting the

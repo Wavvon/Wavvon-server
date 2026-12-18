@@ -104,7 +104,7 @@ pub async fn dispatch_event(state: &Arc<AppState>, event: &HubEvent) {
         return;
     }
 
-    let hub_url = crate::apps::dispatch::hub_url_public(state).await;
+    let hub_url = state.public_url().await;
     let hub_pubkey = state.hub_identity.public_key_hex();
 
     for sub in subs {

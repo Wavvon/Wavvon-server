@@ -183,7 +183,7 @@ pub async fn publish_hub_event_from(
     // for hub events (see module doc above), so we call directly rather than
     // subscribing to one. Delivery tasks are spawned internally and never
     // block this function.
-    let hub_url = crate::apps::dispatch::hub_url_public(state).await;
+    let hub_url = state.public_url().await;
     let mut envelope = HubEvent::new(seq, event_type, hub_url.as_str(), now, payload);
     envelope.actor_pubkey = actor_pubkey.map(str::to_string);
     envelope.target_pubkey = target_pubkey.map(str::to_string);
@@ -359,7 +359,7 @@ pub async fn events_for_app(
     .await
     .unwrap_or_default();
 
-    let hub_url = crate::apps::dispatch::hub_url_public(state).await;
+    let hub_url = state.public_url().await;
     let mut events = Vec::new();
 
     for row in rows {

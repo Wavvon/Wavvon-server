@@ -859,3 +859,43 @@ async fn a_command_is_one_apps_and_only_where_it_can_read() {
         "an app that cannot read the channel never hears the command"
     );
 }
+
+/// A hub that knows no public address reports an empty `hub_url`, never a
+/// made-up host; once it has one (public URL first, else the setting) the
+/// envelope carries it.
+#[tokio::test]
+async fn an_event_envelope_names_the_hub_by_its_own_address_or_not_at_all() {
+    let server = common::setup().await;
+    grant_apps_register(&server).await;
+    let (_app, token) = register_app(&server, "Addr").await;
+    server
+        .put("/me/app/subscriptions")
+        .authorization_bearer(&token)
+        .json(&json!({ "subscriptions": [{ "event": "ping.one" }] }))
+        .await
+        .assert_status_success();
+    let state = server.state_arc();
+    let publish = || {
+        wavvon_hub::apps::events::publish_hub_event(&state, "ping.one", None, None, None, json!({}))
+    };
+    let hub_url = || async {
+        let all: Vec<serde_json::Value> = server
+            .get("/me/events")
+            .authorization_bearer(&token)
+            .await
+            .json();
+        all[0]["hub_url"].as_str().unwrap().to_string()
+    };
+
+    publish().await;
+    assert_eq!(hub_url().await, "");
+    sqlx::query(
+        "INSERT INTO hub_settings (key, value) VALUES ('hub_url', 'https://setting.example/')",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(hub_url().await, "https://setting.example");
+    *state.canonical_url.write().await = Some("https://public.example".to_string());
+    assert_eq!(hub_url().await, "https://public.example");
+}
