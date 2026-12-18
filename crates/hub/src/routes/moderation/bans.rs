@@ -48,6 +48,7 @@ pub async fn ban_user(
         Some(_) => MODERATION_BAN_TEMPORARY,
         None => MODERATION_BAN_PERMANENT,
     };
+    crate::routes::input::require_known_user(&state.db, &req.target_public_key).await?;
     require_can_moderate(&state, &user.public_key, &req.target_public_key, needed).await?;
     if needed == MODERATION_BAN_TEMPORARY
         && is_permanent(&state, "bans", &req.target_public_key).await?
@@ -249,6 +250,7 @@ pub async fn mute_user(
     user: AuthUser,
     Json(req): Json<MuteRequest>,
 ) -> Result<(StatusCode, Json<MuteResponse>), (StatusCode, String)> {
+    crate::routes::input::require_known_user(&state.db, &req.target_public_key).await?;
     require_can_moderate(
         &state,
         &user.public_key,

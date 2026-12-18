@@ -102,6 +102,7 @@ pub async fn create_role(
         ));
     }
 
+    let name = crate::routes::input::clean_name(&req.name, "Role name")?;
     permissions::validate_permissions(req.permissions.iter().map(String::as_str))?;
     perms.require_can_grant(req.permissions.iter().map(String::as_str))?;
 
@@ -121,7 +122,7 @@ pub async fn create_role(
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
         .bind(&id)
-        .bind(&req.name)
+        .bind(&name)
         .bind(req.priority)
         .bind(req.display_separately)
         .bind(now)
@@ -133,7 +134,7 @@ pub async fn create_role(
         .await
         .map_err(|e| {
             if matches!(&e, sqlx::Error::Database(dbe) if dbe.code().is_some_and(|c| c == "23505")) {
-                (StatusCode::CONFLICT, format!("Role '{}' already exists", req.name))
+                (StatusCode::CONFLICT, format!("Role '{name}' already exists"))
             } else {
                 (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"))
             }
@@ -153,7 +154,7 @@ pub async fn create_role(
         StatusCode::CREATED,
         Json(RoleResponse {
             id,
-            name: req.name,
+            name,
             permissions: req.permissions,
             priority: req.priority,
             display_separately: req.display_separately,
@@ -194,6 +195,11 @@ pub async fn update_role(
 
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(ROLES_MANAGE)?;
+    let new_name = req
+        .name
+        .as_deref()
+        .map(|n| crate::routes::input::clean_name(n, "Role name"))
+        .transpose()?;
 
     let existing = get_role(&state.db, &role_id).await?;
     if existing.priority >= perms.max_priority {
@@ -233,7 +239,7 @@ pub async fn update_role(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     }
 
-    if let Some(ref name) = req.name {
+    if let Some(ref name) = new_name {
         sqlx::query("UPDATE roles SET name = $1 WHERE id = $2")
             .bind(name)
             .bind(&role_id)
@@ -408,6 +414,7 @@ pub async fn assign_role(
 ) -> Result<StatusCode, (StatusCode, String)> {
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(ROLES_MANAGE)?;
+    crate::routes::input::require_known_user(&state.db, &public_key).await?;
 
     let role = get_role(&state.db, &role_id).await?;
     if role.priority >= perms.max_priority {

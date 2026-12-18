@@ -114,6 +114,16 @@ pub async fn set_talk_power(
 ) -> Result<StatusCode, (StatusCode, String)> {
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(CHANNELS_MANAGE)?;
+    crate::routes::input::require_talk_power(req.min_talk_power, "min_talk_power")?;
+
+    let exists: Option<i64> = sqlx::query_scalar("SELECT 1::BIGINT FROM channels WHERE id = $1")
+        .bind(&channel_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(crate::routes::input::db_error)?;
+    if exists.is_none() {
+        return Err((StatusCode::NOT_FOUND, "Channel not found".to_string()));
+    }
 
     sqlx::query(
         "INSERT INTO channel_settings (channel_id, min_talk_power) VALUES ($1, $2)
