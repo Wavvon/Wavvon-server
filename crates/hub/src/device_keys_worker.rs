@@ -136,6 +136,20 @@ async fn merge_last_seen(state: &AppState, master: &str, hub: &str) {
 /// refuses a detached paired subkey's open sessions, and announces the change.
 pub async fn detach_idle(state: &AppState) {
     let now = crate::auth::handlers::unix_timestamp();
+    let timed: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT identity_id FROM device_keys
+          WHERE detached_at IS NULL AND max_idle_days > 0",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    for identity_id in timed {
+        if let Err(e) =
+            crate::routes::device_keys::purge_dead_policies(&state.db, &identity_id).await
+        {
+            tracing::warn!("device_keys_worker: policy purge failed: {e}");
+        }
+    }
     let due = match sqlx::query(
         "UPDATE device_keys d SET detached_at = $1
           WHERE d.detached_at IS NULL AND d.max_idle_days > 0
