@@ -181,6 +181,56 @@ async fn records_reach_the_peers_and_keys_are_addressed_by_device() {
 }
 
 #[tokio::test]
+async fn the_record_is_on_every_roster_a_client_can_learn_a_participant_from() {
+    let (hub, _state, _g) = start_real_hub("voice-roster-keys").await;
+    let alice = member(&hub, "laptop").await;
+    let bob = member(&hub, "phone").await;
+    let channel = voice_channel(&hub, &alice.token).await;
+
+    let mut alice_ws = connect(&hub, &alice.token).await;
+    send(&mut alice_ws, join(&channel, Some(&alice.record))).await;
+    wait_for(&mut alice_ws, "voice_joined").await;
+    let mut bob_ws = connect(&hub, &bob.token).await;
+    send(&mut bob_ws, join(&channel, Some(&bob.record))).await;
+    wait_for(&mut bob_ws, "voice_joined").await;
+
+    let entry_of = |v: &Value, owner: &Owner| -> Value {
+        v["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["public_key"] == owner.id)
+            .cloned()
+            .expect("participant is listed")
+    };
+
+    let update = loop {
+        let v = wait_for(&mut alice_ws, "voice_roster_update").await;
+        if v["participants"].as_array().unwrap().len() == 2 {
+            break v;
+        }
+    };
+    assert_eq!(entry_of(&update, &bob.owner)["device_record"], bob.record);
+    assert_eq!(
+        entry_of(&update, &alice.owner)["device_record"],
+        alice.record
+    );
+
+    let listed: Value = reqwest::Client::new()
+        .get(format!("{hub}/voice/participants"))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let room = serde_json::json!({ "participants": listed[&channel] });
+    assert_eq!(entry_of(&room, &bob.owner)["device_record"], bob.record);
+    assert_eq!(entry_of(&room, &alice.owner)["device_record"], alice.record);
+}
+
+#[tokio::test]
 async fn a_keyless_join_is_allowed_but_has_nothing_to_wrap_to() {
     let (hub, _state, _g) = start_real_hub("voice-keyless").await;
     let alice = member(&hub, "laptop").await;

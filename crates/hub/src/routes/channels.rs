@@ -64,6 +64,8 @@ pub async fn voice_channel_participants(
     }
 
     let self_state = state.voice_self_state.read().await.clone();
+    let records = state.voice_device_records.read().await.clone();
+    let chains = state.voice_device_chains.read().await.clone();
     let mut out: HashMap<String, Vec<VoiceParticipantInfo>> = HashMap::new();
     for (channel_id, members) in voice.iter() {
         let participants: Vec<VoiceParticipantInfo> = members
@@ -77,6 +79,8 @@ pub async fn voice_channel_participants(
                     visiting_from: info.and_then(|i| i.visiting_from.clone()),
                     muted: self_state.get(pk).is_some_and(|s| s.0),
                     deafened: self_state.get(pk).is_some_and(|s| s.1),
+                    device_record: records.get(pk).cloned(),
+                    device_chain: chains.get(pk).cloned(),
                 }
             })
             .collect();
@@ -96,6 +100,11 @@ pub struct VoiceParticipantInfo {
     pub visiting_from: Option<String>,
     pub muted: bool,
     pub deafened: bool,
+    /// The device record the participant joined with, when it joined with one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_record: Option<wavvon_identity::DeviceKeyRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_chain: Option<Vec<wavvon_identity::ControlRecord>>,
 }
 
 pub async fn create_channel(
