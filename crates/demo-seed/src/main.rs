@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::time::sleep;
-use wavvon_identity::Identity;
+use wavvon_identity::{create_identity, NewIdentity};
 
 // ---------------------------------------------------------------------------
 // Wire types (mirrors the hub's auth models — kept local so this crate has
@@ -62,14 +62,20 @@ struct MessageResponse {
 // Credentials output (written to CREDS_OUT)
 // ---------------------------------------------------------------------------
 
+/// What a client needs to sign this identity in on another device: the
+/// controller key and the master device's key (both 32-byte Ed25519 secrets,
+/// hex), plus the control chain and the device's cert, which are public.
+/// `public_key` is the identity id, the key the hub knows the member by.
 #[derive(Serialize)]
 struct PersistedIdentity {
     display_name: String,
     public_key: String,
-    /// Ed25519 secret key, hex-encoded (32 bytes = 64 hex chars).
-    /// Load with Identity::from_secret_hex if you add that helper, or
-    /// reconstruct via ed25519_dalek::SigningKey::from_bytes.
-    secret_key_hex: String,
+    identity_id: String,
+    controller_secret_hex: String,
+    device_secret_hex: String,
+    device_label: String,
+    control_chain: Vec<wavvon_identity::ControlRecord>,
+    subkey_cert: wavvon_identity::SubkeyCert,
     session_token: String,
 }
 
@@ -160,10 +166,12 @@ async fn send(builder: reqwest::RequestBuilder) -> Result<reqwest::Response> {
 async fn authenticate(
     client: &Client,
     hub: &str,
-    identity: &Identity,
+    identity: &NewIdentity,
     invite_code: Option<&str>,
 ) -> Result<String> {
-    let pub_key = identity.public_key_hex();
+    // The device signs the challenge; the cert and the chain it was issued
+    // under tell the hub whose device it is.
+    let pub_key = identity.subkey.public_key_hex();
 
     // Step 1: request challenge
     let resp: ChallengeResponse = send(
@@ -190,10 +198,12 @@ async fn authenticate(
     let hub_key = info["public_key"]
         .as_str()
         .context("/info has no public_key")?;
-    let signature = identity.sign(&wavvon_identity::bound_auth_challenge_signing_bytes(
-        hub_key,
-        &challenge_bytes,
-    )?);
+    let signature = identity
+        .subkey
+        .sign(&wavvon_identity::bound_auth_challenge_signing_bytes(
+            hub_key,
+            &challenge_bytes,
+        )?);
     let sig_hex = hex::encode(signature.to_bytes());
 
     // Step 3: verify
@@ -201,6 +211,8 @@ async fn authenticate(
         "public_key": pub_key,
         "challenge": resp.challenge,
         "signature": sig_hex,
+        "subkey_cert": identity.cert,
+        "control_chain": [identity.genesis],
     });
     if let Some(code) = invite_code {
         body["invite_code"] = json!(code);
@@ -471,14 +483,26 @@ async fn existing_channel_count(client: &Client, hub: &str, token: &str) -> Resu
         .context("channels response is not an array")
 }
 
-fn persisted(identity: &Identity, display_name: &str, token: &str) -> PersistedIdentity {
+/// A new identity: genesis key dropped, controller key and master device kept.
+fn new_identity(label: &str) -> Result<NewIdentity> {
+    let issued_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("system clock is before 1970")?
+        .as_secs();
+    create_identity(label, issued_at, 0)
+}
+
+fn persisted(identity: &NewIdentity, display_name: &str, token: &str) -> PersistedIdentity {
     PersistedIdentity {
         display_name: display_name.to_string(),
-        public_key: identity.public_key_hex(),
-        // secret_key_hex is the raw key for tooling that wants to reconstruct
-        // the Identity directly; session token is ephemeral and only useful for
-        // the current hub run.
-        secret_key_hex: identity.secret_key_hex().to_string(),
+        public_key: identity.identity_id.clone(),
+        identity_id: identity.identity_id.clone(),
+        controller_secret_hex: hex::encode(identity.controller.secret_bytes().as_ref()),
+        device_secret_hex: hex::encode(identity.subkey.secret_bytes().as_ref()),
+        device_label: identity.subkey.label().to_string(),
+        control_chain: vec![identity.genesis.clone()],
+        subkey_cert: identity.cert.clone(),
+        // The session token is ephemeral and only useful for the current hub run.
         session_token: token.to_string(),
     }
 }
@@ -571,7 +595,7 @@ async fn main() -> Result<()> {
     // 'admin' permission which unlocks PATCH /hub, channel management,
     // pin/manage_messages, lobby settings, etc.
     // ------------------------------------------------------------------
-    let admin = Identity::generate();
+    let admin = new_identity("demo")?;
     println!("Authenticating admin identity ...");
     let admin_token = authenticate(&client, &hub_url, &admin, invite_code.as_deref())
         .await
@@ -640,13 +664,13 @@ async fn main() -> Result<()> {
         member_names.len()
     );
 
-    let mut member_tokens: Vec<(Identity, String)> = Vec::new();
+    let mut member_tokens: Vec<(NewIdentity, String)> = Vec::new();
     for name in &member_names {
         // Pace before each registration (including the first) to let the
         // bucket recover from the admin's two auth calls above.
         sleep(REGISTRATION_PACE).await;
 
-        let id = Identity::generate();
+        let id = new_identity("demo")?;
         let token = authenticate(&client, &hub_url, &id, Some(&members_invite_code))
             .await
             .context(format!("Auth failed for member {name}"))?;
