@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 55;
+pub const SCHEMA_VERSION: i32 = 56;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1261,6 +1261,64 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                     identity_id  TEXT NOT NULL,
                     cancel_json  TEXT NOT NULL,
                     received_at  BIGINT NOT NULL
+                )",
+            ] {
+                sqlx::query(ddl).execute(&mut *conn).await?;
+            }
+        }
+        56 => {
+            // Guardian factors (identity-recovery-guardians.md §2): the TOTP
+            // secret every home hub holds, the passkey credentials registered
+            // here, the private friend table, and an admin's decisions.
+            for ddl in [
+                "CREATE TABLE IF NOT EXISTS recovery_totp (
+                    identity_id TEXT NOT NULL,
+                    factor_id   TEXT NOT NULL,
+                    secret      TEXT NOT NULL,
+                    last_step   BIGINT NOT NULL DEFAULT 0,
+                    state       TEXT NOT NULL DEFAULT 'pending',
+                    holders_json TEXT NOT NULL DEFAULT '[]',
+                    created_at  BIGINT NOT NULL,
+                    PRIMARY KEY (identity_id, factor_id)
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_totp_attempts (
+                    request_hash TEXT NOT NULL,
+                    factor_id    TEXT NOT NULL,
+                    wrong        INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (request_hash, factor_id)
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_passkeys (
+                    identity_id       TEXT NOT NULL,
+                    credential_id_hex TEXT NOT NULL,
+                    rp_id             TEXT NOT NULL,
+                    alg               INTEGER NOT NULL,
+                    public_key_hex    TEXT NOT NULL,
+                    created_at        BIGINT NOT NULL,
+                    PRIMARY KEY (identity_id, credential_id_hex)
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_passkey_registrations (
+                    token        TEXT PRIMARY KEY,
+                    identity_id  TEXT NOT NULL,
+                    challenge_hex TEXT NOT NULL,
+                    rp_id        TEXT NOT NULL,
+                    expires_at   BIGINT NOT NULL
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_friend_guardians (
+                    identity_id      TEXT NOT NULL,
+                    commitment       TEXT NOT NULL,
+                    friend_id        TEXT NOT NULL,
+                    salt             TEXT NOT NULL,
+                    friend_hubs_json TEXT NOT NULL DEFAULT '[]',
+                    acceptance_json  TEXT NOT NULL,
+                    PRIMARY KEY (identity_id, commitment)
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_admin_decisions (
+                    request_hash TEXT NOT NULL,
+                    factor_id    TEXT NOT NULL,
+                    decision     TEXT NOT NULL,
+                    decided_by   TEXT NOT NULL,
+                    decided_at   BIGINT NOT NULL,
+                    PRIMARY KEY (request_hash, factor_id)
                 )",
             ] {
                 sqlx::query(ddl).execute(&mut *conn).await?;

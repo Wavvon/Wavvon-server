@@ -32,7 +32,12 @@ async fn open(
         if origin == Origin::Direct {
             let state = state.clone();
             let hash = stored.request_hash.clone();
-            tokio::spawn(async move { recovery::announce(&state, &hash).await });
+            tokio::spawn(async move {
+                recovery::announce(&state, &hash).await;
+                if let Ok(Some(stored)) = recovery::load_request_by_hash(&state.db, &hash).await {
+                    crate::routes::recovery_guardians::notify_friends(&state, &stored).await;
+                }
+            });
         }
     }
     Ok(Json(recovery::view(&state.db, stored).await?))
@@ -83,7 +88,7 @@ pub async fn get_request(
     Ok(Json(recovery::view(&state.db, stored).await?))
 }
 
-async fn prove(
+pub(crate) async fn prove(
     state: &Arc<AppState>,
     identity_id: &str,
     request_id: &str,

@@ -882,6 +882,69 @@ pub fn create_router_full(
             post(routes::recovery_requests::post_federated_cancel),
         )
         .route(
+            "/identity/{pubkey}/recovery/guardians",
+            get(routes::recovery_guardians::get_guardians),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/friends",
+            get(routes::recovery_guardians::get_friends)
+                .put(routes::recovery_guardians::put_friends),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/totp",
+            post(routes::recovery_totp::post_enrol),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/totp/{factor_id}/confirm",
+            post(routes::recovery_totp::post_confirm),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/totp/{factor_id}/replicate",
+            post(routes::recovery_totp::post_replicate),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/requests/{request_id}/totp",
+            post(routes::recovery_totp::post_code),
+        )
+        .route(
+            "/federation/recovery-totp/{pubkey}",
+            post(routes::recovery_totp::post_federated_copy),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/passkeys",
+            get(routes::recovery_passkey::list_passkeys),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/passkeys/registrations",
+            post(routes::recovery_passkey::post_start),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/requests/{request_id}/passkey-options",
+            get(routes::recovery_passkey::get_prove_options),
+        )
+        .route("/recovery/passkey", get(routes::recovery_passkey::get_page))
+        .route(
+            "/recovery/passkey.js",
+            get(routes::recovery_passkey::get_script),
+        )
+        .route(
+            "/recovery/passkey/registrations/{token}",
+            get(routes::recovery_passkey::get_registration)
+                .post(routes::recovery_passkey::post_registration),
+        )
+        .route(
+            "/admin/identity-recovery",
+            get(routes::recovery_guardians::admin_queue),
+        )
+        .route(
+            "/admin/identity-recovery/{request_hash}/decision",
+            post(routes::recovery_guardians::admin_decide),
+        )
+        .route(
+            "/federation/recovery-approval-request",
+            post(routes::recovery_guardians::post_approval_request),
+        )
+        .route(
             "/identity/{pubkey}/controller-candidates",
             get(routes::identity::list_candidates).post(routes::identity::post_candidate),
         )

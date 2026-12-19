@@ -189,6 +189,11 @@ permission_catalogue! {
     /// vouched for is a forgery with a nice border.
     APPS_REGISTER => "apps.register", Hub,
     AUDIT_READ => "audit.read", Hub,
+    /// Decides, for the identities that picked this hub's admin as a recovery
+    /// guardian, whether a recovery request is genuine
+    /// (identity-recovery-guardians.md §2). Never a hub's power to recover an
+    /// identity alone: a policy where one hub's factors reach K is refused.
+    IDENTITY_RECOVERY_APPROVE => "identity.recovery.approve", Hub,
 
     // ── Surveys ─────────────────────────────────────────────────────────
     SURVEYS_MANAGE => "surveys.manage", Hub,
@@ -827,6 +832,7 @@ mod tests {
             "directory.publish",
             "surveys.responses.read",
             "apps.register",
+            "identity.recovery.approve",
         ] {
             assert_eq!(
                 scope_of(id),

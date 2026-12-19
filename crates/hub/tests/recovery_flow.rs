@@ -723,7 +723,7 @@ mod two_hubs {
         }
     }
 
-    async fn join(hub: &Hub, owner: &Owner) {
+    async fn join(hub: &Hub, owner: &Owner) -> String {
         let client = reqwest::Client::new();
         let device = &owner.master_device;
         let challenge: Value = client
@@ -753,6 +753,8 @@ mod two_hubs {
             .await
             .unwrap();
         assert!(resp.status().is_success());
+        let body: Value = resp.json().await.unwrap();
+        body["token"].as_str().unwrap().to_string()
     }
 
     async fn send(method: &str, url: String, body: &impl serde::Serialize) -> reqwest::Response {
@@ -923,5 +925,919 @@ mod two_hubs {
         )
         .await;
         assert_eq!(r.status(), 409);
+    }
+    #[tokio::test]
+    async fn an_authenticator_secret_is_copied_to_the_other_home_hub() {
+        let (a, b) = (start_hub().await, start_hub().await);
+        for h in [&a, &b] {
+            *h._state.canonical_url.write().await = Some(h.url.clone());
+        }
+        let owner = Owner::new();
+        let token_a = join(&a, &owner).await;
+        let token_b = join(&b, &owner).await;
+        let list = designation(&owner, &[&a.url, &b.url], 1);
+        for hub in [&a, &b] {
+            let r = send(
+                "POST",
+                format!("{}/identity/{}/designation", hub.url, owner.id),
+                &list,
+            )
+            .await;
+            assert!(r.status().is_success());
+        }
+        let client = reqwest::Client::new();
+        let enrol: Value = client
+            .post(format!("{}/identity/{}/recovery/totp", a.url, owner.id))
+            .bearer_auth(&token_a)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let factor_id = enrol["factor_id"].as_str().unwrap().to_string();
+        let secret = enrol["secret_base32"].as_str().unwrap().to_string();
+        assert_eq!(enrol["home_hubs"].as_array().unwrap().len(), 2);
+        let code = totp_rs::TOTP::new(
+            totp_rs::Algorithm::SHA1,
+            6,
+            1,
+            30,
+            totp_rs::Secret::Encoded(secret).to_bytes().unwrap(),
+            None,
+            "t".to_string(),
+        )
+        .unwrap()
+        .generate_current()
+        .unwrap();
+        let confirm = client
+            .post(format!(
+                "{}/identity/{}/recovery/totp/{factor_id}/confirm",
+                a.url, owner.id
+            ))
+            .bearer_auth(&token_a)
+            .json(&json!({ "code": code }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            confirm.status().is_success(),
+            "{}",
+            confirm.text().await.unwrap()
+        );
+
+        let view: Value = client
+            .get(format!(
+                "{}/identity/{}/recovery/guardians",
+                b.url, owner.id
+            ))
+            .bearer_auth(&token_b)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(view["totp"][0]["factor_id"], factor_id.as_str());
+        assert_eq!(view["totp"][0]["every_home_hub_holds_secret"], true);
+
+        // The second hub now accepts a policy naming the factor.
+        let phrases = [RecoveryPhrase::generate(), RecoveryPhrase::generate()];
+        let factors = vec![
+            Factor {
+                factor_id: factor_id.clone(),
+                kind: FactorKind::Totp,
+                admin_hub: None,
+                public_data: vec![],
+            },
+            phrase_factor("p1", &phrases[0]),
+            phrase_factor("p2", &phrases[1]),
+        ];
+        let pol = policy(&owner, &[(&a.url, &a.key), (&b.url, &b.key)], factors, 2, 1);
+        let r = send(
+            "PUT",
+            format!("{}/identity/{}/recovery-policy", b.url, owner.id),
+            &pol,
+        )
+        .await;
+        assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    }
+}
+
+mod factors {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use p256::ecdsa::signature::Signer;
+    use p256::pkcs8::EncodePublicKey;
+    use sha2::{Digest, Sha256};
+    use totp_rs::{Algorithm, Secret, TOTP};
+    use wavvon_identity::{friend_commitment, GuardianAcceptance, GuardianApproval, Identity};
+
+    const RP: &str = "hub-a.test";
+
+    fn code_for(secret_b32: &str) -> String {
+        TOTP::new(
+            Algorithm::SHA1,
+            6,
+            1,
+            30,
+            Secret::Encoded(secret_b32.to_string()).to_bytes().unwrap(),
+            None,
+            "t".to_string(),
+        )
+        .unwrap()
+        .generate_current()
+        .unwrap()
+    }
+
+    /// A hub that is the identity's only home hub, with no policy yet.
+    async fn bare_hub() -> One {
+        let server = common::setup().await;
+        *server.state().canonical_url.write().await = Some(HUB_URL.to_string());
+        let owner = Owner::new();
+        let token = common::join(&server, &owner).await;
+        let hub_key = server.state().hub_identity.public_key_hex();
+        let list = designation(&owner, &[HUB_URL], 1);
+        server
+            .post(&format!("/identity/{}/designation", owner.id))
+            .json(&list)
+            .await
+            .assert_status_ok();
+        let stub = policy(&owner, &[(HUB_URL, &hub_key)], vec![], 2, 0);
+        One {
+            server,
+            owner,
+            token,
+            hub_key,
+            list,
+            policy: stub,
+            phrases: vec![],
+        }
+    }
+
+    impl One {
+        fn put_policy_url(&self) -> String {
+            format!("/identity/{}/recovery-policy", self.owner.id)
+        }
+
+        async fn set_policy(&mut self, factors: Vec<Factor>, threshold: u32) {
+            self.policy = policy(
+                &self.owner,
+                &[(HUB_URL, &self.hub_key)],
+                factors,
+                threshold,
+                1,
+            );
+            self.server
+                .put(&self.put_policy_url())
+                .json(&self.policy)
+                .await
+                .assert_status_ok();
+        }
+
+        async fn enrol_totp(&self) -> (String, String) {
+            let resp = self
+                .server
+                .post(&format!("/identity/{}/recovery/totp", self.owner.id))
+                .authorization_bearer(&self.token)
+                .await;
+            resp.assert_status_ok();
+            let body: Value = resp.json();
+            assert_eq!(body["shared_with_every_home_hub"], true);
+            let factor_id = body["factor_id"].as_str().unwrap().to_string();
+            let secret = body["secret_base32"].as_str().unwrap().to_string();
+            let confirm = self
+                .server
+                .post(&format!(
+                    "/identity/{}/recovery/totp/{factor_id}/confirm",
+                    self.owner.id
+                ))
+                .authorization_bearer(&self.token)
+                .json(&json!({ "code": code_for(&secret) }))
+                .await;
+            confirm.assert_status_ok();
+            assert_eq!(confirm.json::<Value>()["state"], "active");
+            (factor_id, secret)
+        }
+
+        async fn send_code(
+            &self,
+            request_id: &str,
+            factor_id: &str,
+            code: &str,
+        ) -> wavvon_test_server::TestResponse {
+            self.server
+                .post(&format!(
+                    "/identity/{}/recovery/requests/{request_id}/totp",
+                    self.owner.id
+                ))
+                .json(&json!({ "factor_id": factor_id, "code": code }))
+                .await
+        }
+    }
+
+    fn totp_factor(id: &str) -> Factor {
+        Factor {
+            factor_id: id.to_string(),
+            kind: FactorKind::Totp,
+            admin_hub: None,
+            public_data: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn an_authenticator_factor_is_enrolled_checked_once_per_step_and_completes_a_recovery() {
+        let mut t = bare_hub().await;
+        let (totp_id, secret) = t.enrol_totp().await;
+        let phrase = RecoveryPhrase::generate();
+        t.phrases = vec![("phrase-1".to_string(), phrase)];
+        t.set_policy(
+            vec![
+                phrase_factor("phrase-1", &t.phrases[0].1),
+                totp_factor(&totp_id),
+                phrase_factor("phrase-2", &RecoveryPhrase::generate()),
+            ],
+            2,
+        )
+        .await;
+
+        let claimant = Claimant::new();
+        let (req, _) = t.open(&claimant, "req-1").await;
+        t.prove(&req, 0).await;
+
+        let wrong = t.send_code("req-1", &totp_id, "000000").await;
+        wrong.assert_status(StatusCode::BAD_REQUEST);
+        let code = code_for(&secret);
+        // The enrolment's own code used this step: the hub refuses a reuse.
+        let reused = t.send_code("req-1", &totp_id, &code).await;
+        reused.assert_status(StatusCode::BAD_REQUEST);
+        // A later step is good: the code of the next 30 s window.
+        let next = TOTP::new(
+            Algorithm::SHA1,
+            6,
+            1,
+            30,
+            Secret::Encoded(secret.clone()).to_bytes().unwrap(),
+            None,
+            "t".to_string(),
+        )
+        .unwrap()
+        .generate(unix_timestamp() as u64 + 30);
+        let ok = t.send_code("req-1", &totp_id, &next).await;
+        ok.assert_status_ok();
+        assert_eq!(
+            ok.json::<Value>()["proven_factor_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        t.tick_after_wait().await;
+        let view = t.view("req-1").await;
+        assert_eq!(view["vouch"]["hub_pubkey"], t.hub_key);
+        let record = t.recovery_record(&claimant, &view);
+        t.post_chain(&record).await.assert_status_ok();
+    }
+
+    #[tokio::test]
+    async fn five_wrong_codes_close_the_factor_for_that_request() {
+        let mut t = bare_hub().await;
+        let (totp_id, secret) = t.enrol_totp().await;
+        t.set_policy(
+            vec![
+                totp_factor(&totp_id),
+                phrase_factor("phrase-1", &RecoveryPhrase::generate()),
+            ],
+            2,
+        )
+        .await;
+        let claimant = Claimant::new();
+        t.open(&claimant, "req-1").await;
+        for _ in 0..5 {
+            t.send_code("req-1", &totp_id, "123456")
+                .await
+                .assert_status(StatusCode::BAD_REQUEST);
+        }
+        let next = TOTP::new(
+            Algorithm::SHA1,
+            6,
+            1,
+            30,
+            Secret::Encoded(secret).to_bytes().unwrap(),
+            None,
+            "t".to_string(),
+        )
+        .unwrap()
+        .generate(unix_timestamp() as u64 + 30);
+        t.send_code("req-1", &totp_id, &next)
+            .await
+            .assert_status(StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn only_the_master_device_sets_up_guardians_and_the_hub_names_its_friends_of_the_secret()
+    {
+        let t = bare_hub().await;
+        let slave = DeviceSubkey::generate("slave".into());
+        let slave_cert = t.owner.cert_for(&slave.public_key_hex(), "slave");
+        let slave_token =
+            common::authenticate_device(&t.server, &slave, &slave_cert, &t.owner.records()).await;
+        t.server
+            .post(&format!("/identity/{}/recovery/totp", t.owner.id))
+            .authorization_bearer(&slave_token)
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        t.server
+            .post(&format!(
+                "/identity/{}/recovery/passkeys/registrations",
+                t.owner.id
+            ))
+            .authorization_bearer(&slave_token)
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        t.server
+            .put(&format!("/identity/{}/recovery/friends", t.owner.id))
+            .authorization_bearer(&slave_token)
+            .json(&json!({ "friends": [] }))
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        t.server
+            .post(&format!("/identity/{}/recovery/totp", t.owner.id))
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+
+        // The slave can read the view, which carries the TOTP flag.
+        let (_, _) = t.enrol_totp().await;
+        let view: Value = t
+            .server
+            .get(&format!("/identity/{}/recovery/guardians", t.owner.id))
+            .authorization_bearer(&slave_token)
+            .await
+            .json();
+        assert_eq!(view["totp"][0]["shared_with_every_home_hub"], true);
+        assert_eq!(view["totp"][0]["every_home_hub_holds_secret"], true);
+        assert_eq!(view["totp"][0]["holders"], json!([HUB_URL]));
+    }
+
+    #[tokio::test]
+    async fn a_policy_is_refused_when_a_factor_is_not_set_up_here() {
+        let mut t = bare_hub().await;
+        let url = t.put_policy_url();
+        let other = phrase_factor("phrase-1", &RecoveryPhrase::generate());
+
+        let unenrolled = policy(
+            &t.owner,
+            &[(HUB_URL, &t.hub_key)],
+            vec![other.clone(), totp_factor("never-enrolled")],
+            2,
+            1,
+        );
+        t.server
+            .put(&url)
+            .json(&unenrolled)
+            .await
+            .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+
+        let stranger = Factor {
+            factor_id: "friend-1".into(),
+            kind: FactorKind::Friend,
+            admin_hub: None,
+            public_data: vec!["ab".repeat(32)],
+        };
+        let no_friend = policy(
+            &t.owner,
+            &[(HUB_URL, &t.hub_key)],
+            vec![other.clone(), stranger],
+            2,
+            1,
+        );
+        t.server
+            .put(&url)
+            .json(&no_friend)
+            .await
+            .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Two authenticator apps with K = 2 let one hub reach K alone.
+        let (a, _) = t.enrol_totp().await;
+        let (b, _) = t.enrol_totp().await;
+        let both = policy(
+            &t.owner,
+            &[(HUB_URL, &t.hub_key)],
+            vec![totp_factor(&a), totp_factor(&b), other.clone()],
+            2,
+            1,
+        );
+        let resp = t.server.put(&url).json(&both).await;
+        resp.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(resp.text().contains("could reach the threshold alone"));
+
+        // A TOTP plus any admin of the same hub too.
+        let admin = Factor {
+            factor_id: "admin-1".into(),
+            kind: FactorKind::Admin,
+            admin_hub: Some(t.hub_key.clone()),
+            public_data: vec![],
+        };
+        let admin_and_totp = policy(
+            &t.owner,
+            &[(HUB_URL, &t.hub_key)],
+            vec![totp_factor(&a), admin.clone(), other.clone()],
+            2,
+            1,
+        );
+        t.server
+            .put(&url)
+            .json(&admin_and_totp)
+            .await
+            .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+
+        // With a user-held factor to spare it is accepted.
+        t.set_policy(vec![totp_factor(&a), admin, other], 3).await;
+    }
+
+    struct Friend {
+        owner: Owner,
+        device: DeviceSubkey,
+        cert: wavvon_identity::SubkeyCert,
+    }
+
+    impl Friend {
+        fn new() -> Self {
+            let owner = Owner::new();
+            let device = DeviceSubkey::generate("friend phone".into());
+            let cert = owner.cert_for(&device.public_key_hex(), "friend phone");
+            Self {
+                owner,
+                device,
+                cert,
+            }
+        }
+
+        fn acceptance(&self, identity_id: &str) -> GuardianAcceptance {
+            GuardianAcceptance {
+                identity_id: identity_id.to_string(),
+                friend_id: self.owner.id.clone(),
+                accepted_at: T0,
+                signer_pubkey: self.device.public_key_hex(),
+                signer_cert: self.cert.clone(),
+                signer_chain: self.owner.records(),
+                signature: self.device.sign_hex(&GuardianAcceptance::signing_bytes(
+                    identity_id,
+                    &self.owner.id,
+                    T0,
+                )),
+            }
+        }
+
+        fn approval(
+            &self,
+            identity_id: &str,
+            request_hash: &str,
+            factor_id: &str,
+            salt: &str,
+        ) -> FactorProof {
+            FactorProof::Friend {
+                factor_id: factor_id.to_string(),
+                approval: Box::new(GuardianApproval {
+                    identity_id: identity_id.to_string(),
+                    request_hash: request_hash.to_string(),
+                    factor_id: factor_id.to_string(),
+                    salt: salt.to_string(),
+                    approved_at: T0,
+                    signer_pubkey: self.device.public_key_hex(),
+                    signer_cert: self.cert.clone(),
+                    signer_chain: self.owner.records(),
+                    signature: self.device.sign_hex(&GuardianApproval::signing_bytes(
+                        identity_id,
+                        request_hash,
+                        factor_id,
+                        salt,
+                        T0,
+                    )),
+                }),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_friend_must_accept_and_then_approves_a_recovery() {
+        let mut t = bare_hub().await;
+        let friend = Friend::new();
+        let salt = "11".repeat(16);
+        let friends_url = format!("/identity/{}/recovery/friends", t.owner.id);
+
+        // An acceptance signed by someone else is refused.
+        let mut forged = friend.acceptance(&t.owner.id);
+        forged.signature = DeviceSubkey::generate("x".into()).sign_hex(&forged.to_signing_bytes());
+        t.server
+            .put(&friends_url)
+            .authorization_bearer(&t.token)
+            .json(&json!({ "friends": [{ "friend_id": friend.owner.id, "salt": salt, "acceptance": forged }] }))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+
+        t.server
+            .put(&friends_url)
+            .authorization_bearer(&t.token)
+            .json(&json!({ "friends": [{
+                "friend_id": friend.owner.id, "salt": salt,
+                "acceptance": friend.acceptance(&t.owner.id) }] }))
+            .await
+            .assert_status_ok();
+        let table: Value = t
+            .server
+            .get(&friends_url)
+            .authorization_bearer(&t.token)
+            .await
+            .json();
+        assert_eq!(table[0]["friend_id"], friend.owner.id);
+
+        let commitment = friend_commitment(&salt, &friend.owner.id).unwrap();
+        let friend_factor = Factor {
+            factor_id: "friend-1".into(),
+            kind: FactorKind::Friend,
+            admin_hub: None,
+            public_data: vec![commitment],
+        };
+        let phrase = RecoveryPhrase::generate();
+        t.phrases = vec![("phrase-1".to_string(), phrase)];
+        t.set_policy(
+            vec![
+                phrase_factor("phrase-1", &t.phrases[0].1),
+                friend_factor,
+                phrase_factor("phrase-2", &RecoveryPhrase::generate()),
+            ],
+            2,
+        )
+        .await;
+
+        let claimant = Claimant::new();
+        let (req, _) = t.open(&claimant, "req-1").await;
+        let hash = req.request_hash().unwrap();
+        t.prove(&req, 0).await;
+
+        // An approval by a friend who is not the committed one is refused.
+        let stranger = Friend::new();
+        t.server
+            .post(&format!(
+                "/identity/{}/recovery/requests/req-1/proofs",
+                t.owner.id
+            ))
+            .json(&stranger.approval(&t.owner.id, &hash, "friend-1", &salt))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+
+        let ok = t
+            .server
+            .post(&format!(
+                "/identity/{}/recovery/requests/req-1/proofs",
+                t.owner.id
+            ))
+            .json(&friend.approval(&t.owner.id, &hash, "friend-1", &salt))
+            .await;
+        ok.assert_status_ok();
+
+        t.tick_after_wait().await;
+        let record = t.recovery_record(&claimant, &t.view("req-1").await);
+        t.post_chain(&record).await.assert_status_ok();
+    }
+
+    #[tokio::test]
+    async fn the_hub_admin_decides_an_admin_guardian_with_the_permission() {
+        let mut t = bare_hub().await;
+        let admin = Factor {
+            factor_id: "admin-1".into(),
+            kind: FactorKind::Admin,
+            admin_hub: Some(t.hub_key.clone()),
+            public_data: vec![],
+        };
+        t.phrases = vec![("phrase-1".to_string(), RecoveryPhrase::generate())];
+        t.set_policy(
+            vec![
+                phrase_factor("phrase-1", &t.phrases[0].1),
+                admin,
+                phrase_factor("phrase-2", &RecoveryPhrase::generate()),
+            ],
+            2,
+        )
+        .await;
+        let claimant = Claimant::new();
+        let (req, _) = t.open(&claimant, "req-1").await;
+        let hash = req.request_hash().unwrap();
+        t.prove(&req, 0).await;
+
+        // A member without the permission sees nothing and decides nothing.
+        let member = Identity::generate();
+        let member_token = common::authenticate(&t.server, &member).await;
+        t.server
+            .get("/admin/identity-recovery")
+            .authorization_bearer(&member_token)
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+        let decision = format!("/admin/identity-recovery/{hash}/decision");
+        t.server
+            .post(&decision)
+            .authorization_bearer(&member_token)
+            .json(&json!({ "factor_id": "admin-1", "decision": "approve" }))
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+
+        let queue: Value = t
+            .server
+            .get("/admin/identity-recovery")
+            .authorization_bearer(&t.token)
+            .await
+            .json();
+        assert_eq!(queue[0]["factor_id"], "admin-1");
+        assert!(queue[0]["decision"].is_null());
+
+        // A decline proves nothing; an approval does.
+        t.server
+            .post(&decision)
+            .authorization_bearer(&t.token)
+            .json(&json!({ "factor_id": "admin-1", "decision": "decline" }))
+            .await
+            .assert_status_ok();
+        assert_eq!(
+            t.view("req-1").await["proven_factor_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        t.server
+            .post(&decision)
+            .authorization_bearer(&t.token)
+            .json(&json!({ "factor_id": "phrase-1", "decision": "approve" }))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+        let ok = t
+            .server
+            .post(&decision)
+            .authorization_bearer(&t.token)
+            .json(&json!({ "factor_id": "admin-1", "decision": "approve" }))
+            .await;
+        ok.assert_status_ok();
+        assert_eq!(
+            t.view("req-1").await["proven_factor_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        t.tick_after_wait().await;
+        let record = t.recovery_record(&claimant, &t.view("req-1").await);
+        t.post_chain(&record).await.assert_status_ok();
+    }
+
+    struct Passkey {
+        key: p256::ecdsa::SigningKey,
+        credential_id: Vec<u8>,
+    }
+
+    impl Passkey {
+        fn new() -> Self {
+            Self {
+                key: p256::ecdsa::SigningKey::from_bytes(&[7u8; 32].into()).unwrap(),
+                credential_id: vec![0xAB; 16],
+            }
+        }
+
+        fn spki_hex(&self) -> String {
+            hex::encode(
+                self.key
+                    .verifying_key()
+                    .to_public_key_der()
+                    .unwrap()
+                    .as_bytes(),
+            )
+        }
+
+        fn assertion(&self, challenge: &[u8]) -> Value {
+            let mut auth = Sha256::digest(RP.as_bytes()).to_vec();
+            auth.push(0x01);
+            auth.extend_from_slice(&[0, 0, 0, 1]);
+            let client = json!({
+                "type": "webauthn.get",
+                "challenge": URL_SAFE_NO_PAD.encode(challenge),
+                "origin": format!("https://{RP}"),
+            })
+            .to_string();
+            let mut signed = auth.clone();
+            signed.extend_from_slice(&Sha256::digest(client.as_bytes()));
+            let sig: p256::ecdsa::Signature = self.key.sign(&signed);
+            json!({
+                "credential_id_hex": hex::encode(&self.credential_id),
+                "authenticator_data_hex": hex::encode(&auth),
+                "client_data_json": client,
+                "signature_hex": hex::encode(sig.to_der().as_bytes()),
+            })
+        }
+
+        fn create_client_data(&self, challenge: &[u8]) -> String {
+            json!({
+                "type": "webauthn.create",
+                "challenge": URL_SAFE_NO_PAD.encode(challenge),
+                "origin": format!("https://{RP}"),
+            })
+            .to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_passkey_is_registered_on_the_page_the_hub_serves_and_proves_a_recovery() {
+        let mut t = bare_hub().await;
+        let page = t.server.get("/recovery/passkey").await;
+        page.assert_status_ok();
+        assert!(page.text().contains("/recovery/passkey.js"));
+        assert!(page
+            .header("content-security-policy")
+            .to_str()
+            .unwrap()
+            .contains("script-src 'self'"));
+        let script = t.server.get("/recovery/passkey.js").await;
+        script.assert_status_ok();
+        assert!(script.text().contains("navigator.credentials.create"));
+
+        let start = t
+            .server
+            .post(&format!(
+                "/identity/{}/recovery/passkeys/registrations",
+                t.owner.id
+            ))
+            .authorization_bearer(&t.token)
+            .await;
+        start.assert_status_ok();
+        let start: Value = start.json();
+        let token = start["registration_id"].as_str().unwrap().to_string();
+        assert_eq!(start["rp_id"], RP);
+
+        let opts: Value = t
+            .server
+            .get(&format!("/recovery/passkey/registrations/{token}"))
+            .await
+            .json();
+        let challenge = URL_SAFE_NO_PAD
+            .decode(opts["challenge"].as_str().unwrap())
+            .unwrap();
+        let pk = Passkey::new();
+        let finish = |client: String, assertion: Value| {
+            json!({
+                "credential_id_hex": hex::encode(&pk.credential_id),
+                "public_key_spki_hex": pk.spki_hex(),
+                "alg": -7,
+                "create_client_data_json": client,
+                "assertion": assertion,
+            })
+        };
+
+        // A ceremony for another challenge is refused and keeps the token.
+        t.server
+            .post(&format!("/recovery/passkey/registrations/{token}"))
+            .json(&finish(
+                pk.create_client_data(&[1u8; 32]),
+                pk.assertion(&challenge),
+            ))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+        // An assertion by a key that is not the one reported is refused.
+        let other = Passkey {
+            key: p256::ecdsa::SigningKey::from_bytes(&[9u8; 32].into()).unwrap(),
+            credential_id: pk.credential_id.clone(),
+        };
+        t.server
+            .post(&format!("/recovery/passkey/registrations/{token}"))
+            .json(&finish(
+                pk.create_client_data(&challenge),
+                other.assertion(&challenge),
+            ))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+
+        let done = t
+            .server
+            .post(&format!("/recovery/passkey/registrations/{token}"))
+            .json(&finish(
+                pk.create_client_data(&challenge),
+                pk.assertion(&challenge),
+            ))
+            .await;
+        done.assert_status_ok();
+        let datum = done.json::<Value>()["datum"].as_str().unwrap().to_string();
+        t.server
+            .post(&format!("/recovery/passkey/registrations/{token}"))
+            .json(&finish(
+                pk.create_client_data(&challenge),
+                pk.assertion(&challenge),
+            ))
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+        let listed: Value = t
+            .server
+            .get(&format!("/identity/{}/recovery/passkeys", t.owner.id))
+            .authorization_bearer(&t.token)
+            .await
+            .json();
+        assert_eq!(listed[0]["datum"], datum.as_str());
+
+        t.phrases = vec![("phrase-1".to_string(), RecoveryPhrase::generate())];
+        let passkey_factor = Factor {
+            factor_id: "passkey-1".into(),
+            kind: FactorKind::Passkey,
+            admin_hub: None,
+            public_data: vec![datum],
+        };
+        t.set_policy(
+            vec![
+                phrase_factor("phrase-1", &t.phrases[0].1),
+                passkey_factor,
+                phrase_factor("phrase-2", &RecoveryPhrase::generate()),
+            ],
+            2,
+        )
+        .await;
+
+        let claimant = Claimant::new();
+        let (req, opened) = t.open(&claimant, "req-1").await;
+        t.prove(&req, 0).await;
+        let options: Value = t
+            .server
+            .get(&format!(
+                "/identity/{}/recovery/requests/req-1/passkey-options",
+                t.owner.id
+            ))
+            .await
+            .json();
+        assert_eq!(options["allow_credentials"][0]["factor_id"], "passkey-1");
+        let request_challenge =
+            hex::decode(opened["webauthn_challenge"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(&request_challenge),
+            options["challenge"].as_str().unwrap()
+        );
+
+        let proof = json!({
+            "kind": "passkey",
+            "factor_id": "passkey-1",
+            "hub_pubkey": t.hub_key,
+            "assertion": pk.assertion(&request_challenge),
+        });
+        let url = format!("/identity/{}/recovery/requests/req-1/proofs", t.owner.id);
+        let wrong = json!({
+            "kind": "passkey", "factor_id": "passkey-1", "hub_pubkey": t.hub_key,
+            "assertion": pk.assertion(&[3u8; 32]),
+        });
+        t.server
+            .post(&url)
+            .json(&wrong)
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+        t.server.post(&url).json(&proof).await.assert_status_ok();
+
+        t.tick_after_wait().await;
+        let record = t.recovery_record(&claimant, &t.view("req-1").await);
+        t.post_chain(&record).await.assert_status_ok();
+    }
+
+    #[tokio::test]
+    async fn a_policy_naming_a_passkey_not_registered_here_is_refused() {
+        let t = bare_hub().await;
+        let pk = Passkey::new();
+        let datum = PasskeyCredentialExt::datum(&t.hub_key, &pk);
+        let factor = Factor {
+            factor_id: "passkey-1".into(),
+            kind: FactorKind::Passkey,
+            admin_hub: None,
+            public_data: vec![datum],
+        };
+        let p = policy(
+            &t.owner,
+            &[(HUB_URL, &t.hub_key)],
+            vec![factor, phrase_factor("p", &RecoveryPhrase::generate())],
+            2,
+            1,
+        );
+        t.server
+            .put(&t.put_policy_url())
+            .json(&p)
+            .await
+            .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    struct PasskeyCredentialExt;
+    impl PasskeyCredentialExt {
+        fn datum(hub_key: &str, pk: &Passkey) -> String {
+            wavvon_identity::PasskeyCredential {
+                hub_pubkey: hub_key.to_string(),
+                rp_id: RP.to_string(),
+                credential_id_hex: hex::encode(&pk.credential_id),
+                alg: -7,
+                public_key_hex: pk.spki_hex(),
+            }
+            .to_datum()
+        }
     }
 }

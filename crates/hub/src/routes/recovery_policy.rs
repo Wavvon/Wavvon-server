@@ -130,6 +130,8 @@ pub async fn put_policy(
             ));
         }
     }
+    crate::routes::recovery_guardians::check_factors_enrolled(&state, &identity_id, &policy)
+        .await?;
     store_policy(&state, &identity_id, &policy).await?;
     recovery::void_open(&state.db, &identity_id, None).await?;
     Ok(StatusCode::OK)

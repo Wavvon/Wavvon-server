@@ -390,6 +390,11 @@ pub async fn put_designation(
     .await
     .map_err(db_err)?;
 
+    let replicate = state.clone();
+    let id = identity_id.clone();
+    tokio::spawn(async move {
+        crate::routes::recovery_totp::replicate_all(&replicate, &id).await;
+    });
     Ok(StatusCode::OK)
 }
 

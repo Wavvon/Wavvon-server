@@ -335,6 +335,16 @@ pub const CAPABILITIES: &[&str] = &[
     // cancel (refused once every guardian is proven), the vouch the running
     // hub signs when the wait ends, and the phrase lookup.
     "recovery.guardians",
+    // The hub's admin can be a recovery guardian: the permission
+    // `identity.recovery.approve` decides at `/admin/identity-recovery`, and
+    // the hub signs an attestation for the approval.
+    "recovery.admin_guardian",
+    // A passkey guardian is registered at this hub on the page it serves at
+    // `/recovery/passkey`, and proved there for a request.
+    "recovery.passkey",
+    // An authenticator-app guardian: enrolled here, the secret copied to every
+    // home hub, checked at the hub running the recovery.
+    "recovery.totp",
     // `PUT /roles/order` reorders every role below the caller in one call.
     // Without it a client renumbers roles with one PATCH each, which can
     // half-apply, so it offers drag reordering only where this is present.

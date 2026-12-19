@@ -1091,6 +1091,23 @@ pub enum WsServerMessage {
     #[serde(rename = "identity_control_changed")]
     IdentityControlChanged { identity_id: String, sequence: u64 },
 
+    /// A member was named as a recovery guardian and a request needs their
+    /// approval (identity-recovery-flow.md §3). Sent to every open session of
+    /// the friend; a hint only, the app fetches the request from the running
+    /// hub before it shows anything.
+    #[serde(rename = "recovery_approval_requested")]
+    RecoveryApprovalRequested {
+        friend_id: String,
+        identity_id: String,
+        request_id: String,
+        request_hash: String,
+        factor_id: String,
+        salt: String,
+        running_hub_url: String,
+        device_label: String,
+        opened_at: u64,
+    },
+
     /// A recovery request exists for this identity (identity-recovery-flow.md
     /// §1, step 3). Sent to every open session of the identity at every home
     /// hub that holds the request; the master shows Cancel, a slave shows the
