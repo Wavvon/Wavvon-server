@@ -118,6 +118,14 @@ pub async fn end_membership_records(
         "DELETE FROM device_retirements WHERE identity_id = ANY($1)",
         "DELETE FROM identity_control WHERE identity_id = ANY($1)",
         "DELETE FROM controller_candidates WHERE identity_id = ANY($1)",
+        "DELETE FROM recovery_phrase_keys WHERE identity_id = ANY($1)",
+        "DELETE FROM recovery_policies WHERE identity_id = ANY($1)",
+        "DELETE FROM recovery_proofs WHERE request_hash IN
+            (SELECT request_hash FROM recovery_requests WHERE identity_id = ANY($1))",
+        "DELETE FROM recovery_vouches WHERE request_hash IN
+            (SELECT request_hash FROM recovery_requests WHERE identity_id = ANY($1))",
+        "DELETE FROM recovery_cancels WHERE identity_id = ANY($1)",
+        "DELETE FROM recovery_requests WHERE identity_id = ANY($1)",
     ] {
         sqlx::query(sql).bind(&keys).execute(&mut *tx).await?;
     }

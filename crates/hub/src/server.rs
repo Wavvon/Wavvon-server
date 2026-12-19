@@ -845,6 +845,43 @@ pub fn create_router_full(
             get(routes::identity::get_control).post(routes::identity::post_control),
         )
         .route(
+            "/identity/recovery-lookup",
+            get(routes::recovery_policy::lookup),
+        )
+        .route(
+            "/identity/{pubkey}/recovery-policy",
+            get(routes::recovery_policy::get_policy).put(routes::recovery_policy::put_policy),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/requests",
+            get(routes::recovery_requests::list_requests)
+                .post(routes::recovery_requests::post_open),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/requests/{request_id}",
+            get(routes::recovery_requests::get_request),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/requests/{request_id}/proofs",
+            post(routes::recovery_requests::post_proof),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/cancel",
+            post(routes::recovery_requests::post_cancel),
+        )
+        .route(
+            "/federation/recovery/{pubkey}/request",
+            post(routes::recovery_requests::post_federated_request),
+        )
+        .route(
+            "/federation/recovery/{pubkey}/request/{request_id}/proof",
+            post(routes::recovery_requests::post_federated_proof),
+        )
+        .route(
+            "/federation/recovery/{pubkey}/cancel",
+            post(routes::recovery_requests::post_federated_cancel),
+        )
+        .route(
             "/identity/{pubkey}/controller-candidates",
             get(routes::identity::list_candidates).post(routes::identity::post_candidate),
         )

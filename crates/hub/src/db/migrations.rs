@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 54;
+pub const SCHEMA_VERSION: i32 = 55;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1201,6 +1201,67 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                 "DROP TABLE IF EXISTS key_rotation_requests",
                 "DROP TABLE IF EXISTS recovery_contacts",
                 "DROP TABLE IF EXISTS recovery_settings",
+            ] {
+                sqlx::query(ddl).execute(&mut *conn).await?;
+            }
+        }
+        55 => {
+            // Recovery by guardians (identity-recovery-flow.md §2): the signed
+            // policy, and the requests a home hub runs or hears of with their
+            // proofs, vouch and cancels. A request row is keyed by its hash;
+            // `state` is open, cancelled, void, completed or expired.
+            for ddl in [
+                "CREATE TABLE IF NOT EXISTS recovery_policies (
+                    identity_id TEXT PRIMARY KEY,
+                    sequence    BIGINT NOT NULL,
+                    control_seq BIGINT NOT NULL,
+                    policy_json TEXT NOT NULL,
+                    policy_hash TEXT NOT NULL,
+                    updated_at  BIGINT NOT NULL
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_phrase_keys (
+                    phrase_pubkey TEXT NOT NULL,
+                    identity_id   TEXT NOT NULL,
+                    PRIMARY KEY (phrase_pubkey, identity_id)
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_requests (
+                    request_hash      TEXT PRIMARY KEY,
+                    identity_id       TEXT NOT NULL,
+                    request_id        TEXT NOT NULL,
+                    request_json      TEXT NOT NULL,
+                    running_hub       TEXT NOT NULL,
+                    based_on_seq      BIGINT NOT NULL,
+                    policy_hash       TEXT NOT NULL,
+                    opened_at         BIGINT NOT NULL,
+                    wait_seconds      BIGINT NOT NULL,
+                    received_at       BIGINT NOT NULL,
+                    clock_started_at  BIGINT,
+                    announced_json    TEXT NOT NULL DEFAULT '[]',
+                    announce_attempts INTEGER NOT NULL DEFAULT 0,
+                    state             TEXT NOT NULL DEFAULT 'open',
+                    locked            BOOLEAN NOT NULL DEFAULT FALSE,
+                    UNIQUE (identity_id, request_id)
+                )",
+                "CREATE INDEX IF NOT EXISTS recovery_requests_open
+                    ON recovery_requests (identity_id, state)",
+                "CREATE TABLE IF NOT EXISTS recovery_proofs (
+                    request_hash TEXT NOT NULL,
+                    factor_id    TEXT NOT NULL,
+                    proof_json   TEXT NOT NULL,
+                    received_at  BIGINT NOT NULL,
+                    PRIMARY KEY (request_hash, factor_id)
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_vouches (
+                    request_hash TEXT PRIMARY KEY,
+                    vouch_json   TEXT NOT NULL,
+                    vouched_at   BIGINT NOT NULL
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_cancels (
+                    request_hash TEXT PRIMARY KEY,
+                    identity_id  TEXT NOT NULL,
+                    cancel_json  TEXT NOT NULL,
+                    received_at  BIGINT NOT NULL
+                )",
             ] {
                 sqlx::query(ddl).execute(&mut *conn).await?;
             }

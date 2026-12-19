@@ -1091,6 +1091,21 @@ pub enum WsServerMessage {
     #[serde(rename = "identity_control_changed")]
     IdentityControlChanged { identity_id: String, sequence: u64 },
 
+    /// A recovery request exists for this identity (identity-recovery-flow.md
+    /// §1, step 3). Sent to every open session of the identity at every home
+    /// hub that holds the request; the master shows Cancel, a slave shows the
+    /// request and who can cancel it.
+    #[serde(rename = "identity_recovery_requested")]
+    IdentityRecoveryRequested {
+        identity_id: String,
+        request_id: String,
+        request_hash: String,
+        running_hub: String,
+        device_label: String,
+        opened_at: u64,
+        wait_ends_at: Option<u64>,
+    },
+
     /// Soundboard clip-played attribution (soundboard.md §1). Purely
     /// informational -- the server does not verify the clip was actually
     /// mixed into the sender's stream; clients render a transient

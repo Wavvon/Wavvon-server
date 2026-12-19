@@ -84,9 +84,23 @@ pub(crate) async fn accept_control(
             "This hub has no member linked to that identity".to_string(),
         ));
     }
+    let held: std::collections::HashSet<String> =
+        identity_chain::load_records(&state.db, identity_id)
+            .await?
+            .iter()
+            .filter_map(|r| r.hash().ok())
+            .collect();
+    let incoming: Vec<ControlRecord> = chain
+        .records()
+        .iter()
+        .filter(|r| r.hash().is_ok_and(|h| !held.contains(&h)))
+        .cloned()
+        .collect();
+    crate::identity_recovery::check_incoming_records(&state.db, identity_id, &incoming).await?;
     let outcome = identity_chain::accept_chain(&state.db, &chain).await?;
     let stored = identity_chain::require_chain(&state.db, identity_id).await?;
     if matches!(outcome, Accepted::Advanced | Accepted::Replaced) {
+        crate::identity_recovery::after_head_change(state, &stored).await?;
         on_head_changed(state, &stored).await;
     }
     Ok(ControlAnswer {

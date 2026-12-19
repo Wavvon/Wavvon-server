@@ -686,6 +686,62 @@ impl FederationClient {
         Ok(())
     }
 
+    async fn post_recovery_json<T: serde::Serialize>(&self, url: String, body: &T) -> Result<()> {
+        self.http
+            .post(url)
+            .json(body)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+            .context("Failed to reach a home hub")?
+            .error_for_status()
+            .context("Home hub refused the recovery message")?;
+        Ok(())
+    }
+
+    pub async fn post_recovery_request(
+        &self,
+        base_url: &str,
+        identity_id: &str,
+        request: &wavvon_identity::RecoveryRequest,
+    ) -> Result<()> {
+        let base = base_url.trim_end_matches('/');
+        self.post_recovery_json(
+            format!("{base}/federation/recovery/{identity_id}/request"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn post_recovery_proof(
+        &self,
+        base_url: &str,
+        identity_id: &str,
+        request_id: &str,
+        proof: &wavvon_identity::FactorProof,
+    ) -> Result<()> {
+        let base = base_url.trim_end_matches('/');
+        self.post_recovery_json(
+            format!("{base}/federation/recovery/{identity_id}/request/{request_id}/proof"),
+            proof,
+        )
+        .await
+    }
+
+    pub async fn post_recovery_cancel(
+        &self,
+        base_url: &str,
+        identity_id: &str,
+        cancel: &wavvon_identity::RecoveryCancel,
+    ) -> Result<()> {
+        let base = base_url.trim_end_matches('/');
+        self.post_recovery_json(
+            format!("{base}/federation/recovery/{identity_id}/cancel"),
+            cancel,
+        )
+        .await
+    }
+
     pub async fn post_federated_dm(
         &self,
         base_url: &str,

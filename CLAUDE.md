@@ -345,6 +345,17 @@ revocations, idle policy and the recovery policy are signed by the controller;
 a prefs blob by any linked device with its cert. Getting these roles backwards
 is the bug class to watch for.
 
+**Recovery runs at one home hub and is kept at all of them**
+(`identity_recovery.rs`, `recovery_worker.rs`, `routes/recovery_*.rs`). The hub a
+recovering device goes to is the *running hub*: it announces the request to the other
+home hubs before its clock starts, and its worker (30 s pass) signs the `RecoveryVouch`
+once K factors are proven, the wait has elapsed and head and policy are unchanged. A proof,
+a cancel and the lock travel hub to hub (`/federation/recovery/...`); a hub that already
+holds one forwards nothing, which ends the exchange. When every factor is proven the request
+is *locked*: that hub refuses its cancel, a transfer and a new policy. A new head voids every
+other open request, and a recovery also deletes the identity's certs and sessions. The
+worker's `tick` takes `now`, so tests do not wait a day.
+
 **Two-axis state model.** Community-axis state (channels, messages, roles) lives
 on community hubs. Personal-axis state (prefs, DM history, block/mute/ignore,
 home hub list, custom themes, drafts) lives on the user's home hub(s). Don't mix
