@@ -2,10 +2,10 @@
   "format": 1,
   "notes": "A string beginning with \"@\" refers to the fixture of that name (inputs and expected outputs alike). Fixtures, seeds, keys, nonces and byte inputs are lowercase hex; signing_bytes, signature and every other output are lowercase hex. Text inputs (body, payload_json, labels) are UTF-8 strings. Timestamps are unix seconds. Field layouts: docs/docs/wire-format.md in the Wavvon-docs repo.",
   "fixtures": {
-    "master_seed": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+    "controller_seed": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
     "subkey_seed": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
     "new_key_seed": "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60",
-    "master_pub": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664",
+    "controller_pub": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664",
     "subkey_pub": "e7f162a10bec559afea195e4dce84b69568d5d2cb0963eb446c0685e2b17f2f0",
     "new_pub": "adc14011f82d1c56d956aa4f9d73d8858361a606048525e0d08c638dc75dd8c7",
     "voice_sender_key": "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0",
@@ -27,24 +27,32 @@
     "dm_body_nonce": "707172737475767778797a7b",
     "dm_message_key": "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
     "history_bundle": "6f70617175652d686973746f72792d62756e646c65",
-    "history_key": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+    "history_key": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+    "genesis_seed": "1111111111111111111111111111111111111111111111111111111111111111",
+    "genesis_pub": "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737",
+    "controller2_seed": "2222222222222222222222222222222222222222222222222222222222222222",
+    "controller2_pub": "a09aa5f47a6759802ff955f8dc2d2a14a5c99d23be97f864127ff9383455a4f0",
+    "subkey2_seed": "3333333333333333333333333333333333333333333333333333333333333333",
+    "subkey2_pub": "17cb79fb2b4120f2b1ec65e4198d6e08b28e813feb01e4a400839b85e18080ce",
+    "subkey3_seed": "4444444444444444444444444444444444444444444444444444444444444444",
+    "subkey3_pub": "d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c48",
+    "hub_a_seed": "5555555555555555555555555555555555555555555555555555555555555555",
+    "hub_a_pub": "c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f73242",
+    "hub_b_seed": "6666666666666666666666666666666666666666666666666666666666666666",
+    "hub_b_pub": "34b4d9043156cb6dcf0beb0a2949b7559c940d2bcb6dbe8c53a9b30278e3a746",
+    "friend_genesis_seed": "7777777777777777777777777777777777777777777777777777777777777777",
+    "friend_genesis_pub": "c853ad0f0cd2b619aea92ceec4fd56a24d6499d584ce79257e45cfd8139b60a7",
+    "friend_controller_seed": "8888888888888888888888888888888888888888888888888888888888888888",
+    "friend_controller_pub": "b2491d9502ae28630a2bacb2e0c74510ffcdd328c334ff3e1393e75b2d31e7dc",
+    "friend_subkey_seed": "9999999999999999999999999999999999999999999999999999999999999999",
+    "friend_subkey_pub": "332ebe8d27cb7323b3a401c1c13b5dd64bccc0e10ecda1c2b5d11a03779a85e5",
+    "phrase_entropy": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "phrase_ed_pub": "f20bea442cea12732f3fefc6ef79065fffcfe3b24549f02aa3343fa45567ebaa",
+    "phrase_dh_pub": "fb31160a9f00f9d892bc49d5464d3b7db5a45c6adf764682da91a61b873ce912",
+    "webauthn_challenge": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+    "webauthn_es256_public_key": "3059301306072a8648ce3d020106082a8648ce3d030107034200047431b18f055ac873b1eb7d74d8716ad1e3df06908b00cc2f901153f8eb6428184867c0fdab339c6c490a39ae704d29b5b4c2f1244350a29059622cf49b421155"
   },
   "vectors": {
-    "master_pubkey": {
-      "description": "Ed25519 public key of the master seed.",
-      "inputs": {
-        "seed": "@master_seed"
-      },
-      "public_key": "@master_pub"
-    },
-    "master_from_entropy": {
-      "description": "Master signing key derived from BIP39 entropy: HKDF-SHA256(entropy, info \"wavvon/master/v1\") is the Ed25519 seed. Entropy here equals master_seed.",
-      "inputs": {
-        "entropy": "@master_seed",
-        "hkdf_info": "wavvon/master/v1"
-      },
-      "public_key": "8fbafd0f662f225430eed18b132b3de956dc7d75c95b26baa97ada69aab51565"
-    },
     "new_key_pubkey": {
       "description": "Ed25519 public key of the new-key seed (the key rotated to in the recovery vectors).",
       "inputs": {
@@ -60,23 +68,24 @@
       "public_key": "@subkey_pub"
     },
     "home_hub_list": {
-      "description": "HomeHubList signed by the master key.",
+      "description": "HomeHubList v2: identity_id, control_seq (u64), hubs (count + length-prefixed), issued_at, sequence. Signed by the controller key of era control_seq.",
       "inputs": {
-        "master_pubkey": "@master_pub",
+        "identity_id": "@genesis_pub",
+        "control_seq": 1,
         "hubs": [
           "https://hub.example"
         ],
         "issued_at": 1700000000,
         "sequence": 1,
-        "signer_seed": "@master_seed"
+        "signer_seed": "@controller2_seed"
       },
-      "signing_bytes": "776176766f6e2f686f6d652d6875622d6c6973742f7631004000000037396235353632653866653635346639343037386231313265386139386261373930316638353361653639356265643765306533393130626164303439363634010000001300000068747470733a2f2f6875622e6578616d706c6500f15365000000000100000000000000",
-      "signature": "193d446382d6dde14c0d85cf3b92a13858c7daa702bf284688af0514019de5665dbe52be683d41f85fa004c2b0c8be329ac608dbb18a4c03e9e0fd4380db0907"
+      "signing_bytes": "776176766f6e2f686f6d652d6875622d6c6973742f76320040000000643034616232333237343262623461623361313336386264343631356534653664303232346162373161303136626166383532306133333263393737383733370100000000000000010000001300000068747470733a2f2f6875622e6578616d706c6500f15365000000000100000000000000",
+      "signature": "1c8c8b872555d982de2d08f439d279534f4ba751d79fed0b845c9e389381ed8e89740e60c227f8608304db7879687814817fca0de995c7fcab6c023ab3bee40b"
     },
     "public_hub_profile": {
       "description": "PublicHubProfile, tag wavvon/public-hub-profile/v1: pubkey, issued_at (u64 LE), entry count (u32 LE), then per entry hub_url, hub_name, joined_at (u64 LE). display_name and avatar are not signed.",
       "inputs": {
-        "pubkey": "@master_pub",
+        "pubkey": "@genesis_pub",
         "issued_at": 1700000000,
         "public_hubs": [
           {
@@ -90,61 +99,68 @@
             "joined_at": 1695000000
           }
         ],
-        "signer_seed": "@master_seed"
+        "signer_seed": "@controller2_seed",
+        "control_seq": 1
       },
-      "signing_bytes": "776176766f6e2f7075626c69632d6875622d70726f66696c652f763100400000003739623535363265386665363534663934303738623131326538613938626137393031663835336165363935626564376530653339313062616430343936363400f1536500000000020000001300000068747470733a2f2f6875622e6578616d706c650b0000004578616d706c6520487562805abb64000000001500000068747470733a2f2f6f746865722e6578616d706c65050000004f74686572c0a5076500000000",
-      "signature": "9f7ea02f84a3590bb2f9d670aafa0c245c607624b1d6328069d337fc881ae7002ac4190b55da6031e8f137b979b15ea5a351009ae9cf11509723f36c431cf104"
+      "signing_bytes": "776176766f6e2f7075626c69632d6875622d70726f66696c652f7632004000000064303461623233323734326262346162336131333638626434363135653465366430323234616237316130313662616638353230613333326339373738373337010000000000000000f1536500000000020000001300000068747470733a2f2f6875622e6578616d706c650b0000004578616d706c6520487562805abb64000000001500000068747470733a2f2f6f746865722e6578616d706c65050000004f74686572c0a5076500000000",
+      "signature": "5bf85a2261377342abed5b993f99a3b61ef0b6876b56e3e05f9f7450e64ba9cc40686188bac3bf2699a5e82e908caea3c9c171ad972bc34a6c63218de227aa07"
     },
     "subkey_cert": {
-      "description": "SubkeyCert signed by the master key, no expiry, no fallback hubs.",
+      "description": "SubkeyCert v2 signed by the era-0 controller key, no expiry, no fallback hubs. Live under a head that carries the subkey (control_transfer does).",
       "inputs": {
-        "master_pubkey": "@master_pub",
+        "identity_id": "@genesis_pub",
+        "control_seq": 0,
         "subkey_pubkey": "@subkey_pub",
         "device_label": "laptop",
         "issued_at": 1700000000,
         "not_after": null,
         "fallback_hubs": [],
-        "signer_seed": "@master_seed"
+        "signer_seed": "@controller_seed"
       },
-      "signing_bytes": "776176766f6e2f7375626b65792d636572742f76310040000000373962353536326538666536353466393430373862313132653861393862613739303166383533616536393562656437653065333931306261643034393636344000000065376631363261313062656335353961666561313935653464636538346236393536386435643263623039363365623434366330363835653262313766326630060000006c6170746f7000f15365000000000000000000",
-      "signature": "ba99a98b72bef53d3dfc4767728806ca27cd247ecc11383453696d0011fc586e9eaf583c9632ff2805358dfda0de59f0cc8ca9aad33a5877be0d680b40513209"
+      "signing_bytes": "776176766f6e2f7375626b65792d636572742f763200400000006430346162323332373432626234616233613133363862643436313565346536643032323461623731613031366261663835323061333332633937373837333700000000000000004000000065376631363261313062656335353961666561313935653464636538346236393536386435643263623039363365623434366330363835653262313766326630060000006c6170746f7000f15365000000000000000000",
+      "signature": "63b1689f1e467ef988fcb430fb25cf43fe6af88e50ac80ac2c14a6670170dfdd66cf7eb6fb7eb6d547ec224acce9763e821d0e7e79257fd282f76e98553a6203"
     },
     "revocation": {
       "description": "RevocationEntry signed by the master key.",
       "inputs": {
-        "master_pubkey": "@master_pub",
+        "identity_id": "@genesis_pub",
+        "control_seq": 1,
         "subkey_pubkey": "@subkey_pub",
         "revoked_at": 1700000500,
-        "signer_seed": "@master_seed"
+        "signer_seed": "@controller2_seed"
       },
-      "signing_bytes": "776176766f6e2f7265766f636174696f6e2f76310040000000373962353536326538666536353466393430373862313132653861393862613739303166383533616536393562656437653065333931306261643034393636344000000065376631363261313062656335353961666561313935653464636538346236393536386435643263623039363365623434366330363835653262313766326630f4f2536500000000",
-      "signature": "6020787fb48d42085cbc7dbd8b3c78c7a4d1bcaa390baf2a9248af5d1d4b240813e2775acb86820f4ec106ae3b36df01a65c1db784fc40b36f279af50e0d910d"
+      "signing_bytes": "776176766f6e2f7265766f636174696f6e2f763200400000006430346162323332373432626234616233613133363862643436313565346536643032323461623731613031366261663835323061333332633937373837333701000000000000004000000065376631363261313062656335353961666561313935653464636538346236393536386435643263623039363365623434366330363835653262313766326630f4f2536500000000",
+      "signature": "551d12a0a8c1c7bd434450b5c448cabca66f3ac86e13f4f069bb29cd4a6814d66f48d82b6d9772a99bd3119209e02df0793e1eea4567a7fc39511822e66e240f"
     },
     "prefs_blob": {
-      "description": "SignedPrefsBlob over the ciphertext bytes (hex(\"ciphertext\")).",
+      "description": "SignedPrefsBlob v2 over the ciphertext bytes (hex(\"ciphertext\")), signed by a linked device's subkey; signer_cert (the subkey_cert vector) travels beside it.",
       "inputs": {
-        "master_pubkey": "@master_pub",
+        "identity_id": "@genesis_pub",
         "blob_version": 1,
         "ciphertext": "63697068657274657874",
-        "signer_seed": "@master_seed"
+        "signer_pubkey": "@subkey_pub",
+        "signer_cert": "subkey_cert",
+        "signer_seed": "@subkey_seed"
       },
-      "signing_bytes": "776176766f6e2f70726566732d626c6f622f76310040000000373962353536326538666536353466393430373862313132653861393862613739303166383533616536393562656437653065333931306261643034393636340100000000000000305531dcc50ebca31cf1d5b31e9fc76ed51f66b3b6dd5a030c6539ae6532f979",
-      "signature": "7c463797b5cc76b3d8f47e6f86eff82bdbb8797bb538efcecfb8f743aed0c621d71d62612bd7aa750745710f0b3796ac60c8b4aefaeeb0f98883c5f47c8a1b0c"
+      "signing_bytes": "776176766f6e2f70726566732d626c6f622f76320040000000643034616232333237343262623461623361313336386264343631356534653664303232346162373161303136626166383532306133333263393737383733370100000000000000305531dcc50ebca31cf1d5b31e9fc76ed51f66b3b6dd5a030c6539ae6532f9794000000065376631363261313062656335353961666561313935653464636538346236393536386435643263623039363365623434366330363835653262313766326630",
+      "signature": "40760c122c6a5537b288c706403554ae9f7d1c59914f811ad2a826357e402df803d0716d13d11d997db2798b45e9332e656576437bb4c02c8b85010c23a02105"
     },
     "pairing_offer": {
       "description": "PairingOffer signed by the master key; expires 300 s after issue.",
       "inputs": {
-        "master_pubkey": "@master_pub",
+        "identity_id": "@genesis_pub",
+        "control_seq": 1,
+        "head_hash_of": "control_transfer",
         "home_hubs": [
           "https://hub.example"
         ],
         "pairing_token": "tok123",
         "issued_at": 1700000000,
         "expires_at": 1700000300,
-        "signer_seed": "@master_seed"
+        "signer_seed": "@controller2_seed"
       },
-      "signing_bytes": "776176766f6e2f70616972696e672d6f666665722f7631004000000037396235353632653866653635346639343037386231313265386139386261373930316638353361653639356265643765306533393130626164303439363634010000001300000068747470733a2f2f6875622e6578616d706c6506000000746f6b31323300f15365000000002cf2536500000000",
-      "signature": "93add8ced681c4dda4060417ba2f7301bff6a64876d015c30fa976307edeec75b69ff0af42a9415a50ce605ef2c561a70d19de0820334c16054336f904ec540f"
+      "signing_bytes": "776176766f6e2f70616972696e672d6f666665722f763200400000006430346162323332373432626234616233613133363862643436313565346536643032323461623731613031366261663835323061333332633937373837333701000000000000004000000033366139336231366138643464663362356361313531633434323432623664393831376634343663336665376238393939343761326530326633346133313666010000001300000068747470733a2f2f6875622e6578616d706c6506000000746f6b31323300f15365000000002cf2536500000000",
+      "signature": "2e5a339afe7c97713028d36932dcb97e5ef69baa01b764b510c61557a6e3bd8434d8fb57149745ef482a4bb77bbcb32d682234b87a02793483483884389c9803"
     },
     "pairing_claim": {
       "description": "PairingClaim proof, signed by the claiming SUBKEY (not the master).",
@@ -167,36 +183,13 @@
       },
       "wrapped": "605a725d2a4adfeeb1a29e17edd621c1b7593ee8cdbc44ac6c4ab6e2f805d23cc0c1c2c3c4c5c6c7c8c9cacbb1f9260522804ce8d1b77c71b46ef23908cafcc0db96d1ff899645f59f4863208ad6b0be8d3ea8204a2cf79cea36655a"
     },
-    "recovery_request": {
-      "description": "Requester new-key proof, signed by the NEW key. Hub and old pubkeys reuse master_pub / subkey_pub as opaque strings.",
-      "inputs": {
-        "hub_pubkey": "@master_pub",
-        "old_pubkey": "@subkey_pub",
-        "new_pubkey": "@new_pub",
-        "signer_seed": "@new_key_seed"
-      },
-      "signing_bytes": "776176766f6e2f7265636f766572792d726571756573742f763100400000003739623535363265386665363534663934303738623131326538613938626137393031663835336165363935626564376530653339313062616430343936363440000000653766313632613130626563353539616665613139356534646365383462363935363864356432636230393633656234343663303638356532623137663266304000000061646331343031316638326431633536643935366161346639643733643838353833363161363036303438353235653064303863363338646337356464386337",
-      "proof": "31d6892113f05da64c22ee7b3a108bf61e4df1592f820d53de0eeb15a7d3a1c50859df4dc08e72d4997047f590b001b2fa3378e77a64d678e277c5edc78a160b"
-    },
-    "recovery_attestation": {
-      "description": "Contact attestation; the master seed stands in for the contact key. Must differ from the request bytes for the same triple.",
-      "inputs": {
-        "hub_pubkey": "@master_pub",
-        "old_pubkey": "@subkey_pub",
-        "new_pubkey": "@new_pub",
-        "request_nonce": "req-nonce-0001",
-        "signer_seed": "@master_seed"
-      },
-      "signing_bytes": "776176766f6e2f7265636f766572792d6174746573746174696f6e2f7631004000000037396235353632653866653635346639343037386231313265386139386261373930316638353361653639356265643765306533393130626164303439363634400000006537663136326131306265633535396166656131393565346463653834623639353638643564326362303936336562343436633036383565326231376632663040000000616463313430313166383264316335366439353661613466396437336438383538333631613630363034383532356530643038633633386463373564643863370e0000007265712d6e6f6e63652d30303031",
-      "signature": "878bd554b21b60e63d1725db9a829d0107830e58ed0d8e80149368a833f1c09948490afd7cba160f34bc808092b15cf99141a86656c0d383fbaf04151edfb302"
-    },
     "federated_plaintext_dm": {
       "description": "What a sender signs over a plaintext DM crossing hubs. Strings are UTF-8.",
       "inputs": {
         "conversation_id": "conv-1",
         "kind": "dm",
         "content": "héllo",
-        "signer_seed": "@master_seed"
+        "signer_seed": "@controller_seed"
       },
       "signing_bytes": "776176766f6e2f6665646572617465642d646d2f76310006000000636f6e762d3102000000646d0600000068c3a96c6c6f",
       "signature": "19cb16f7d84ee382ee5d2b01ac60e340b6011fe912a733f10b53785ce555e5844e4a49eab1f44fd5543c4a0d5b3a5efdc227bb02ced6c72705c9de15f5e49a0a"
@@ -211,9 +204,9 @@
         "created_at": 1700000000,
         "members": [
           "@subkey_pub",
-          "@master_pub"
+          "@controller_pub"
         ],
-        "signer_seed": "@master_seed"
+        "signer_seed": "@controller_seed"
       },
       "signing_bytes": "776176766f6e2f6665646572617465642d646d2f76320006000000636f6e762d310500000067726f75700600000068c3a96c6c6f2400000030303030303030302d303030302d343030302d383030302d30303030303030303030303100f15365000000000200000040000000373962353536326538666536353466393430373862313132653861393862613739303166383533616536393562656437653065333931306261643034393636344000000065376631363261313062656335353961666561313935653464636538346236393536386435643263623039363365623434366330363835653262313766326630",
       "signature": "0a24268d65a2e48bc097d04f00adc9343432afa60950ef91f4e21450a4f14257850f5db86e382898da7da28d9df8a473dd04d1a9ff2fc91f3be71f5f49832604"
@@ -222,7 +215,7 @@
       "description": "What a client signs to answer a challenge from a hub or farm naming the tagged-v1 scheme.",
       "inputs": {
         "challenge": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-        "signer_seed": "@master_seed"
+        "signer_seed": "@controller_seed"
       },
       "signing_bytes": "776176766f6e2f617574682d6368616c6c656e67652f763100000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
       "signature": "8a9cb870c40c8f1a4b88e7c8eb4a67bfae8115c98516e62d7bc383f421259cd452915257d6f7030af1e50249b3a08e820f482d1831f3a12a53524bffcd925f04"
@@ -232,7 +225,7 @@
       "inputs": {
         "server_pubkey": "@new_pub",
         "challenge": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-        "signer_seed": "@master_seed"
+        "signer_seed": "@controller_seed"
       },
       "signing_bytes": "776176766f6e2f617574682d6368616c6c656e67652f7632004000000061646331343031316638326431633536643935366161346639643733643838353833363161363036303438353235653064303863363338646337356464386337000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
       "signature": "88ef1677c81129d2181b2ab3c30f42dc25d5bf7bb20ec54e979ba39a1277c0d6f4517f6aa72ddbfd9a0212bd230acb34195b35d55bfd0525a172330e0fa19b0c"
@@ -241,7 +234,7 @@
       "description": "What an origin hub signs over an alliance voice grant payload JSON.",
       "inputs": {
         "payload_json": "{\"alliance_id\":\"a-1\"}",
-        "signer_seed": "@master_seed"
+        "signer_seed": "@controller_seed"
       },
       "signing_bytes": "776176766f6e2f616c6c69616e63652d766f6963652d6772616e742f7631007b22616c6c69616e63655f6964223a22612d31227d",
       "signature": "b609cb64511dcf807542e6b05c959053d97852757753c486bbcaee73a0acbfe82a063e1f84851802b8200b4b2920e7c39cfe49533f002245aad0a68df5e1e904"
@@ -249,8 +242,8 @@
     "hub_rotation": {
       "description": "Hub key rotation: the old hub key signs the ASCII string old_pubkey:new_pubkey:effective_at (hex keys, decimal seconds), no domain tag. Written to hub_rotation.json by rotate-key / --endorse-from.",
       "inputs": {
-        "signer_seed": "@master_seed",
-        "old_pubkey": "@master_pub",
+        "signer_seed": "@controller_seed",
+        "old_pubkey": "@controller_pub",
         "new_pubkey": "@new_pub",
         "effective_at": 1700000000
       },
@@ -260,13 +253,13 @@
     "webhook_delivery_hub": {
       "description": "Slash/component dispatch to a program: the hub signs with its Ed25519 key (hub seed here is master_seed). A receiver verifies X-Wavvon-Signature-V1 over signing_bytes, then rejects if |now - X-Wavvon-Timestamp| > 300 s.",
       "inputs": {
-        "hub_seed": "@master_seed",
+        "hub_seed": "@controller_seed",
         "timestamp": 1700000000,
         "body": "{\"type\":\"slash_command\"}"
       },
       "signing_bytes": "776176766f6e2f776562686f6f6b2d64656c69766572792f76310000f15365000000007b2274797065223a22736c6173685f636f6d6d616e64227d",
       "signature_v1": "86328471c43aa165ef1ed671d51e46eaeb8de46d6921c51f7bfe9541825b0e246c90acd6b4aa1b977e4cde24271abcd762ff1c7871436de6ab7e1bea627f3c01",
-      "hub_pubkey": "@master_pub",
+      "hub_pubkey": "@controller_pub",
       "headers": {
         "hub_pubkey": "X-Wavvon-Hub-Pubkey",
         "signature_v1": "X-Wavvon-Signature-V1",
@@ -318,47 +311,47 @@
       "packet": "0000006300000000000000070000138823adf6d5a771baa49d8de5ed1c99e5d5f12e9fffa9ba4fb471ca80882171360024"
     },
     "device_dh_key": {
-      "description": "DeviceKeyRecord, tag wavvon/device-dh-key/v1: master_pubkey, device_id, signer_pubkey, dh_pubkey_hex, label (each length-prefixed), issued_at (u64 LE). Signed by the device's subkey; signer_cert (the subkey_cert vector, signed by the master) travels beside it and is not part of the signing bytes.",
+      "description": "DeviceKeyRecord, tag wavvon/device-dh-key/v1: identity_id, device_id, signer_pubkey, dh_pubkey_hex, label (each length-prefixed), issued_at (u64 LE). Signed by the device's subkey; signer_cert (the subkey_cert vector) travels beside it and is not part of the signing bytes.",
       "inputs": {
         "device_id": "@device_id_a",
         "dh_pubkey": "@device_pub_a",
         "issued_at": 1700000100,
         "label": "laptop",
-        "master_pubkey": "@master_pub",
         "signer_cert": "subkey_cert",
         "signer_pubkey": "@subkey_pub",
-        "signer_seed": "@subkey_seed"
+        "signer_seed": "@subkey_seed",
+        "identity_id": "@genesis_pub"
       },
-      "signature": "c2500e761c560cf6dbfc27e732e8790d7663ab14f648c454d10f14b4096ee92340bd51f4ecbad6946b80933b5d1a014e4f846fec0a3af0fbb9a657d76c32ac0c",
-      "signing_bytes": "776176766f6e2f6465766963652d64682d6b65792f763100400000003739623535363265386665363534663934303738623131326538613938626137393031663835336165363935626564376530653339313062616430343936363420000000303031313232333334343535363637373838393961616262636364646565666640000000653766313632613130626563353539616665613139356534646365383462363935363864356432636230393633656234343663303638356532623137663266304000000064383965336261643739343337646265643966383433343138333034663436306666303563376665383166653461393537376138303463623933363766663636060000006c6170746f7064f1536500000000"
+      "signature": "18a710bbf0f6ac5e543d4681ed383fbc8354a898ae0b0295e2ae7e92867e6b21e872170805e819447eaf581cd88c99af21316172b101cbf498d877f4847b0504",
+      "signing_bytes": "776176766f6e2f6465766963652d64682d6b65792f763100400000006430346162323332373432626234616233613133363862643436313565346536643032323461623731613031366261663835323061333332633937373837333720000000303031313232333334343535363637373838393961616262636364646565666640000000653766313632613130626563353539616665613139356534646365383462363935363864356432636230393633656234343663303638356532623137663266304000000064383965336261643739343337646265643966383433343138333034663436306666303563376665383166653461393537376138303463623933363766663636060000006c6170746f7064f1536500000000"
     },
     "device_idle": {
-      "description": "DeviceIdlePolicy, tag wavvon/device-idle/v1: master_pubkey, device_id (length-prefixed), max_idle_days (u32 LE, 0 = never), sequence (u64 LE), issued_at (u64 LE). Signed by the master (signature) or by the device's own subkey (signature_by_device).",
+      "description": "DeviceIdlePolicy, tag wavvon/device-idle/v2: identity_id, control_seq (u64), device_id (length-prefixed), max_idle_days (u32 LE, 0 = never), sequence (u64 LE), issued_at (u64 LE). Signed by the controller key only. Era 0, carried by control_transfer.",
       "inputs": {
+        "identity_id": "@genesis_pub",
+        "control_seq": 0,
         "device_id": "@device_id_a",
-        "device_signer_seed": "@subkey_seed",
-        "issued_at": 1700000300,
-        "master_pubkey": "@master_pub",
         "max_idle_days": 90,
         "sequence": 3,
-        "signer_seed": "@master_seed"
+        "issued_at": 1700000300,
+        "signer_seed": "@controller_seed"
       },
-      "signature": "079291b57f923baf9a180769636a7a627a98a1c226a5c20fe34e45c31513c549fe5626cf5e5348e2c16acfe05488d960efef3d3a413b0b7a0035dc989f87a608",
-      "signature_by_device": "74226c47f060b6fe46356eb6c8f1b48266745b996cfdac31a027f7bfa87517006efaefcf95f7cba4f5ad2446a6140d522b8a5ee75670357f22681d60a888d50b",
-      "signing_bytes": "776176766f6e2f6465766963652d69646c652f76310040000000373962353536326538666536353466393430373862313132653861393862613739303166383533616536393562656437653065333931306261643034393636342000000030303131323233333434353536363737383839396161626263636464656566665a00000003000000000000002cf2536500000000"
+      "signature": "b6c3d4c6d2e446b620e515ebaa1e3e48f3300035175a5f94ef79d12ea8219c5157fd3506c18c8f8df5188208cbe1902c98a781a5c7e8ebece67d040b197c1207",
+      "signing_bytes": "776176766f6e2f6465766963652d69646c652f763200400000006430346162323332373432626234616233613133363862643436313565346536643032323461623731613031366261663835323061333332633937373837333700000000000000002000000030303131323233333434353536363737383839396161626263636464656566665a00000003000000000000002cf2536500000000"
     },
     "device_retire": {
-      "description": "DeviceKeyRetirement, tag wavvon/device-retire/v1: master_pubkey, device_id (length-prefixed), retired_at (u64 LE). The same bytes are signed by the master (signature) or by the retired device's own subkey (signature_by_device); the verifier takes the device's record to know which key that is.",
+      "description": "DeviceKeyRetirement, tag wavvon/device-retire/v2: identity_id, control_seq (u64), device_id (length-prefixed), retired_at (u64 LE). The same bytes are signed by the head's controller key (signature) or by the retired device's own subkey (signature_by_device).",
       "inputs": {
+        "identity_id": "@genesis_pub",
+        "control_seq": 1,
         "device_id": "@device_id_a",
-        "device_signer_seed": "@subkey_seed",
-        "master_pubkey": "@master_pub",
         "retired_at": 1700000200,
-        "signer_seed": "@master_seed"
+        "signer_seed": "@controller2_seed",
+        "device_signer_seed": "@subkey_seed"
       },
-      "signature": "793190d6e1bb3ac5bb48bcaa38bde98f9a4888ef55460ae2c08646811cc71564393d60b2a1849b92f6da8eebaf48c2d5a2310c2920e917a534d3e01d9f18420b",
-      "signature_by_device": "f90a48d21e5a734e51c6de16baf574fbaf4fe8cb443e5fe3c9a85e75be38217ac22c4ae1a81f6803c3178a4feb99ecb29081ffcfd802d8f0368f0f6dbd3ba800",
-      "signing_bytes": "776176766f6e2f6465766963652d7265746972652f7631004000000037396235353632653866653635346639343037386231313265386139386261373930316638353361653639356265643765306533393130626164303439363634200000003030313132323333343435353636373738383939616162626363646465656666c8f1536500000000"
+      "signature": "375266895fcd2e1fb409485b4af4dea488390cfb0ed6488e445ed25b2ff977256e1158c631e1aed59c0d45fe929451305822b63f788e2ce2c9903ae7f2a5f802",
+      "signature_by_device": "a2286dfc11a38cc880b8c40acf6bd4ec9dc21b5d7e962adbf0adbb0acd5cdc7641da459c177298347cbfe32dd7308c6d3ce333c5abc2ab45eac766971bc12d01",
+      "signing_bytes": "776176766f6e2f6465766963652d7265746972652f76320040000000643034616232333237343262623461623361313336386264343631356534653664303232346162373161303136626166383532306133333263393737383733370100000000000000200000003030313132323333343435353636373738383939616162626363646465656666c8f1536500000000"
     },
     "dm_envelope_v3": {
       "body_ciphertext": "0381a5a27ed53f7c55e8c4219096ab338872a7dc63e5f1d6881c80607a513beb17897514e32452c1d82a3327a4c4d132025f1787e5a85a",
@@ -446,6 +439,287 @@
         "sender_device_scalar": "@device_scalar_a",
         "sender_key": "@voice_sender_key",
         "wrap_nonce": "@voice_wrap_nonce"
+      }
+    },
+    "controller_pubkey": {
+      "description": "Ed25519 public key of the first controller key seed.",
+      "inputs": {
+        "seed": "@controller_seed"
+      },
+      "public_key": "@controller_pub"
+    },
+    "genesis_pubkey": {
+      "description": "The identity id: the public half of the one-time genesis key.",
+      "inputs": {
+        "seed": "@genesis_seed"
+      },
+      "public_key": "@genesis_pub"
+    },
+    "control_genesis": {
+      "description": "ControlRecord 0, tag wavvon/identity-control/v1: identity_id, sequence, prev_hash, kind, controller_pubkey, controller_subkey, carried_subkeys (sorted), carried_records (sorted), issued_at, evidence_hash (each string length-prefixed). Signed by the genesis key (the identity id). record_hash = SHA-256(signing_bytes || signature).",
+      "inputs": {
+        "identity_id": "@genesis_pub",
+        "sequence": 0,
+        "prev": null,
+        "kind": "genesis",
+        "controller_pubkey": "@controller_pub",
+        "controller_subkey": "@subkey_pub",
+        "carried_subkeys": [],
+        "carried_record_vectors": [],
+        "issued_at": 1700000000,
+        "signer_seed": "@genesis_seed"
+      },
+      "record_hash": "e2eb0eb742717438ca2681145fe294deee7396e83bd962bb492327800eab1b93",
+      "signature": "5198d1bc54054b1f4633d01d274bd56136ebffbb3bb9e212b18fa31f0a397859d99f619cb44c08df1a1d930c15c19ce95f686d9b0661ead788203b6f53bc0d04",
+      "signing_bytes": "776176766f6e2f6964656e746974792d636f6e74726f6c2f76310040000000643034616232333237343262623461623361313336386264343631356534653664303232346162373161303136626166383532306133333263393737383733370000000000000000000000000700000067656e6573697340000000373962353536326538666536353466393430373862313132653861393862613739303166383533616536393562656437653065333931306261643034393636344000000065376631363261313062656335353961666561313935653464636538346236393536386435643263623039363365623434366330363835653262313766326630000000000000000000f153650000000000000000"
+    },
+    "control_transfer": {
+      "description": "ControlRecord 1, a transfer: signed by the OUTGOING controller (record 0's), carries both device subkeys and the era-0 idle policy.",
+      "inputs": {
+        "identity_id": "@genesis_pub",
+        "sequence": 1,
+        "prev": "control_genesis",
+        "kind": "transfer",
+        "controller_pubkey": "@controller2_pub",
+        "controller_subkey": "@subkey2_pub",
+        "carried_subkeys": [
+          "@subkey_pub",
+          "@subkey2_pub"
+        ],
+        "carried_record_vectors": [
+          "device_idle"
+        ],
+        "issued_at": 1700001000,
+        "signer_seed": "@controller_seed"
+      },
+      "record_hash": "36a93b16a8d4df3b5ca151c44242b6d9817f446c3fe7b899947a2e02f34a316f",
+      "signature": "b17a0fa67db814c009b303459e620703b8385f79e44ad1754a110884c0753b990199910d512506e731fa164a54135c594a0af63ea4f60de4aec8a07c9287f10a",
+      "signing_bytes": "776176766f6e2f6964656e746974792d636f6e74726f6c2f763100400000006430346162323332373432626234616233613133363862643436313565346536643032323461623731613031366261663835323061333332633937373837333701000000000000004000000065326562306562373432373137343338636132363831313435666532393464656565373339366538336264393632626234393233323738303065616231623933080000007472616e73666572400000006130396161356634376136373539383032666639353566386463326432613134613563393964323362653937663836343132376666393338333435356134663040000000313763623739666232623431323066326231656336356534313938643665303862323865383133666562303165346134303038333962383565313830383063650200000040000000313763623739666232623431323066326231656336356534313938643665303862323865383133666562303165346134303038333962383565313830383063654000000065376631363261313062656335353961666561313935653464636538346236393536386435643263623039363365623434366330363835653262313766326630010000004000000037626639613630343739396463353239393030656464333930636335643163393635663838383130653736626566636132363635313832643831373662366232e8f453650000000000000000"
+    },
+    "recovery_policy": {
+      "description": "RecoveryPolicy, tag wavvon/recovery-policy/v1: identity_id, control_seq, sequence (u64), threshold (u32), wait_seconds (u64), home_hubs sorted by hub_pubkey (count, url, hub_pubkey), factors sorted by factor_id (count; factor_id, kind, admin_hub as u8 flag + string, public_data sorted as count + strings), issued_at. Signed by the controller of era control_seq. The passkey datum is hub_pubkey|rp_id|credential_id|alg|spki_hex.",
+      "inputs": {
+        "identity_id": "@genesis_pub",
+        "control_seq": 1,
+        "sequence": 1,
+        "threshold": 2,
+        "wait_seconds": 86400,
+        "home_hubs": [
+          {
+            "url": "https://hub-a.example",
+            "hub_pubkey": "@hub_a_pub"
+          },
+          {
+            "url": "https://hub-b.example",
+            "hub_pubkey": "@hub_b_pub"
+          }
+        ],
+        "factors": [
+          {
+            "factor_id": "f-phrase",
+            "kind": "phrase",
+            "public_data": [
+              "@phrase_ed_pub",
+              "@phrase_dh_pub"
+            ]
+          },
+          {
+            "factor_id": "f-totp",
+            "kind": "totp",
+            "public_data": []
+          },
+          {
+            "factor_id": "f-passkey",
+            "kind": "passkey",
+            "passkeys": [
+              {
+                "hub_pubkey": "@hub_a_pub",
+                "rp_id": "hub-a.example",
+                "credential_id": "c0ffee",
+                "alg": -7,
+                "public_key": "@webauthn_es256_public_key"
+              }
+            ]
+          }
+        ],
+        "issued_at": 1700002000,
+        "signer_seed": "@controller2_seed"
+      },
+      "record_hash": "d2341fd403856c47c57d6d4d3b59531d0a62baac9b65ea47ebbd3ce1d4769d13",
+      "signature": "d240bb81bd371c385da891651e6713c756e32018c1250ddf91d132a52d8d88a15404db8bcfe911f43674b1980c5692e10b00dd4ad0084b40ff9efa55e6a69401",
+      "signing_bytes": "776176766f6e2f7265636f766572792d706f6c6963792f763100400000006430346162323332373432626234616233613133363862643436313565346536643032323461623731613031366261663835323061333332633937373837333701000000000000000100000000000000020000008051010000000000020000001500000068747470733a2f2f6875622d622e6578616d706c6540000000333462346439303433313536636236646366306265623061323934396237353539633934306432626362366462653863353361396233303237386533613734361500000068747470733a2f2f6875622d612e6578616d706c6540000000633638323236333763376433313065633537363237626530306261323539643235333734396634616166363434343730636666626535336133356637333234320300000009000000662d706173736b657907000000706173736b657900010000000f010000633638323236333763376433313065633537363237626530306261323539643235333734396634616166363434343730636666626535336133356637333234327c6875622d612e6578616d706c657c6330666665657c2d377c333035393330313330363037326138363438636533643032303130363038326138363438636533643033303130373033343230303034373433316231386630353561633837336231656237643734643837313661643165336466303639303862303063633266393031313533663865623634323831383438363763306664616233333963366334393061333961653730346432396235623463326631323434333530613239303539363232636634396234323131353508000000662d7068726173650600000070687261736500020000004000000066323062656134343263656131323733326633666566633665663739303635666666636665336232343534396630326161333334336661343535363765626161400000006662333131363061396630306639643839326263343964353436346433623764623561343563366164663736343638326461393161363162383733636539313206000000662d746f747004000000746f74700000000000d0f8536500000000"
+    },
+    "recovery_request": {
+      "description": "RecoveryRequest v2, tag wavvon/recovery-request/v2: identity_id, request_id, running_hub, based_on_seq (u64), policy_hash, home_hubs_hash, new_controller, new_subkey, device_label (length-prefixed), opened_at. Signed by the NEW controller key. request_hash = SHA-256(signing_bytes || signature); a passkey challenge is SHA-256(signing_bytes).",
+      "inputs": {
+        "identity_id": "@genesis_pub",
+        "request_id": "req-0001",
+        "running_hub": "@hub_a_pub",
+        "based_on_seq": 1,
+        "policy_hash_of": "recovery_policy",
+        "home_hubs_hash_of": "home_hub_list",
+        "new_controller": "@new_pub",
+        "new_subkey": "@subkey3_pub",
+        "device_label": "new laptop",
+        "opened_at": 1700100000,
+        "signer_seed": "@new_key_seed"
+      },
+      "request_hash": "5cdef7b8909aa8f8b574d1e51111d036ded624e77175285ec27a6755a4459a4f",
+      "signature": "20ce859d8a6e6367b75b987db31e142bbf6035436d19cb46527ea0b38d665e1099aaf7cd1b664d922dcff19d403e097f220bf78a8cecfed83df4e0d8df428e0d",
+      "signing_bytes": "776176766f6e2f7265636f766572792d726571756573742f7632004000000064303461623233323734326262346162336131333638626434363135653465366430323234616237316130313662616638353230613333326339373738373337080000007265712d303030314000000063363832323633376337643331306563353736323762653030626132353964323533373439663461616636343434373063666662653533613335663733323432010000000000000040000000643233343166643430333835366334376335376436643464336235393533316430613632626161633962363565613437656262643363653164343736396431334000000034643537366361326336326661643466336163316530653337326362663938636638343936656564613439396164653331393733616365336634336438616435400000006164633134303131663832643163353664393536616134663964373364383835383336316136303630343835323565306430386336333864633735646438633740000000643735393739336262633133613238313961383237633736616462366662613861343961656530303766343966326430393932643939623832356164326334380a0000006e6577206c6170746f70a077556500000000",
+      "webauthn_challenge": "3da9b1c3d901a32b1bcefa8b6f4ca78f90e1b5f5bd5fdd5a1aee35ebc845a839"
+    },
+    "factor_attestation": {
+      "description": "FactorAttestation, tag wavvon/factor-attestation/v1: identity_id, request_hash, factor_id, kind, hub_pubkey (length-prefixed), attested_at. Signed by the hub key: a TOTP attestation by the running hub, an admin one by the admin's hub.",
+      "inputs": {
+        "identity_id": "@genesis_pub",
+        "request_hash_of": "recovery_request",
+        "factor_id": "f-totp",
+        "kind": "totp",
+        "hub_pubkey": "@hub_a_pub",
+        "attested_at": 1700100100,
+        "signer_seed": "@hub_a_seed"
+      },
+      "signature": "968af671697d7190d41b4cf9ae01b663b0290f8250e40b8bbeab3409e617f225f17a0bd2958eb1611750722b2fba818b1602cb40b99cfefe5d558b5625afd303",
+      "signing_bytes": "776176766f6e2f666163746f722d6174746573746174696f6e2f7631004000000064303461623233323734326262346162336131333638626434363135653465366430323234616237316130313662616638353230613333326339373738373337400000003563646566376238393039616138663862353734643165353131313164303336646564363234653737313735323835656332376136373535613434353961346606000000662d746f747004000000746f747040000000633638323236333763376433313065633537363237626530306261323539643235333734396634616166363434343730636666626535336133356637333234320478556500000000"
+    },
+    "recovery_phrase": {
+      "description": "The recovery phrase guardian: 24 BIP39 words of the entropy; Ed25519 key = HKDF-SHA256(entropy, info wavvon/recovery-phrase/v1), X25519 key = HKDF-SHA256(entropy, info wavvon/recovery-phrase-dh/v1). The proof signs tag wavvon/recovery-phrase-proof/v1, request_hash, factor_id (length-prefixed).",
+      "inputs": {
+        "entropy": "@phrase_entropy",
+        "request_hash_of": "recovery_request",
+        "factor_id": "f-phrase"
+      },
+      "words": "primary fetch primary fetch primary fetch primary fetch primary fetch primary fetch primary fetch primary fetch primary fetch primary fetch primary fetch primary foster",
+      "ed_public_key": "f20bea442cea12732f3fefc6ef79065fffcfe3b24549f02aa3343fa45567ebaa",
+      "dh_public_key": "fb31160a9f00f9d892bc49d5464d3b7db5a45c6adf764682da91a61b873ce912",
+      "proof_signature": "9005445affe1f1063b5e08bbc80d1491b409be8226c51c269fb404bd533fe91a838e2f54808a3686fe08b94d12e4370f7b89f7db474442178940d8637f066d04",
+      "proof_signing_bytes": "776176766f6e2f7265636f766572792d7068726173652d70726f6f662f763100400000003563646566376238393039616138663862353734643165353131313164303336646564363234653737313735323835656332376136373535613434353961346608000000662d706872617365"
+    },
+    "recovery_vouch": {
+      "description": "RecoveryVouch, tag wavvon/recovery-vouch/v1: hub_pubkey, request_hash, factor_ids (sorted, count + strings), opened_at, vouched_at. Signed by the hub key.",
+      "inputs": {
+        "request_hash_of": "recovery_request",
+        "hub_pubkey": "@hub_a_pub",
+        "factor_ids": [
+          "f-totp",
+          "f-phrase"
+        ],
+        "opened_at": 1700100000,
+        "vouched_at": 1700186400,
+        "signer_seed": "@hub_a_seed"
+      },
+      "signature": "a8d3330cac770160700e6043cf5fb7519f6a29e9e5b693e4a6f4a15f66db17d0889aee194753bdd50b72e7ade593626e4e8a9795ea71f57d94ff9b7f34eec805",
+      "signing_bytes": "776176766f6e2f7265636f766572792d766f7563682f763100400000006336383232363337633764333130656335373632376265303062613235396432353337343966346161663634343437306366666265353361333566373332343240000000356364656637623839303961613866386235373464316535313131316430333664656436323465373731373532383565633237613637353561343435396134660200000008000000662d70687261736506000000662d746f7470a07755650000000020c9566500000000"
+    },
+    "control_recovery": {
+      "description": "ControlRecord 2, a recovery: signed by the INCOMING controller, carries the home hub list and policy the request used and no subkeys; evidence_hash = SHA-256(tag wavvon/recovery-evidence/v1, request_hash, policy_hash, vouch_hash, sorted proof digests). Evidence: recovery_request, recovery_policy, the phrase proof and the factor_attestation, recovery_vouch.",
+      "inputs": {
+        "identity_id": "@genesis_pub",
+        "sequence": 2,
+        "prev": "control_transfer",
+        "kind": "recovery",
+        "controller_pubkey": "@new_pub",
+        "controller_subkey": "@subkey3_pub",
+        "carried_subkeys": [],
+        "carried_record_vectors": [
+          "home_hub_list",
+          "recovery_policy"
+        ],
+        "issued_at": 1700186500,
+        "signer_seed": "@new_key_seed"
+      },
+      "evidence_hash": "39b1065bc82a424e8d94f749415609870dcacded9ab56b1b0093d78e7a539597",
+      "record_hash": "fd8a8ba3e819ce5acf5276a3bf4dfabe4cab194a7f7d8f07a7930580a475c8a9",
+      "signature": "a7bc195c0b1610efa455dbadf7a574d269d5b5786e65e67ccdb2aaafa5c2d3be5e1c6b5a05af265ccef9a5e75a697279b1bebef787582652e3603cb89b51c308",
+      "signing_bytes": "776176766f6e2f6964656e746974792d636f6e74726f6c2f763100400000006430346162323332373432626234616233613133363862643436313565346536643032323461623731613031366261663835323061333332633937373837333702000000000000004000000033366139336231366138643464663362356361313531633434323432623664393831376634343663336665376238393939343761326530326633346133313666080000007265636f766572794000000061646331343031316638326431633536643935366161346639643733643838353833363161363036303438353235653064303863363338646337356464386337400000006437353937393362626331336132383139613832376337366164623666626138613439616565303037663439663264303939326439396238323561643263343800000000020000004000000034643537366361326336326661643466336163316530653337326362663938636638343936656564613439396164653331393733616365336634336438616435400000006432333431666434303338353663343763353764366434643362353935333164306136326261616339623635656134376562626433636531643437363964313384c95665000000004000000033396231303635626338326134323465386439346637343934313536303938373064636163646564396162353662316230303933643738653761353339353937"
+    },
+    "recovery_cancel": {
+      "description": "RecoveryCancel, tag wavvon/recovery-cancel/v1: identity_id, request_hash, cancelled_at. Signed by the head's controller key (control_transfer's).",
+      "inputs": {
+        "identity_id": "@genesis_pub",
+        "request_hash_of": "recovery_request",
+        "cancelled_at": 1700100500,
+        "signer_seed": "@controller2_seed"
+      },
+      "signature": "4cb213b35da67fd02c9aa7a1218883b32f716625b264b85aa6939c5088c0e56d37844c253e29811983310cc018422fb139937deab573c6dbb58ea465cdb85107",
+      "signing_bytes": "776176766f6e2f7265636f766572792d63616e63656c2f763100400000006430346162323332373432626234616233613133363862643436313565346536643032323461623731613031366261663835323061333332633937373837333740000000356364656637623839303961613866386235373464316535313131316430333664656436323465373731373532383565633237613637353561343435396134669479556500000000"
+    },
+    "controller_candidate": {
+      "description": "ControllerCandidate, tag wavvon/controller-candidate/v1: identity_id, head_hash, candidate_pubkey, subkey (length-prefixed). Signed by the candidate device's subkey.",
+      "inputs": {
+        "identity_id": "@genesis_pub",
+        "head_hash_of": "control_genesis",
+        "candidate_pubkey": "@new_pub",
+        "subkey": "@subkey2_pub",
+        "signer_seed": "@subkey2_seed"
+      },
+      "signature": "174769f2e13d2fa2626c6e1e35ff4ff2df4720ef379fc2bece4680e972e2481a939c077756178a0592ccb2d64b05c1bd6170fdb78b65ff0c6ab2b43e07e1da03",
+      "signing_bytes": "776176766f6e2f636f6e74726f6c6c65722d63616e6469646174652f7631004000000064303461623233323734326262346162336131333638626434363135653465366430323234616237316130313662616638353230613333326339373738373337400000006532656230656237343237313734333863613236383131343566653239346465656537333936653833626439363262623439323332373830306561623162393340000000616463313430313166383264316335366439353661613466396437336438383538333631613630363034383532356530643038633633386463373564643863374000000031376362373966623262343132306632623165633635653431393864366530386232386538313366656230316534613430303833396238356531383038306365"
+    },
+    "guardian_acceptance": {
+      "description": "GuardianAcceptance, tag wavvon/guardian-acceptance/v1: identity_id (the guarded identity), friend_id, accepted_at. Signed by one of the friend's device subkeys; the friend's chain (friend_genesis_* seeds) and cert travel beside it.",
+      "inputs": {
+        "identity_id": "@genesis_pub",
+        "friend_id": "@friend_genesis_pub",
+        "accepted_at": 1700000700,
+        "signer_seed": "@friend_subkey_seed"
+      },
+      "signature": "a4e9f730fad6af3e8b5055ae6b1a125f0184dcdc3547bc7270201f51b799f5892a2f46699c17898e5c02a3f340e6f67388576e500ac8a15bb9a414913f941f00",
+      "signing_bytes": "776176766f6e2f677561726469616e2d616363657074616e63652f76310040000000643034616232333237343262623461623361313336386264343631356534653664303232346162373161303136626166383532306133333263393737383733374000000063383533616430663063643262363139616561393263656563346664353661323464363439396435383463653739323537653435636664383133396236306137bcf3536500000000"
+    },
+    "guardian_approval": {
+      "description": "GuardianApproval, tag wavvon/guardian-approval/v1: identity_id, request_hash, factor_id, salt, approved_at. commitment = SHA-256(salt bytes || friend id bytes), what the policy stores.",
+      "inputs": {
+        "identity_id": "@genesis_pub",
+        "request_hash_of": "recovery_request",
+        "factor_id": "f-friend",
+        "salt": "0f0e0d0c0b0a09080706050403020100",
+        "friend_id": "@friend_genesis_pub",
+        "approved_at": 1700100200,
+        "signer_seed": "@friend_subkey_seed"
+      },
+      "commitment": "f22aec600ccc92b913131d33185f2fd300facc2d909a0aa9c447c177a5ebfda9",
+      "signature": "2a7cc11b859dc55912e287d08f8ce61f33dc41cec5d09502b863f676f3ef7795708d62dff82f93df8887a2ea74768e782d4b652d40ce496b85c31612a6a9000d",
+      "signing_bytes": "776176766f6e2f677561726469616e2d617070726f76616c2f7631004000000064303461623233323734326262346162336131333638626434363135653465366430323234616237316130313662616638353230613333326339373738373337400000003563646566376238393039616138663862353734643165353131313164303336646564363234653737313735323835656332376136373535613434353961346608000000662d667269656e642000000030663065306430633062306130393038303730363035303430333032303130306878556500000000"
+    },
+    "webauthn_es256": {
+      "description": "WebAuthn assertion, COSE alg -7: verifies when the challenge in clientDataJSON is the base64url of challenge, the origin is served from rp_id, authenticator_data starts with SHA-256(rp_id) and has the user-present flag, and the signature covers authenticator_data || SHA-256(client_data_json). public_key is the SubjectPublicKeyInfo DER.",
+      "inputs": {
+        "rp_id": "hub-a.example",
+        "credential_id": "c0ffee",
+        "alg": -7,
+        "challenge": "@webauthn_challenge",
+        "public_key": "3059301306072a8648ce3d020106082a8648ce3d030107034200047431b18f055ac873b1eb7d74d8716ad1e3df06908b00cc2f901153f8eb6428184867c0fdab339c6c490a39ae704d29b5b4c2f1244350a29059622cf49b421155",
+        "authenticator_data": "67a45407d204d314aca9459aeac7ff15c61720adff6754becbc9a961fd3c5eee0500000001",
+        "client_data_json": "{\"type\":\"webauthn.get\",\"challenge\":\"w8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8M\",\"origin\":\"https://hub-a.example\",\"crossOrigin\":false}",
+        "signature": "3045022100e7f7fa17f1dafa838606c706c55540d25a8b5723793827fccaabda1ab56431e002203db8ef12488661acd7c46aa9cb53218326d048d0f7f0087a8f7024439a879104"
+      }
+    },
+    "webauthn_rs256": {
+      "description": "WebAuthn assertion, COSE alg -257: verifies when the challenge in clientDataJSON is the base64url of challenge, the origin is served from rp_id, authenticator_data starts with SHA-256(rp_id) and has the user-present flag, and the signature covers authenticator_data || SHA-256(client_data_json). public_key is the SubjectPublicKeyInfo DER.",
+      "inputs": {
+        "rp_id": "hub-a.example",
+        "credential_id": "c0ffee",
+        "alg": -257,
+        "challenge": "@webauthn_challenge",
+        "public_key": "30820122300d06092a864886f70d01010105000382010f003082010a0282010100c38290f37814b369e645d2fd97a319d2cad351e059960d2804892ce37580aadc7832781684afcbf13c9ba3bca76d96cc16ca326b22fe68e799774b0d04033ad78a94c6f5c538a0c6f63be7fdb8ca608eeae1195148603321cfd7469ffb8765a045f4f7f8ae7b9b7cc966293c0c5773f43bf325cd9c35609388677b11fcab65438a9560bd97188778334e691f5219bfcd757ae2722ce3fb8d125895e2f920d76cb52fdf7c52e44786c9613063a6c243d361d1632424ed801c467f5d29ba8ebe4d0fcf36007223269ac847be9b7bf2c148f848183d6bb67bc2368845b1e9bdcb874dc5ba66c742c272ca6926b8bb5509f2dbcfe018d6ecebf9825b5e5d4dbea8d50203010001",
+        "authenticator_data": "67a45407d204d314aca9459aeac7ff15c61720adff6754becbc9a961fd3c5eee0500000001",
+        "client_data_json": "{\"type\":\"webauthn.get\",\"challenge\":\"w8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8M\",\"origin\":\"https://hub-a.example\",\"crossOrigin\":false}",
+        "signature": "75c146382b16a14c05cd895560abc9b4d515680c7c38c91b23348bfaf2f318db4c6df2e6732900fe9a668e28872fa0d2f2524ec2a1f9ac31300b52b153ce55e53d65021cb8fac18bc372ea493c65a0b755477443d365af0b8d20cdbeaf84264644087972c9ba9f1ce332f49cd103e722f79ea89dfed4d58050708eca254a32ef29e8c874a7e9cb6eaa18faffbc85465d19c10f18e6d3c3ac4fc5a7ca618e36eaa6c4472569cb17e2584fe610bab7ddd5888fd5031614ba19a2ca57180024d9d0ea4c954081d6cd4b5c97a65ad4e119dfe4f482d14fc398c9e040ededaa5f5d13c7c04564be4595bd47dc7ae90e9a50995d5b90799e02543495a6e2e07bbdfb25"
+      }
+    },
+    "webauthn_eddsa": {
+      "description": "WebAuthn assertion, COSE alg -8: verifies when the challenge in clientDataJSON is the base64url of challenge, the origin is served from rp_id, authenticator_data starts with SHA-256(rp_id) and has the user-present flag, and the signature covers authenticator_data || SHA-256(client_data_json). public_key is the SubjectPublicKeyInfo DER.",
+      "inputs": {
+        "rp_id": "hub-a.example",
+        "credential_id": "c0ffee",
+        "alg": -8,
+        "challenge": "@webauthn_challenge",
+        "public_key": "302a300506032b6570032100db995fe25169d141cab9bbba92baa01f9f2e1ece7df4cb2ac05190f37fcc1f9d",
+        "authenticator_data": "67a45407d204d314aca9459aeac7ff15c61720adff6754becbc9a961fd3c5eee0500000001",
+        "client_data_json": "{\"type\":\"webauthn.get\",\"challenge\":\"w8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8PDw8M\",\"origin\":\"https://hub-a.example\",\"crossOrigin\":false}",
+        "signature": "1283d46e08113bdeed7f83fd6cabb411f3ddfd9da798a4131a27473a1bf53df0e2756d2ab47128e025c639697d42dc68e9d635f36224194d2ecf2d15aa66df05"
       }
     }
   }

@@ -46,7 +46,14 @@ pub async fn put_profile(
             "pubkey mismatch between URL and body".to_string(),
         ));
     }
-    body.verify()
+    let chain = crate::identity_chain::require_chain(&state.db, &pubkey).await?;
+    if body.control_seq != chain.sequence() {
+        return Err((
+            StatusCode::CONFLICT,
+            "The profile was signed under another control head".to_string(),
+        ));
+    }
+    body.verify_signature(chain.head_controller())
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Bad signature: {e}")))?;
 
     let now = std::time::SystemTime::now()

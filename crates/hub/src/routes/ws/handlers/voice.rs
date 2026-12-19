@@ -21,19 +21,25 @@ pub(in crate::routes::ws) async fn handle_voice_join(
     ws_tx: &mut WsTx,
     msg: WsClientMessage,
 ) -> DispatchResult {
-    let (mut channel_id, device_record) = match msg {
+    let (mut channel_id, device_record, device_chain) = match msg {
         WsClientMessage::VoiceJoin {
             channel_id,
             device_record,
-        } => (channel_id, device_record),
+            device_chain,
+        } => (channel_id, device_record, device_chain),
         _ => return DispatchResult::Continue,
     };
 
     // The device record is checked before anything is touched, so a refused
     // join evicts and registers nothing.
     if let Some(record) = &device_record {
-        if let Err(reason) =
-            crate::routes::device_keys::verify_voice_record(state, record, &cs.public_key).await
+        if let Err(reason) = crate::routes::device_keys::verify_voice_record(
+            state,
+            record,
+            &cs.public_key,
+            device_chain.as_deref(),
+        )
+        .await
         {
             return send_error(ws_tx, "voice_join", reason).await;
         }
@@ -465,12 +471,18 @@ pub(in crate::routes::ws) async fn handle_voice_join(
         .insert(cs.public_key.clone(), sender_id);
     {
         let mut records = state.voice_device_records.write().await;
+        let mut chains = state.voice_device_chains.write().await;
         match &device_record {
             Some(r) => {
                 records.insert(cs.public_key.clone(), r.clone());
+                match &device_chain {
+                    Some(c) => chains.insert(cs.public_key.clone(), c.clone()),
+                    None => chains.remove(&cs.public_key),
+                };
             }
             None => {
                 records.remove(&cs.public_key);
+                chains.remove(&cs.public_key);
             }
         }
     }
@@ -506,6 +518,7 @@ pub(in crate::routes::ws) async fn handle_voice_join(
                     muted: false,
                     deafened: false,
                     device_record: device_record.clone(),
+                    device_chain: device_chain.clone(),
                 },
             },
         ));

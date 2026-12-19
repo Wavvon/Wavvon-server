@@ -892,6 +892,7 @@ pub async fn leave_voice(state: &AppState, public_key: &str, channel_id: &str) {
     state.voice_last_active.write().await.remove(public_key);
     state.voice_self_state.write().await.remove(public_key);
     state.voice_device_records.write().await.remove(public_key);
+    state.voice_device_chains.write().await.remove(public_key);
     let (removed_session, became_empty) = {
         let mut channels = state.voice_channels.write().await;
         let session = channels

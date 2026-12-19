@@ -17,27 +17,51 @@ pub(crate) fn write_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
 }
 
-fn write_str_vec(buf: &mut Vec<u8>, v: &[String]) {
+pub(crate) fn write_str_vec(buf: &mut Vec<u8>, v: &[String]) {
     write_u32_le(buf, v.len() as u32);
     for s in v {
         write_str(buf, s);
     }
 }
 
+/// Like [`write_str_vec`] but sorted first, for sets whose order carries no
+/// meaning (carried subkeys, factor ids): every signer then emits one encoding.
+pub(crate) fn write_sorted_str_vec(buf: &mut Vec<u8>, v: &[String]) {
+    let mut sorted: Vec<&String> = v.iter().collect();
+    sorted.sort();
+    write_u32_le(buf, sorted.len() as u32);
+    for s in sorted {
+        write_str(buf, s);
+    }
+}
+
 pub(crate) fn check_sig(
-    master_pubkey_hex: &str,
+    signer_pubkey_hex: &str,
     signing_bytes: &[u8],
     signature_hex: &str,
 ) -> Result<()> {
     let sig = hex::decode(signature_hex).context("Invalid signature hex")?;
-    verify_signature(master_pubkey_hex, signing_bytes, &sig)
+    verify_signature(signer_pubkey_hex, signing_bytes, &sig)
 }
 
-/// Master-signed list of the user's home hubs, ordered by preference.
-/// Slot 0 is the preferred read/write target; consumers fall through.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The hash of a signed record: lowercase hex SHA-256 of its signing bytes
+/// followed by the 64 signature bytes. Control records chain on it, and the
+/// era rule ([`crate::ControlChain::is_live_record`]) names carried records by it.
+pub fn signed_record_hash(signing_bytes: &[u8], signature_hex: &str) -> Result<String> {
+    let sig = hex::decode(signature_hex).context("Invalid signature hex")?;
+    let mut hasher = Sha256::new();
+    hasher.update(signing_bytes);
+    hasher.update(&sig);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// The user's home hubs, ordered by preference, signed by the controller key.
+/// Slot 0 is the preferred read/write target; consumers fall through. The
+/// identity has none until the user picks them: nothing designates a hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HomeHubList {
-    pub master_pubkey: String,
+    pub identity_id: String,
+    pub control_seq: u64,
     pub hubs: Vec<String>,
     pub issued_at: u64,
     pub sequence: u64,
@@ -46,14 +70,16 @@ pub struct HomeHubList {
 
 impl HomeHubList {
     pub fn signing_bytes(
-        master_pubkey: &str,
+        identity_id: &str,
+        control_seq: u64,
         hubs: &[String],
         issued_at: u64,
         sequence: u64,
     ) -> Vec<u8> {
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"wavvon/home-hub-list/v1\0");
-        write_str(&mut buf, master_pubkey);
+        buf.extend_from_slice(b"wavvon/home-hub-list/v2\0");
+        write_str(&mut buf, identity_id);
+        write_u64_le(&mut buf, control_seq);
         write_str_vec(&mut buf, hubs);
         write_u64_le(&mut buf, issued_at);
         write_u64_le(&mut buf, sequence);
@@ -62,25 +88,32 @@ impl HomeHubList {
 
     pub fn to_signing_bytes(&self) -> Vec<u8> {
         Self::signing_bytes(
-            &self.master_pubkey,
+            &self.identity_id,
+            self.control_seq,
             &self.hubs,
             self.issued_at,
             self.sequence,
         )
     }
 
-    pub fn verify(&self) -> Result<()> {
-        check_sig(
-            &self.master_pubkey,
-            &self.to_signing_bytes(),
-            &self.signature,
-        )
+    /// Checks the signature against the controller key of era `control_seq`.
+    pub fn verify_signature(&self, controller_pubkey: &str) -> Result<()> {
+        check_sig(controller_pubkey, &self.to_signing_bytes(), &self.signature)
+    }
+
+    /// The hash a control record carries to keep this list alive.
+    pub fn record_hash(&self) -> Result<String> {
+        signed_record_hash(&self.to_signing_bytes(), &self.signature)
     }
 }
 
+/// A device's link to the identity, signed by the controller key of the era
+/// `control_seq`. Live while that era is the head's, or the head carries the
+/// subkey ([`crate::ControlChain::verify_cert`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubkeyCert {
-    pub master_pubkey: String,
+    pub identity_id: String,
+    pub control_seq: u64,
     pub subkey_pubkey: String,
     pub device_label: String,
     pub issued_at: u64,
@@ -93,7 +126,8 @@ pub struct SubkeyCert {
 
 impl SubkeyCert {
     pub fn signing_bytes(
-        master_pubkey: &str,
+        identity_id: &str,
+        control_seq: u64,
         subkey_pubkey: &str,
         device_label: &str,
         issued_at: u64,
@@ -101,8 +135,9 @@ impl SubkeyCert {
         fallback_hubs: &[String],
     ) -> Vec<u8> {
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"wavvon/subkey-cert/v1\0");
-        write_str(&mut buf, master_pubkey);
+        buf.extend_from_slice(b"wavvon/subkey-cert/v2\0");
+        write_str(&mut buf, identity_id);
+        write_u64_le(&mut buf, control_seq);
         write_str(&mut buf, subkey_pubkey);
         write_str(&mut buf, device_label);
         write_u64_le(&mut buf, issued_at);
@@ -119,7 +154,8 @@ impl SubkeyCert {
 
     pub fn to_signing_bytes(&self) -> Vec<u8> {
         Self::signing_bytes(
-            &self.master_pubkey,
+            &self.identity_id,
+            self.control_seq,
             &self.subkey_pubkey,
             &self.device_label,
             self.issued_at,
@@ -128,70 +164,81 @@ impl SubkeyCert {
         )
     }
 
-    pub fn verify(&self) -> Result<()> {
-        check_sig(
-            &self.master_pubkey,
-            &self.to_signing_bytes(),
-            &self.signature,
-        )
+    pub fn verify_signature(&self, controller_pubkey: &str) -> Result<()> {
+        check_sig(controller_pubkey, &self.to_signing_bytes(), &self.signature)
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Unlinks one device, signed by the controller key (the slave retiring itself
+/// uses [`crate::DeviceKeyRetirement`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevocationEntry {
-    pub master_pubkey: String,
+    pub identity_id: String,
+    pub control_seq: u64,
     pub subkey_pubkey: String,
     pub revoked_at: u64,
     pub signature: String,
 }
 
 impl RevocationEntry {
-    pub fn signing_bytes(master_pubkey: &str, subkey_pubkey: &str, revoked_at: u64) -> Vec<u8> {
+    pub fn signing_bytes(
+        identity_id: &str,
+        control_seq: u64,
+        subkey_pubkey: &str,
+        revoked_at: u64,
+    ) -> Vec<u8> {
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"wavvon/revocation/v1\0");
-        write_str(&mut buf, master_pubkey);
+        buf.extend_from_slice(b"wavvon/revocation/v2\0");
+        write_str(&mut buf, identity_id);
+        write_u64_le(&mut buf, control_seq);
         write_str(&mut buf, subkey_pubkey);
         write_u64_le(&mut buf, revoked_at);
         buf
     }
 
     pub fn to_signing_bytes(&self) -> Vec<u8> {
-        Self::signing_bytes(&self.master_pubkey, &self.subkey_pubkey, self.revoked_at)
+        Self::signing_bytes(
+            &self.identity_id,
+            self.control_seq,
+            &self.subkey_pubkey,
+            self.revoked_at,
+        )
     }
 
-    pub fn verify(&self) -> Result<()> {
-        check_sig(
-            &self.master_pubkey,
-            &self.to_signing_bytes(),
-            &self.signature,
-        )
+    pub fn verify_signature(&self, controller_pubkey: &str) -> Result<()> {
+        check_sig(controller_pubkey, &self.to_signing_bytes(), &self.signature)
     }
 }
 
-/// Encrypted prefs blob with a master-signed envelope. The hub stores
-/// the ciphertext opaquely; the signature binds (master, version,
-/// blob hash) so the hub can detect rollback and the client can prove
-/// authorship.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Encrypted prefs blob. The hub stores the ciphertext opaquely; the signature
+/// binds (identity, version, blob hash) so the hub can detect rollback and the
+/// client can prove authorship. Signed by **any linked device's subkey**
+/// (slaves change preferences too), with that subkey's cert beside it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedPrefsBlob {
-    pub master_pubkey: String,
+    pub identity_id: String,
     pub blob_version: u64,
     /// Hex-encoded ciphertext. Hub never decrypts.
     pub ciphertext_hex: String,
+    pub signer_pubkey: String,
+    pub signer_cert: SubkeyCert,
     pub signature: String,
 }
 
 impl SignedPrefsBlob {
-    pub fn signing_bytes(master_pubkey: &str, blob_version: u64, ciphertext: &[u8]) -> Vec<u8> {
-        let mut hasher = Sha256::new();
-        hasher.update(ciphertext);
-        let digest = hasher.finalize();
-
+    pub fn signing_bytes(
+        identity_id: &str,
+        blob_version: u64,
+        ciphertext: &[u8],
+        signer_pubkey: &str,
+    ) -> Vec<u8> {
+        let digest = Sha256::digest(ciphertext);
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"wavvon/prefs-blob/v1\0");
-        write_str(&mut buf, master_pubkey);
+        buf.extend_from_slice(b"wavvon/prefs-blob/v2\0");
+        write_str(&mut buf, identity_id);
         write_u64_le(&mut buf, blob_version);
         buf.extend_from_slice(&digest);
+        write_str(&mut buf, signer_pubkey);
         buf
     }
 
@@ -199,24 +246,38 @@ impl SignedPrefsBlob {
         let ciphertext = hex::decode(&self.ciphertext_hex)
             .map_err(|e| anyhow!("Invalid ciphertext hex: {e}"))?;
         Ok(Self::signing_bytes(
-            &self.master_pubkey,
+            &self.identity_id,
             self.blob_version,
             &ciphertext,
+            &self.signer_pubkey,
         ))
     }
 
-    pub fn verify(&self) -> Result<()> {
-        let bytes = self.to_signing_bytes()?;
-        check_sig(&self.master_pubkey, &bytes, &self.signature)
+    /// Shape and signature only. That the cert is live is the chain's to say
+    /// ([`crate::ControlChain::verify_cert`]).
+    pub fn verify_signature(&self) -> Result<()> {
+        if self.signer_cert.identity_id != self.identity_id {
+            return Err(anyhow!("signer_cert is for another identity"));
+        }
+        if self.signer_cert.subkey_pubkey != self.signer_pubkey {
+            return Err(anyhow!("signer_cert is for another subkey"));
+        }
+        check_sig(
+            &self.signer_pubkey,
+            &self.to_signing_bytes()?,
+            &self.signature,
+        )
     }
 }
 
-/// QR-encoded pairing offer created by the existing device (E) and
-/// posted to every hub in the user's home hub list. The home hub
-/// stores it short-lived, keyed by `pairing_token`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// QR-encoded pairing offer created by the master device and posted to every
+/// hub in the user's home hub list. Names the control head it was made
+/// against, so a hub refuses an offer from a stale era.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingOffer {
-    pub master_pubkey: String,
+    pub identity_id: String,
+    pub control_seq: u64,
+    pub head_hash: String,
     pub home_hubs: Vec<String>,
     pub pairing_token: String,
     pub issued_at: u64,
@@ -226,15 +287,19 @@ pub struct PairingOffer {
 
 impl PairingOffer {
     pub fn signing_bytes(
-        master_pubkey: &str,
+        identity_id: &str,
+        control_seq: u64,
+        head_hash: &str,
         home_hubs: &[String],
         pairing_token: &str,
         issued_at: u64,
         expires_at: u64,
     ) -> Vec<u8> {
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"wavvon/pairing-offer/v1\0");
-        write_str(&mut buf, master_pubkey);
+        buf.extend_from_slice(b"wavvon/pairing-offer/v2\0");
+        write_str(&mut buf, identity_id);
+        write_u64_le(&mut buf, control_seq);
+        write_str(&mut buf, head_hash);
         write_str_vec(&mut buf, home_hubs);
         write_str(&mut buf, pairing_token);
         write_u64_le(&mut buf, issued_at);
@@ -244,7 +309,9 @@ impl PairingOffer {
 
     pub fn to_signing_bytes(&self) -> Vec<u8> {
         Self::signing_bytes(
-            &self.master_pubkey,
+            &self.identity_id,
+            self.control_seq,
+            &self.head_hash,
             &self.home_hubs,
             &self.pairing_token,
             self.issued_at,
@@ -252,12 +319,8 @@ impl PairingOffer {
         )
     }
 
-    pub fn verify(&self) -> Result<()> {
-        check_sig(
-            &self.master_pubkey,
-            &self.to_signing_bytes(),
-            &self.signature,
-        )
+    pub fn verify_signature(&self, controller_pubkey: &str) -> Result<()> {
+        check_sig(controller_pubkey, &self.to_signing_bytes(), &self.signature)
     }
 }
 
@@ -290,7 +353,7 @@ impl PairingClaim {
     }
 }
 
-/// Existing device finalizes pairing by attaching the master-signed
+/// The master device finalizes pairing by attaching the controller-signed
 /// cert and the prefs-blob key wrapped for the new device's pubkey.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairingComplete {
@@ -619,66 +682,6 @@ pub fn federated_plaintext_dm_v2_signing_bytes(
     buf
 }
 
-/// Shared encoder for the recovery-rotation bundle (hub_pubkey, old_pubkey,
-/// new_pubkey), parameterized by domain tag so distinct signers (new-key
-/// proof vs. contact attestation) can never have their signatures replayed
-/// as each other's.
-fn recovery_bundle_bytes(
-    tag: &[u8],
-    hub_pubkey: &str,
-    old_pubkey: &str,
-    new_pubkey: &str,
-) -> Vec<u8> {
-    let mut buf = tag.to_vec();
-    write_str(&mut buf, hub_pubkey);
-    write_str(&mut buf, old_pubkey);
-    write_str(&mut buf, new_pubkey);
-    buf
-}
-
-/// Signing bytes for the requester's new-key proof, submitted inline with
-/// `POST /recovery/rotate-key` (recovery-attestation.md §4 "New-key proof:
-/// required"). Signed by `new_pubkey`, proving the requester holds the key
-/// they're rotating to. No `request_nonce` here — the hub hasn't minted one
-/// yet at the moment this is produced (the nonce is generated by the hub
-/// only once the request row exists); binding to `hub_pubkey` still blocks
-/// cross-hub replay of the proof.
-pub fn recovery_request_signing_bytes(
-    hub_pubkey: &str,
-    old_pubkey: &str,
-    new_pubkey: &str,
-) -> Vec<u8> {
-    recovery_bundle_bytes(
-        b"wavvon/recovery-request/v1\0",
-        hub_pubkey,
-        old_pubkey,
-        new_pubkey,
-    )
-}
-
-/// Signing bytes for a recovery-contact attestation
-/// (recovery-attestation.md §2 "How a contact attests"). A designated
-/// recovery contact signs these bytes with their **master** key to vouch
-/// for an open key-rotation request. `hub_pubkey` binds the attestation to
-/// one hub; the hub-generated per-request `request_nonce` binds it to one
-/// request, so neither a cross-hub nor a cross-request replay of the same
-/// contact's signature is possible.
-pub fn recovery_attestation_signing_bytes(
-    hub_pubkey: &str,
-    old_pubkey: &str,
-    new_pubkey: &str,
-    request_nonce: &str,
-) -> Vec<u8> {
-    let mut buf = recovery_bundle_bytes(
-        b"wavvon/recovery-attestation/v1\0",
-        hub_pubkey,
-        old_pubkey,
-        new_pubkey,
-    );
-    write_str(&mut buf, request_nonce);
-    buf
-}
-
 /// One entry in a user's public hub list.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublicHubEntry {
@@ -687,12 +690,13 @@ pub struct PublicHubEntry {
     pub joined_at: u64,
 }
 
-/// Master-signed public profile declaring which hubs a user wants others
+/// Controller-signed public profile declaring which hubs a user wants others
 /// to discover them on. Stored by hubs and served without authentication.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublicHubProfile {
-    /// The user's identity public key (hex). This is the stable user ID on hubs.
+    /// The identity id (hex), the stable user ID on hubs.
     pub pubkey: String,
+    pub control_seq: u64,
     pub display_name: String,
     #[serde(default)]
     pub avatar: Option<String>,
@@ -702,10 +706,16 @@ pub struct PublicHubProfile {
 }
 
 impl PublicHubProfile {
-    pub fn signing_bytes(pubkey: &str, public_hubs: &[PublicHubEntry], issued_at: u64) -> Vec<u8> {
+    pub fn signing_bytes(
+        pubkey: &str,
+        control_seq: u64,
+        public_hubs: &[PublicHubEntry],
+        issued_at: u64,
+    ) -> Vec<u8> {
         let mut buf = Vec::new();
-        buf.extend_from_slice(b"wavvon/public-hub-profile/v1\0");
+        buf.extend_from_slice(b"wavvon/public-hub-profile/v2\0");
         write_str(&mut buf, pubkey);
+        write_u64_le(&mut buf, control_seq);
         write_u64_le(&mut buf, issued_at);
         write_u32_le(&mut buf, public_hubs.len() as u32);
         for entry in public_hubs {
@@ -717,10 +727,15 @@ impl PublicHubProfile {
     }
 
     pub fn to_signing_bytes(&self) -> Vec<u8> {
-        Self::signing_bytes(&self.pubkey, &self.public_hubs, self.issued_at)
+        Self::signing_bytes(
+            &self.pubkey,
+            self.control_seq,
+            &self.public_hubs,
+            self.issued_at,
+        )
     }
 
-    pub fn verify(&self) -> anyhow::Result<()> {
-        check_sig(&self.pubkey, &self.to_signing_bytes(), &self.signature)
+    pub fn verify_signature(&self, controller_pubkey: &str) -> Result<()> {
+        check_sig(controller_pubkey, &self.to_signing_bytes(), &self.signature)
     }
 }

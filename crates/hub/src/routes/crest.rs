@@ -224,7 +224,7 @@ pub async fn held_level(state: &AppState, pubkey: &str) -> ApiResult<Option<i32>
     }
     let member: Option<String> = sqlx::query_scalar(
         "SELECT public_key FROM users
-         WHERE (public_key = $1 OR master_pubkey = $1) AND is_member
+         WHERE (public_key = $1 OR identity_id = $1) AND is_member
            AND NOT EXISTS (SELECT 1 FROM bans b WHERE b.target_public_key = users.public_key)
          LIMIT 1",
     )

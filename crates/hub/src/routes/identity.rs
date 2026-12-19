@@ -5,10 +5,14 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use wavvon_identity::{HomeHubList, RevocationEntry, SignedPrefsBlob, SubkeyCert};
+use wavvon_identity::{
+    ControlChain, ControlRecord, ControllerCandidate, HomeHubList, RevocationEntry,
+    SignedPrefsBlob, SubkeyCert,
+};
 
 use crate::auth::handlers::unix_timestamp;
 use crate::auth::middleware::AuthUser;
+use crate::identity_chain::{self, Accepted};
 use crate::state::AppState;
 
 pub(crate) fn bad(msg: impl Into<String>) -> (StatusCode, String) {
@@ -19,17 +23,246 @@ pub(crate) fn db_err(e: impl std::fmt::Display) -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"))
 }
 
+/// How long a controller candidate waits for the master to confirm it.
+const CANDIDATE_TTL_SECS: i64 = 600;
+/// Candidates one identity may have waiting at a hub.
+const MAX_CANDIDATES: i64 = 8;
+
+// --- Control chain ---
+
+/// `GET /identity/{id}/control`: the chain this hub holds, genesis first.
+/// Public: a peer needs it to verify anything the identity signed, and it
+/// holds no secret.
+pub async fn get_control(
+    State(state): State<Arc<AppState>>,
+    Path(identity_id): Path<String>,
+) -> Result<Json<Vec<ControlRecord>>, (StatusCode, String)> {
+    let records = identity_chain::load_records(&state.db, &identity_id).await?;
+    if records.is_empty() {
+        return Err((StatusCode::NOT_FOUND, "No control chain".to_string()));
+    }
+    Ok(Json(records))
+}
+
+/// `POST /identity/{id}/control`: a whole chain, or the records after what this
+/// hub holds. Unauthenticated, as every personal-axis write is: a master
+/// publishes to every home hub and holds a session with at most one, and a
+/// lost master cannot publish at all. The signatures are the proof and
+/// `identity_is_known_here` bounds the volume.
+pub async fn post_control(
+    State(state): State<Arc<AppState>>,
+    Path(identity_id): Path<String>,
+    Json(records): Json<Vec<ControlRecord>>,
+) -> Result<Json<ControlAnswer>, (StatusCode, String)> {
+    let accepted = accept_control(&state, &identity_id, records).await?;
+    Ok(Json(accepted))
+}
+
+#[derive(Serialize)]
+pub struct ControlAnswer {
+    /// The control sequence this hub now holds.
+    pub sequence: u64,
+    pub head_hash: String,
+    /// `unchanged`, `advanced`, `replaced` or `conflict`.
+    pub outcome: &'static str,
+}
+
+/// Shared by the client route and the hub-to-hub one.
+pub(crate) async fn accept_control(
+    state: &Arc<AppState>,
+    identity_id: &str,
+    records: Vec<ControlRecord>,
+) -> Result<ControlAnswer, (StatusCode, String)> {
+    let chain = identity_chain::assemble(&state.db, identity_id, records).await?;
+    let known = identity_is_known_here(&state.db, identity_id).await?
+        || identity_chain::load_chain(&state.db, identity_id)
+            .await?
+            .is_some();
+    if !known {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "This hub has no member linked to that identity".to_string(),
+        ));
+    }
+    let outcome = identity_chain::accept_chain(&state.db, &chain).await?;
+    let stored = identity_chain::require_chain(&state.db, identity_id).await?;
+    if matches!(outcome, Accepted::Advanced | Accepted::Replaced) {
+        on_head_changed(state, &stored).await;
+    }
+    Ok(ControlAnswer {
+        sequence: stored.sequence(),
+        head_hash: stored
+            .head_hash()
+            .map_err(|e| db_err(format!("head hash: {e}")))?,
+        outcome: match outcome {
+            Accepted::Unchanged => "unchanged",
+            Accepted::Advanced => "advanced",
+            Accepted::Replaced => "replaced",
+            Accepted::Conflict => "conflict",
+        },
+    })
+}
+
+/// What a new head sets in motion: the identity's sessions hear of it, and the
+/// other home hubs are sent the chain.
+async fn on_head_changed(state: &Arc<AppState>, chain: &ControlChain) {
+    let id = chain.identity_id().to_string();
+    let _ = state
+        .send_to_user(
+            &id,
+            crate::routes::chat_models::WsServerMessage::IdentityControlChanged {
+                identity_id: id.clone(),
+                sequence: chain.sequence(),
+            },
+        )
+        .await;
+    let state = state.clone();
+    let records = chain.records().to_vec();
+    tokio::spawn(async move {
+        forward_chain(&state, &id, &records).await;
+    });
+}
+
+/// Sends the chain to the other home hubs of the identity, as listed in the
+/// designation this hub holds. A hub that already has it answers `unchanged`
+/// and forwards nothing, so the exchange ends by itself.
+async fn forward_chain(state: &AppState, identity_id: &str, records: &[ControlRecord]) {
+    let hubs_json: Option<String> =
+        sqlx::query_scalar("SELECT hubs_json FROM home_hub_designations WHERE identity_id = $1")
+            .bind(identity_id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+    let Some(hubs) = hubs_json.and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok()) else {
+        return;
+    };
+    let own = state.public_url().await;
+    for hub in hubs
+        .iter()
+        .filter(|h| h.trim_end_matches('/') != own.trim_end_matches('/'))
+    {
+        if let Err(e) = state
+            .federation_client
+            .post_identity_control(hub, identity_id, records)
+            .await
+        {
+            tracing::debug!("could not forward a control chain to {hub}: {e}");
+        }
+    }
+}
+
+/// `POST /federation/identity-control/{id}`: the same records, from another
+/// home hub. Verified independently, like everything else here.
+pub async fn post_federated_control(
+    State(state): State<Arc<AppState>>,
+    Path(identity_id): Path<String>,
+    Json(records): Json<Vec<ControlRecord>>,
+) -> Result<Json<ControlAnswer>, (StatusCode, String)> {
+    Ok(Json(accept_control(&state, &identity_id, records).await?))
+}
+
+// --- Controller candidates (transfer, identity-control.md §7) ---
+
+/// `POST /identity/{id}/controller-candidates`: a linked slave offers a new
+/// controller key. Unauthenticated and short-lived like a pairing offer; the
+/// master polls for it and shows its fingerprint.
+pub async fn post_candidate(
+    State(state): State<Arc<AppState>>,
+    Path(identity_id): Path<String>,
+    Json(cand): Json<ControllerCandidate>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if cand.identity_id != identity_id {
+        return Err(bad("identity_id mismatch between URL and body"));
+    }
+    cand.verify_signature()
+        .map_err(|e| bad(format!("Bad signature: {e}")))?;
+    let chain = identity_chain::require_chain(&state.db, &identity_id).await?;
+    if cand.head_hash != chain.head_hash().map_err(|e| db_err(e.to_string()))? {
+        return Err((
+            StatusCode::CONFLICT,
+            "The candidate was made against another head".to_string(),
+        ));
+    }
+    let cert = load_cert(&state.db, &identity_id, &cand.subkey)
+        .await?
+        .ok_or((
+            StatusCode::FORBIDDEN,
+            "The candidate's device is not linked here".to_string(),
+        ))?;
+    chain.verify_cert(&cert).map_err(|e| {
+        (
+            StatusCode::FORBIDDEN,
+            format!("The device is not linked: {e}"),
+        )
+    })?;
+
+    let now = unix_timestamp();
+    let _ = sqlx::query("DELETE FROM controller_candidates WHERE expires_at < $1")
+        .bind(now)
+        .execute(&state.db)
+        .await;
+    let waiting: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM controller_candidates WHERE identity_id = $1")
+            .bind(&identity_id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(db_err)?;
+    if waiting >= MAX_CANDIDATES {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many candidates waiting".to_string(),
+        ));
+    }
+    let json = serde_json::to_string(&cand).map_err(|e| db_err(e.to_string()))?;
+    sqlx::query(
+        "INSERT INTO controller_candidates
+            (identity_id, candidate_pubkey, candidate_json, expires_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (identity_id, candidate_pubkey) DO UPDATE SET
+            candidate_json = excluded.candidate_json, expires_at = excluded.expires_at",
+    )
+    .bind(&identity_id)
+    .bind(&cand.candidate_pubkey)
+    .bind(&json)
+    .bind(now + CANDIDATE_TTL_SECS)
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?;
+    Ok(StatusCode::OK)
+}
+
+/// `GET /identity/{id}/controller-candidates`: the candidates still waiting.
+pub async fn list_candidates(
+    State(state): State<Arc<AppState>>,
+    Path(identity_id): Path<String>,
+) -> Result<Json<Vec<ControllerCandidate>>, (StatusCode, String)> {
+    let rows = sqlx::query_scalar::<_, String>(
+        "SELECT candidate_json FROM controller_candidates
+          WHERE identity_id = $1 AND expires_at >= $2",
+    )
+    .bind(&identity_id)
+    .bind(unix_timestamp())
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err)?;
+    rows.iter()
+        .map(|j| serde_json::from_str(j).map_err(|e| db_err(format!("candidate_json: {e}"))))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Json)
+}
+
 // --- Designation (HomeHubList) ---
 
 pub async fn get_designation(
     State(state): State<Arc<AppState>>,
-    Path(master): Path<String>,
+    Path(identity_id): Path<String>,
 ) -> Result<Json<HomeHubList>, (StatusCode, String)> {
     let row = sqlx::query(
-        "SELECT master_pubkey, hubs_json, issued_at, sequence, signature
-         FROM home_hub_designations WHERE master_pubkey = $1",
+        "SELECT identity_id, control_seq, hubs_json, issued_at, sequence, signature
+         FROM home_hub_designations WHERE identity_id = $1",
     )
-    .bind(&master)
+    .bind(&identity_id)
     .fetch_optional(&state.db)
     .await
     .map_err(db_err)?;
@@ -40,7 +273,8 @@ pub async fn get_designation(
         serde_json::from_str(&hubs_json).map_err(|e| db_err(format!("hubs_json: {e}")))?;
 
     Ok(Json(HomeHubList {
-        master_pubkey: row.get("master_pubkey"),
+        identity_id: row.get("identity_id"),
+        control_seq: row.get::<i64, _>("control_seq") as u64,
         hubs,
         issued_at: row.get::<i64, _>("issued_at") as u64,
         sequence: row.get::<i64, _>("sequence") as u64,
@@ -48,92 +282,61 @@ pub async fn get_designation(
     }))
 }
 
-/// Has this hub met the identity behind `master`?
+/// Has this hub met the identity?
 ///
-/// The bound on all three unauthenticated personal-axis writes — the home-hub
-/// designation, a device revocation, and the encrypted prefs blob. Each is
-/// unauthenticated on purpose, because a client publishes them to every hub in
-/// its home-hub list while holding a session with at most one; the signature
-/// makes them unspoofable and this makes them finite.
+/// The bound on every unauthenticated personal-axis write: the home-hub
+/// designation, a device revocation, the encrypted prefs blob, the control
+/// chain and the device records. Each is unauthenticated on purpose, because a
+/// client publishes them to every hub in its home-hub list while holding a
+/// session with at most one; the signatures make them unspoofable and this
+/// makes them finite.
 ///
-/// The inverse of `dms::messages::master_of`, which is the only thing that
-/// ever reads a designation: it resolves a *member's* roster pubkey to a
-/// master and looks the row up by that. So the two must agree about what a
-/// link is, and both halves of it are here — stricter in one place, see below:
-///
-/// - a `users` row carrying that master, which auth writes when a device
-///   presents its cert; or
-/// - a device cert for that master whose subkey is itself a member here. The
-///   join onto `users` is where this is stricter than `master_of`, which can
-///   afford the looser form because it is only ever asked about somebody who
-///   is already a member.
-///
-/// That join used to be described here as load-bearing against a stranger
-/// seeding the row that vouches for them, on the reasoning that the cert
-/// registration is unauthenticated. It never did that job: the attacker names
-/// *somebody else's* member key as their subkey, and the join is satisfied by
-/// the victim's own `users` row. `post_device` now requires a session as the
-/// subkey, which is what actually closes it (Wavvon-server#75).
-///
-/// The first write a fresh web client makes lands through the second branch:
-/// it authenticates without a cert (it has none yet), registers one, and
-/// publishes the designation before any auth has carried that cert, so
-/// `users.master_pubkey` is still NULL at that moment.
-pub(crate) async fn master_is_known_here(
+/// The identity id is the roster key now, so "met" is a `users` row under it,
+/// which `/auth/verify` writes when a device presents its cert and chain.
+pub(crate) async fn identity_is_known_here(
     db: &sqlx::PgPool,
-    master: &str,
+    identity_id: &str,
 ) -> Result<bool, (StatusCode, String)> {
-    sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (
-            SELECT 1 FROM users WHERE master_pubkey = $1
-            UNION ALL
-            SELECT 1 FROM subkey_certs c
-              JOIN users u ON u.public_key = c.subkey_pubkey
-             WHERE c.master_pubkey = $1
-         )",
-    )
-    .bind(master)
-    .fetch_one(db)
-    .await
-    .map_err(db_err)
+    sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM users WHERE public_key = $1)")
+        .bind(identity_id)
+        .fetch_one(db)
+        .await
+        .map_err(db_err)
 }
 
-/// Store a master-signed `HomeHubList`.
+fn unknown_identity() -> (StatusCode, String) {
+    (
+        StatusCode::FORBIDDEN,
+        "This hub has no member linked to that identity".to_string(),
+    )
+}
+
+/// Store a controller-signed `HomeHubList`.
 ///
-/// Deliberately **unauthenticated**, which is why the gate below exists
-/// instead. The desktop client publishes one designation to *every* hub in the
-/// list it just signed (`home_hub.rs::publish_designation`), and it holds a
-/// session with at most the hub it is currently on — requiring `AuthUser` here
-/// would silently reduce "my home hubs" to "the hub I happen to be signed in
-/// to". The signature already makes this unspoofable: you can only write your
-/// own designation, one row per master, and only forward.
-///
-/// What it did not bound was *volume*. One keypair is free to mint, so any hub
-/// on the internet would store a designation for a master it had never seen,
-/// belonging to a person who is not a member, and nothing prunes it. That row
-/// can never be read — the lookup starts from a member — so it was dead weight
-/// at best (Wavvon-server#59).
+/// Deliberately **unauthenticated**, which is why the gate above exists
+/// instead: the client publishes one designation to *every* hub in the list it
+/// just signed and holds a session with at most the hub it is on. The signature
+/// is checked against the control chain this hub holds, and what the head does
+/// not carry from an older era is dead.
 pub async fn put_designation(
     State(state): State<Arc<AppState>>,
-    Path(master): Path<String>,
+    Path(identity_id): Path<String>,
     Json(body): Json<HomeHubList>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    if body.master_pubkey != master {
-        return Err(bad("master_pubkey mismatch between URL and body"));
+    if body.identity_id != identity_id {
+        return Err(bad("identity_id mismatch between URL and body"));
     }
-    body.verify()
-        .map_err(|e| bad(format!("Bad signature: {e}")))?;
-
-    if !master_is_known_here(&state.db, &master).await? {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "This hub has no member linked to that master key".to_string(),
-        ));
+    if !identity_is_known_here(&state.db, &identity_id).await? {
+        return Err(unknown_identity());
     }
+    let chain = identity_chain::require_chain(&state.db, &identity_id).await?;
+    chain
+        .verify_home_hub_list(&body)
+        .map_err(|e| bad(format!("Bad home hub list: {e}")))?;
 
     let current: Option<i64> =
-        sqlx::query_scalar("SELECT sequence FROM home_hub_designations WHERE master_pubkey = $1")
-            .bind(&master)
+        sqlx::query_scalar("SELECT sequence FROM home_hub_designations WHERE identity_id = $1")
+            .bind(&identity_id)
             .fetch_optional(&state.db)
             .await
             .map_err(db_err)?;
@@ -152,16 +355,18 @@ pub async fn put_designation(
 
     sqlx::query(
         "INSERT INTO home_hub_designations
-            (master_pubkey, hubs_json, issued_at, sequence, signature, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT(master_pubkey) DO UPDATE SET
+            (identity_id, control_seq, hubs_json, issued_at, sequence, signature, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT(identity_id) DO UPDATE SET
+            control_seq = excluded.control_seq,
             hubs_json = excluded.hubs_json,
             issued_at = excluded.issued_at,
             sequence  = excluded.sequence,
             signature = excluded.signature,
             updated_at = excluded.updated_at",
     )
-    .bind(&master)
+    .bind(&identity_id)
+    .bind(body.control_seq as i64)
     .bind(&hubs_json)
     .bind(body.issued_at as i64)
     .bind(body.sequence as i64)
@@ -178,97 +383,105 @@ pub async fn put_designation(
 
 pub async fn list_devices(
     State(state): State<Arc<AppState>>,
-    Path(master): Path<String>,
+    Path(identity_id): Path<String>,
 ) -> Result<Json<Vec<SubkeyCert>>, (StatusCode, String)> {
     let rows = sqlx::query(
-        "SELECT master_pubkey, subkey_pubkey, device_label, issued_at,
+        "SELECT identity_id, control_seq, subkey_pubkey, device_label, issued_at,
                 not_after, fallback_hubs_json, signature
-         FROM subkey_certs WHERE master_pubkey = $1
+         FROM subkey_certs WHERE identity_id = $1
          ORDER BY issued_at",
     )
-    .bind(&master)
+    .bind(&identity_id)
     .fetch_all(&state.db)
     .await
     .map_err(db_err)?;
 
+    let chain = identity_chain::load_chain(&state.db, &identity_id).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let fallback_json: String = row.get("fallback_hubs_json");
-        let fallback_hubs: Vec<String> = serde_json::from_str(&fallback_json)
-            .map_err(|e| db_err(format!("fallback_hubs_json: {e}")))?;
-        let not_after: Option<i64> = row.get("not_after");
-        out.push(SubkeyCert {
-            master_pubkey: row.get("master_pubkey"),
-            subkey_pubkey: row.get("subkey_pubkey"),
-            device_label: row.get("device_label"),
-            issued_at: row.get::<i64, _>("issued_at") as u64,
-            not_after: not_after.map(|t| t as u64),
-            fallback_hubs,
-            signature: row.get("signature"),
-        });
+        let cert = cert_from_row(&row)?;
+        // A cert the head no longer carries is not a device any more: it stays
+        // out of the list instead of being served and refused by every reader.
+        if chain.as_ref().is_some_and(|c| c.verify_cert(&cert).is_ok()) {
+            out.push(cert);
+        }
     }
     Ok(Json(out))
 }
 
-/// Register a device cert, **as the device it names**.
+fn cert_from_row(row: &sqlx::postgres::PgRow) -> Result<SubkeyCert, (StatusCode, String)> {
+    let fallback_json: String = row.get("fallback_hubs_json");
+    let fallback_hubs: Vec<String> = serde_json::from_str(&fallback_json)
+        .map_err(|e| db_err(format!("fallback_hubs_json: {e}")))?;
+    let not_after: Option<i64> = row.get("not_after");
+    Ok(SubkeyCert {
+        identity_id: row.get("identity_id"),
+        control_seq: row.get::<i64, _>("control_seq") as u64,
+        subkey_pubkey: row.get("subkey_pubkey"),
+        device_label: row.get("device_label"),
+        issued_at: row.get::<i64, _>("issued_at") as u64,
+        not_after: not_after.map(|t| t as u64),
+        fallback_hubs,
+        signature: row.get("signature"),
+    })
+}
+
+/// The stored cert of one device, if any.
+pub(crate) async fn load_cert(
+    db: &sqlx::PgPool,
+    identity_id: &str,
+    subkey: &str,
+) -> Result<Option<SubkeyCert>, (StatusCode, String)> {
+    let row = sqlx::query(
+        "SELECT identity_id, control_seq, subkey_pubkey, device_label, issued_at,
+                not_after, fallback_hubs_json, signature
+         FROM subkey_certs WHERE identity_id = $1 AND subkey_pubkey = $2",
+    )
+    .bind(identity_id)
+    .bind(subkey)
+    .fetch_optional(db)
+    .await
+    .map_err(db_err)?;
+    row.as_ref().map(cert_from_row).transpose()
+}
+
+/// Register a device cert, **as the identity it names**.
 ///
-/// `SubkeyCert::verify` checks exactly one signature — the master's, over
-/// bytes in which `subkey_pubkey` is an opaque string. So the cert alone says
-/// "some master claims this subkey", and a master keypair is free to mint. It
-/// proves nothing about who is holding the subkey, or whether the subkey is a
-/// key at all.
-///
-/// That is why the session has to be the subkey's. Without it, a stranger
-/// could name an existing member's roster pubkey as their device and the hub
-/// would record the link — and `dms::messages::master_of` reads exactly that
-/// link, falling back to this table whenever `users.master_pubkey` is NULL,
-/// which is the normal state for anyone who authenticated without a cert. The
-/// attacker would therefore choose which home hub another member's direct
-/// messages were delivered to: ciphertext and correspondence metadata for a
-/// recipient with a published DH key, cleartext for one without.
-///
-/// Requiring the session costs the real clients nothing, because both places
-/// that POST here already hold one as that very key: `ensureSelfDeviceCert`
-/// runs immediately after a hub auth, and renaming a device in Settings
-/// re-issues its cert from the device being renamed. A *paired* device never
-/// POSTs at all — its cert arrives at auth, which calls `upsert_subkey_cert`
-/// directly and has already proved possession by then.
+/// The cert is signed by the controller key, so only the master can make one,
+/// and the chain this hub holds says whether it is live. The session has to be
+/// the identity's own (any of its devices), so a stranger cannot park certs
+/// under an identity this hub knows.
 pub async fn post_device(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
-    Path(master): Path<String>,
+    Path(identity_id): Path<String>,
     Json(cert): Json<SubkeyCert>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    if cert.master_pubkey != master {
-        return Err(bad("master_pubkey mismatch between URL and body"));
+    if cert.identity_id != identity_id {
+        return Err(bad("identity_id mismatch between URL and body"));
     }
-    if cert.subkey_pubkey != user.public_key {
+    if user.public_key != identity_id {
         return Err((
             StatusCode::FORBIDDEN,
-            "Can only register a device cert for your own key".to_string(),
+            "Can only register a device cert for your own identity".to_string(),
         ));
     }
-    cert.verify()
-        .map_err(|e| bad(format!("Bad signature: {e}")))?;
-
-    // A device belongs to one identity. The session above already stops a
-    // stranger claiming somebody else's key, but a key that was claimed before
-    // this gate existed would still be sitting in the table, and the holder
-    // re-registering under their real master must not end up with the subkey
-    // named by two masters at once — `master_of` picks a row, not an identity.
-    let other_master: Option<String> = sqlx::query_scalar(
-        "SELECT master_pubkey FROM subkey_certs
-          WHERE subkey_pubkey = $1 AND master_pubkey <> $2",
+    let chain = identity_chain::require_chain(&state.db, &identity_id).await?;
+    chain
+        .verify_cert(&cert)
+        .map_err(|e| bad(format!("Bad cert: {e}")))?;
+    let claimed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM subkey_certs WHERE subkey_pubkey = $1 AND identity_id <> $2)",
     )
     .bind(&cert.subkey_pubkey)
-    .bind(&cert.master_pubkey)
-    .fetch_optional(&state.db)
+    .bind(&identity_id)
+    .fetch_one(&state.db)
     .await
     .map_err(db_err)?;
-    if other_master.is_some() {
+    if claimed {
         return Err((
             StatusCode::CONFLICT,
-            "That key is already registered as a device of another identity".to_string(),
+            "That key is already a device of another identity".to_string(),
         ));
     }
 
@@ -280,24 +493,23 @@ pub async fn post_device(
 }
 
 /// Record a device cert in the registry, replacing whatever was there for the
-/// same (master, subkey) — renaming a device re-issues its cert rather than
+/// same (identity, subkey) — renaming a device re-issues its cert rather than
 /// editing the row.
 ///
-/// The caller must have verified the signature: this writes what it is handed.
-/// Auth calls it too, so a device that presents a cert shows up in its owner's
-/// device list without a second round trip. Nothing else made that true — auth
-/// recorded only the master on the user row, so a device that never POSTed
-/// here was linked and still invisible on the Devices screen.
+/// The caller must have verified the cert against the chain: this writes what
+/// it is handed. Auth calls it too, so a device that presents a cert shows up
+/// in its owner's device list without a second round trip.
 pub async fn upsert_subkey_cert(db: &sqlx::PgPool, cert: &SubkeyCert) -> Result<(), sqlx::Error> {
     let fallback_json = serde_json::to_string(&cert.fallback_hubs).unwrap_or_else(|_| "[]".into());
     let home_hub_url = cert.fallback_hubs.first().cloned().unwrap_or_default();
 
     sqlx::query(
         "INSERT INTO subkey_certs
-            (master_pubkey, subkey_pubkey, device_label, issued_at,
+            (identity_id, control_seq, subkey_pubkey, device_label, issued_at,
              not_after, fallback_hubs_json, home_hub_url, signature, registered_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         ON CONFLICT(master_pubkey, subkey_pubkey) DO UPDATE SET
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         ON CONFLICT(identity_id, subkey_pubkey) DO UPDATE SET
+            control_seq = excluded.control_seq,
             device_label = excluded.device_label,
             issued_at = excluded.issued_at,
             not_after = excluded.not_after,
@@ -305,7 +517,8 @@ pub async fn upsert_subkey_cert(db: &sqlx::PgPool, cert: &SubkeyCert) -> Result<
             home_hub_url = excluded.home_hub_url,
             signature = excluded.signature",
     )
-    .bind(&cert.master_pubkey)
+    .bind(&cert.identity_id)
+    .bind(cert.control_seq as i64)
     .bind(&cert.subkey_pubkey)
     .bind(&cert.device_label)
     .bind(cert.issued_at as i64)
@@ -329,15 +542,15 @@ pub struct RevocationsQuery {
 
 pub async fn list_revocations(
     State(state): State<Arc<AppState>>,
-    Path(master): Path<String>,
+    Path(identity_id): Path<String>,
     Query(params): Query<RevocationsQuery>,
 ) -> Result<Json<Vec<RevocationEntry>>, (StatusCode, String)> {
     let rows = sqlx::query(
-        "SELECT master_pubkey, subkey_pubkey, revoked_at, signature
-         FROM subkey_revocations WHERE master_pubkey = $1 AND revoked_at >= $2
+        "SELECT identity_id, control_seq, subkey_pubkey, revoked_at, signature
+         FROM subkey_revocations WHERE identity_id = $1 AND revoked_at >= $2
          ORDER BY revoked_at",
     )
-    .bind(&master)
+    .bind(&identity_id)
     .bind(params.since.unwrap_or(0))
     .fetch_all(&state.db)
     .await
@@ -346,7 +559,8 @@ pub async fn list_revocations(
     let out = rows
         .into_iter()
         .map(|row| RevocationEntry {
-            master_pubkey: row.get("master_pubkey"),
+            identity_id: row.get("identity_id"),
+            control_seq: row.get::<i64, _>("control_seq") as u64,
             subkey_pubkey: row.get("subkey_pubkey"),
             revoked_at: row.get::<i64, _>("revoked_at") as u64,
             signature: row.get("signature"),
@@ -355,43 +569,38 @@ pub async fn list_revocations(
     Ok(Json(out))
 }
 
-/// Record that a master has revoked one of its devices.
+/// Record that the master unlinked one of its devices.
 ///
-/// Unauthenticated for the same reason `put_designation` is: a client
-/// publishes a revocation to *every* hub in its home-hub list and holds a
-/// session with at most one of them, so requiring `AuthUser` would quietly
-/// reduce "revoked everywhere" to "revoked where I am signed in" — which is
-/// the opposite of what revoking a device is for.
-///
-/// Bounded the same way instead. The signature already makes this unspoofable;
-/// what it did not bound is volume, and one keypair is free to mint
-/// (Wavvon-server#64).
+/// Unauthenticated for the same reason `put_designation` is: a client publishes
+/// a revocation to *every* hub in its home-hub list and holds a session with
+/// at most one of them, so requiring `AuthUser` would quietly reduce "revoked
+/// everywhere" to "revoked where I am signed in". Bounded the same way: the
+/// signature must verify under the head's controller key, and the identity must
+/// be known here.
 pub async fn post_revocation(
     State(state): State<Arc<AppState>>,
-    Path(master): Path<String>,
+    Path(identity_id): Path<String>,
     Json(entry): Json<RevocationEntry>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    if entry.master_pubkey != master {
-        return Err(bad("master_pubkey mismatch between URL and body"));
+    if entry.identity_id != identity_id {
+        return Err(bad("identity_id mismatch between URL and body"));
     }
-    entry
-        .verify()
-        .map_err(|e| bad(format!("Bad signature: {e}")))?;
-
-    if !master_is_known_here(&state.db, &master).await? {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "This hub has no member linked to that master key".to_string(),
-        ));
+    if !identity_is_known_here(&state.db, &identity_id).await? {
+        return Err(unknown_identity());
     }
+    let chain = identity_chain::require_chain(&state.db, &identity_id).await?;
+    chain
+        .verify_revocation(&entry)
+        .map_err(|e| bad(format!("Bad revocation: {e}")))?;
 
     sqlx::query(
         "INSERT INTO subkey_revocations
-            (master_pubkey, subkey_pubkey, revoked_at, signature, registered_at)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT(master_pubkey, subkey_pubkey) DO NOTHING",
+            (identity_id, control_seq, subkey_pubkey, revoked_at, signature, registered_at)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT(identity_id, subkey_pubkey) DO NOTHING",
     )
-    .bind(&entry.master_pubkey)
+    .bind(&entry.identity_id)
+    .bind(entry.control_seq as i64)
     .bind(&entry.subkey_pubkey)
     .bind(entry.revoked_at as i64)
     .bind(&entry.signature)
@@ -400,9 +609,9 @@ pub async fn post_revocation(
     .await
     .map_err(db_err)?;
     state
-        .close_sessions_of_revoked(&entry.master_pubkey, &entry.subkey_pubkey)
+        .close_sessions_of_revoked(&entry.identity_id, &entry.subkey_pubkey)
         .await;
-    state.forward_revocation_to_farm(&entry);
+    state.forward_revocation_to_farm(&entry, chain.records());
 
     Ok(StatusCode::OK)
 }
@@ -411,56 +620,58 @@ pub async fn post_revocation(
 
 pub async fn get_prefs(
     State(state): State<Arc<AppState>>,
-    Path(master): Path<String>,
+    Path(identity_id): Path<String>,
 ) -> Result<Json<SignedPrefsBlob>, (StatusCode, String)> {
     let row = sqlx::query(
-        "SELECT master_pubkey, blob_version, ciphertext_hex, signature
-         FROM prefs_blobs WHERE master_pubkey = $1",
+        "SELECT identity_id, blob_version, ciphertext_hex, signer_pubkey, signer_cert_json, signature
+         FROM prefs_blobs WHERE identity_id = $1",
     )
-    .bind(&master)
+    .bind(&identity_id)
     .fetch_optional(&state.db)
     .await
     .map_err(db_err)?;
 
     let row = row.ok_or((StatusCode::NOT_FOUND, "No prefs blob".to_string()))?;
+    let cert_json: String = row.get("signer_cert_json");
     Ok(Json(SignedPrefsBlob {
-        master_pubkey: row.get("master_pubkey"),
+        identity_id: row.get("identity_id"),
         blob_version: row.get::<i64, _>("blob_version") as u64,
         ciphertext_hex: row.get("ciphertext_hex"),
+        signer_pubkey: row.get("signer_pubkey"),
+        signer_cert: serde_json::from_str(&cert_json)
+            .map_err(|e| db_err(format!("signer_cert_json: {e}")))?,
         signature: row.get("signature"),
     }))
 }
 
-/// Store the master's encrypted prefs blob. The hub holds ciphertext only.
+/// Store the encrypted prefs blob. The hub holds ciphertext only.
 ///
 /// Unauthenticated for the same reason as the designation and the revocation —
 /// personal-axis state is published to every home hub, not just the one with a
-/// live session.
-///
-/// The one that most needed bounding, because it stores an opaque blob rather
-/// than a few columns: the bytes a free keypair could park here were whatever
-/// the sender felt like sending (Wavvon-server#64).
+/// live session. Any linked device may write it (slaves change preferences
+/// too): the blob is signed by that device's subkey and its cert is checked
+/// against the chain.
 pub async fn put_prefs(
     State(state): State<Arc<AppState>>,
-    Path(master): Path<String>,
+    Path(identity_id): Path<String>,
     Json(blob): Json<SignedPrefsBlob>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    if blob.master_pubkey != master {
-        return Err(bad("master_pubkey mismatch between URL and body"));
+    if blob.identity_id != identity_id {
+        return Err(bad("identity_id mismatch between URL and body"));
     }
-    blob.verify()
+    if !identity_is_known_here(&state.db, &identity_id).await? {
+        return Err(unknown_identity());
+    }
+    let chain = identity_chain::require_chain(&state.db, &identity_id).await?;
+    blob.verify_signature()
         .map_err(|e| bad(format!("Bad signature: {e}")))?;
-
-    if !master_is_known_here(&state.db, &master).await? {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "This hub has no member linked to that master key".to_string(),
-        ));
-    }
+    chain
+        .verify_cert(&blob.signer_cert)
+        .map_err(|e| bad(format!("The signing device is not linked: {e}")))?;
 
     let current: Option<i64> =
-        sqlx::query_scalar("SELECT blob_version FROM prefs_blobs WHERE master_pubkey = $1")
-            .bind(&master)
+        sqlx::query_scalar("SELECT blob_version FROM prefs_blobs WHERE identity_id = $1")
+            .bind(&identity_id)
             .fetch_optional(&state.db)
             .await
             .map_err(db_err)?;
@@ -474,19 +685,25 @@ pub async fn put_prefs(
         }
     }
 
+    let cert_json = serde_json::to_string(&blob.signer_cert).map_err(|e| db_err(e.to_string()))?;
     sqlx::query(
         "INSERT INTO prefs_blobs
-            (master_pubkey, blob_version, ciphertext_hex, signature, updated_at)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT(master_pubkey) DO UPDATE SET
+            (identity_id, blob_version, ciphertext_hex, signer_pubkey, signer_cert_json,
+             signature, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT(identity_id) DO UPDATE SET
             blob_version = excluded.blob_version,
             ciphertext_hex = excluded.ciphertext_hex,
+            signer_pubkey = excluded.signer_pubkey,
+            signer_cert_json = excluded.signer_cert_json,
             signature = excluded.signature,
             updated_at = excluded.updated_at",
     )
-    .bind(&blob.master_pubkey)
+    .bind(&blob.identity_id)
     .bind(blob.blob_version as i64)
     .bind(&blob.ciphertext_hex)
+    .bind(&blob.signer_pubkey)
+    .bind(&cert_json)
     .bind(&blob.signature)
     .bind(unix_timestamp())
     .execute(&state.db)

@@ -181,10 +181,6 @@ pub fn create_router_full(
             "/federation/badge-offer",
             post(federation::handlers::receive_badge_offer),
         )
-        .route(
-            "/recovery/rotate-key",
-            post(routes::recovery::post_rotate_key),
-        )
         .layer(from_fn(move |req, next| {
             let l = inbox_limiter.clone();
             async move { rate_limit::enforce(l, req, next).await }
@@ -845,6 +841,18 @@ pub fn create_router_full(
                 .delete(routes::alliances::receive_alliance_member_left),
         )
         .route(
+            "/identity/{pubkey}/control",
+            get(routes::identity::get_control).post(routes::identity::post_control),
+        )
+        .route(
+            "/identity/{pubkey}/controller-candidates",
+            get(routes::identity::list_candidates).post(routes::identity::post_candidate),
+        )
+        .route(
+            "/federation/identity-control/{pubkey}",
+            post(routes::identity::post_federated_control),
+        )
+        .route(
             "/identity/{pubkey}/designation",
             get(routes::identity::get_designation).post(routes::identity::put_designation),
         )
@@ -1098,40 +1106,6 @@ pub fn create_router_full(
         .route(
             "/tags/{tag_id}",
             patch(routes::posts::edit_tag).delete(routes::posts::delete_tag),
-        )
-        // ---- Recovery contacts (Task #24) ----
-        .route(
-            "/recovery/contacts",
-            put(routes::recovery::put_contacts).get(routes::recovery::get_contacts),
-        )
-        .route(
-            "/recovery/contacts/{pubkey}",
-            delete(routes::recovery::delete_contact),
-        )
-        .route("/recovery/requests", get(routes::recovery::get_my_requests))
-        .route(
-            "/recovery/requests/to-attest",
-            get(routes::recovery::get_requests_to_attest),
-        )
-        .route(
-            "/recovery/rotation-request/{id}",
-            get(routes::recovery::get_rotation_request),
-        )
-        .route(
-            "/recovery/rotation-request/{id}/attest",
-            post(routes::recovery::post_attest),
-        )
-        .route(
-            "/admin/recovery/pending",
-            get(routes::recovery::admin_list_pending),
-        )
-        .route(
-            "/admin/recovery/{id}/approve",
-            post(routes::recovery::admin_approve),
-        )
-        .route(
-            "/admin/recovery/{id}/deny",
-            post(routes::recovery::admin_deny),
         )
         // ---- DM block set (Task #25) ----
         .route(

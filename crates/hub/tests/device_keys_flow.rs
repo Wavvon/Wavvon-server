@@ -6,32 +6,13 @@ use wavvon_hub::routes::device_keys::DeviceKeysResponse;
 use wavvon_hub::state::{AppState, DmEvent};
 use wavvon_identity::dm::{device_dh_public, generate_device_dh_keypair, generate_device_id};
 use wavvon_identity::{
-    DeviceIdlePolicy, DeviceKeyRecord, DeviceKeyRetirement, Identity, MasterIdentity,
-    RevocationEntry, SubkeyCert,
+    DeviceIdlePolicy, DeviceKeyRecord, DeviceKeyRetirement, Identity, RevocationEntry, SubkeyCert,
 };
 
 use crate::common;
 
-pub(crate) const T0: u64 = 1_700_000_000;
-
-pub(crate) fn cert(master: &MasterIdentity, subkey: &str, label: &str) -> SubkeyCert {
-    let master_pubkey = master.public_key_hex();
-    let bytes = SubkeyCert::signing_bytes(&master_pubkey, subkey, label, T0, None, &[]);
-    SubkeyCert {
-        master_pubkey,
-        subkey_pubkey: subkey.to_string(),
-        device_label: label.to_string(),
-        issued_at: T0,
-        not_after: None,
-        fallback_hubs: vec![],
-        signature: hex::encode(master.sign(&bytes).to_bytes()),
-    }
-}
-
-/// Another install of the same phrase: the same subkey 0.
-pub(crate) fn same_key(id: &Identity) -> Identity {
-    Identity::from_recovery_phrase(&id.recovery_phrase()).unwrap()
-}
+pub(crate) use crate::common::Owner;
+pub(crate) use crate::common::T0;
 
 /// A device: the key it signs with, its cert, and its DM key.
 pub(crate) struct Device {
@@ -41,10 +22,12 @@ pub(crate) struct Device {
     pub(crate) dh_pub: String,
 }
 
-pub(crate) fn device(master: &MasterIdentity, signer: Identity, label: &str) -> Device {
+/// A new device of `owner`: a fresh signing key, certified by the controller.
+pub(crate) fn device(owner: &Owner, label: &str) -> Device {
+    let signer = Identity::generate();
     let (_, dh_pub) = generate_device_dh_keypair();
     Device {
-        cert: cert(master, &signer.public_key_hex(), label),
+        cert: owner.cert_for(&signer.public_key_hex(), label),
         signer,
         device_id: generate_device_id(),
         dh_pub: hex::encode(dh_pub),
@@ -52,11 +35,10 @@ pub(crate) fn device(master: &MasterIdentity, signer: Identity, label: &str) -> 
 }
 
 impl Device {
-    pub(crate) fn record(&self, master: &MasterIdentity, issued_at: u64) -> DeviceKeyRecord {
-        let master_pubkey = master.public_key_hex();
+    pub(crate) fn record(&self, owner: &Owner, issued_at: u64) -> DeviceKeyRecord {
         let signer_pubkey = self.signer.public_key_hex();
         let sb = DeviceKeyRecord::signing_bytes(
-            &master_pubkey,
+            &owner.id,
             &self.device_id,
             &signer_pubkey,
             &self.dh_pub,
@@ -64,7 +46,7 @@ impl Device {
             issued_at,
         );
         DeviceKeyRecord {
-            master_pubkey,
+            identity_id: owner.id.clone(),
             device_id: self.device_id.clone(),
             signer_pubkey,
             dh_pubkey_hex: self.dh_pub.clone(),
@@ -75,77 +57,70 @@ impl Device {
         }
     }
 
-    fn policy(&self, master: &MasterIdentity, days: u32, sequence: u64) -> DeviceIdlePolicy {
-        let master_pubkey = master.public_key_hex();
+    /// Idle policies are the controller's alone.
+    pub(crate) fn policy(&self, owner: &Owner, days: u32, sequence: u64) -> DeviceIdlePolicy {
+        let seq = owner.chain.sequence();
         let sb =
-            DeviceIdlePolicy::signing_bytes(&master_pubkey, &self.device_id, days, sequence, T0);
+            DeviceIdlePolicy::signing_bytes(&owner.id, seq, &self.device_id, days, sequence, T0);
         DeviceIdlePolicy {
-            master_pubkey,
+            identity_id: owner.id.clone(),
+            control_seq: seq,
             device_id: self.device_id.clone(),
             max_idle_days: days,
             sequence,
             issued_at: T0,
-            signer_pubkey: self.signer.public_key_hex(),
-            signature: hex::encode(self.signer.sign(&sb).to_bytes()),
+            signature: owner.sign_hex(&sb),
         }
     }
 
-    fn retirement(&self, master: &MasterIdentity, by_master: bool) -> DeviceKeyRetirement {
-        let master_pubkey = master.public_key_hex();
-        let sb = DeviceKeyRetirement::signing_bytes(&master_pubkey, &self.device_id, T0 + 5);
-        let (signer_pubkey, signature) = if by_master {
-            (master_pubkey.clone(), master.sign(&sb))
+    pub(crate) fn retirement(&self, owner: &Owner, by_controller: bool) -> DeviceKeyRetirement {
+        let seq = owner.chain.sequence();
+        let sb = DeviceKeyRetirement::signing_bytes(&owner.id, seq, &self.device_id, T0 + 5);
+        let (signer_pubkey, signature) = if by_controller {
+            (owner.controller.public_key_hex(), owner.sign_hex(&sb))
         } else {
-            (self.signer.public_key_hex(), self.signer.sign(&sb))
+            (
+                self.signer.public_key_hex(),
+                hex::encode(self.signer.sign(&sb).to_bytes()),
+            )
         };
         DeviceKeyRetirement {
-            master_pubkey,
+            identity_id: owner.id.clone(),
+            control_seq: seq,
             device_id: self.device_id.clone(),
             retired_at: T0 + 5,
             signer_pubkey,
-            signature: hex::encode(signature.to_bytes()),
+            signature,
         }
     }
 }
 
-/// The identity joins the hub and registers its self-cert, so the hub knows
-/// the master: writes for a master the hub has never met are refused.
-pub(crate) async fn join_and_link(
-    server: &wavvon_test_server::TestServer,
-    identity: &Identity,
-) -> (MasterIdentity, String) {
-    let master = identity.master().unwrap();
-    let token = common::authenticate(server, identity).await;
-    server
-        .post(&format!("/identity/{}/devices", master.public_key_hex()))
-        .authorization_bearer(&token)
-        .json(&cert(&master, &identity.public_key_hex(), "Test device"))
-        .await
-        .assert_status_ok();
-    (master, token)
+/// A new identity whose master device signs in, so the hub knows the id and
+/// holds its chain: writes for an identity the hub has never met are refused.
+pub(crate) async fn join_and_link(server: &wavvon_test_server::TestServer) -> (Owner, String) {
+    let owner = Owner::new();
+    let token = common::join(server, &owner).await;
+    (owner, token)
 }
 
 pub(crate) async fn put(
     server: &wavvon_test_server::TestServer,
-    master: &MasterIdentity,
+    owner: &Owner,
     record: &DeviceKeyRecord,
     policy: Option<&DeviceIdlePolicy>,
 ) -> wavvon_test_server::TestResponse {
     server
-        .put(&format!(
-            "/identity/{}/device-keys",
-            master.public_key_hex()
-        ))
+        .put(&format!("/identity/{}/device-keys", owner.id))
         .json(&json!({ "record": record, "idle_policy": policy }))
         .await
 }
 
 async fn list(
     server: &wavvon_test_server::TestServer,
-    master: &MasterIdentity,
+    owner: &Owner,
     token: Option<&str>,
 ) -> DeviceKeysResponse {
-    let url = format!("/identity/{}/device-keys", master.public_key_hex());
+    let url = format!("/identity/{}/device-keys", owner.id);
     let req = server.get(&url);
     let resp = match token {
         Some(t) => req.authorization_bearer(t).await,
@@ -158,30 +133,29 @@ async fn list(
 #[tokio::test]
 async fn a_device_publishes_its_record_and_anyone_reads_it() {
     let server = common::setup().await;
-    let me = Identity::generate();
-    let (master, token) = join_and_link(&server, &me).await;
-    let laptop = device(&master, same_key(&me), "laptop");
-    let record = laptop.record(&master, T0 + 1);
+    let (owner, token) = join_and_link(&server).await;
+    let laptop = device(&owner, "laptop");
+    let record = laptop.record(&owner, T0 + 1);
 
     put(
         &server,
-        &master,
+        &owner,
         &record,
-        Some(&laptop.policy(&master, 90, 1)),
+        Some(&laptop.policy(&owner, 90, 1)),
     )
     .await
     .assert_status_ok();
     // Re-sending the same pair, as a client does on every connect, is fine.
     put(
         &server,
-        &master,
+        &owner,
         &record,
-        Some(&laptop.policy(&master, 90, 1)),
+        Some(&laptop.policy(&owner, 90, 1)),
     )
     .await
     .assert_status_ok();
 
-    let anyone = list(&server, &master, None).await;
+    let anyone = list(&server, &owner, None).await;
     assert_eq!(anyone.devices.len(), 1);
     assert_eq!(anyone.devices[0].record, record);
     assert_eq!(
@@ -196,27 +170,29 @@ async fn a_device_publishes_its_record_and_anyone_reads_it() {
         anyone.devices[0].last_seen_at.is_none(),
         "last_seen_at is for the owner's sessions only"
     );
+    assert_eq!(
+        anyone.control.len(),
+        1,
+        "the answer carries the chain its records verify under"
+    );
 
-    let owner = list(&server, &master, Some(&token)).await;
-    assert!(owner.devices[0].last_seen_at.is_some());
+    let own = list(&server, &owner, Some(&token)).await;
+    assert!(own.devices[0].last_seen_at.is_some());
 }
 
 #[tokio::test]
-async fn a_roster_pubkey_answers_for_its_master() {
+async fn a_device_key_answers_for_its_identity() {
     let server = common::setup().await;
-    let me = Identity::generate();
-    let (master, _) = join_and_link(&server, &me).await;
-    let laptop = device(&master, same_key(&me), "laptop");
-    let record = laptop.record(&master, T0 + 1);
-    put(&server, &master, &record, None)
-        .await
-        .assert_status_ok();
+    let (owner, _) = join_and_link(&server).await;
+    let laptop = device(&owner, "laptop");
+    let record = laptop.record(&owner, T0 + 1);
+    put(&server, &owner, &record, None).await.assert_status_ok();
 
-    // A conversation names the member by its roster key, which is not the master.
-    assert_ne!(me.public_key_hex(), master.public_key_hex());
-    let resp = server
-        .get(&format!("/identity/{}/device-keys", me.public_key_hex()))
-        .await;
+    // A conversation can name a device by its subkey: the hub answers for the
+    // identity that certified it.
+    let subkey = owner.master_device.public_key_hex();
+    assert_ne!(subkey, owner.id);
+    let resp = server.get(&format!("/identity/{subkey}/device-keys")).await;
     resp.assert_status_ok();
     let got: DeviceKeysResponse = resp.json();
     assert_eq!(got.devices.len(), 1);
@@ -226,33 +202,43 @@ async fn a_roster_pubkey_answers_for_its_master() {
 #[tokio::test]
 async fn a_record_is_refused_when_its_chain_or_target_is_wrong() {
     let server = common::setup().await;
-    let me = Identity::generate();
-    let (master, _) = join_and_link(&server, &me).await;
-    let laptop = device(&master, same_key(&me), "laptop");
+    let (owner, _) = join_and_link(&server).await;
+    let laptop = device(&owner, "laptop");
 
-    let mut forged = laptop.record(&master, T0);
+    let mut forged = laptop.record(&owner, T0);
     forged.dh_pubkey_hex = hex::encode(device_dh_public(&[9u8; 32]));
-    put(&server, &master, &forged, None)
+    put(&server, &owner, &forged, None)
         .await
         .assert_status(StatusCode::BAD_REQUEST);
 
-    let stranger_master = Identity::generate().master().unwrap();
-    let stranger = device(&stranger_master, Identity::generate(), "x");
-    put(
-        &server,
-        &stranger_master,
-        &stranger.record(&stranger_master, T0),
-        None,
-    )
-    .await
-    .assert_status(StatusCode::FORBIDDEN);
+    // An identity this hub has never met: no chain here, no member.
+    let stranger = Owner::new();
+    let theirs = device(&stranger, "x");
+    put(&server, &stranger, &theirs.record(&stranger, T0), None)
+        .await
+        .assert_status(StatusCode::CONFLICT);
 
+    // A cert of another identity does not chain to this one.
     server
-        .put(&format!(
-            "/identity/{}/device-keys",
-            stranger_master.public_key_hex()
-        ))
-        .json(&json!({ "record": laptop.record(&master, T0) }))
+        .put(&format!("/identity/{}/device-keys", stranger.id))
+        .json(&json!({ "record": laptop.record(&owner, T0) }))
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+
+    // A record certified under a key that never was the controller.
+    let impostor = Owner::new();
+    let mut fake = device(&owner, "fake");
+    fake.cert = SubkeyCert::issue(
+        &impostor.controller,
+        &owner.id,
+        0,
+        &fake.signer.public_key_hex(),
+        "fake",
+        T0,
+        None,
+        vec![],
+    );
+    put(&server, &owner, &fake.record(&owner, T0), None)
         .await
         .assert_status(StatusCode::BAD_REQUEST);
 }
@@ -260,165 +246,131 @@ async fn a_record_is_refused_when_its_chain_or_target_is_wrong() {
 #[tokio::test]
 async fn a_device_key_never_changes() {
     let server = common::setup().await;
-    let me = Identity::generate();
-    let (master, _) = join_and_link(&server, &me).await;
-    let mut laptop = device(&master, same_key(&me), "laptop");
-    put(&server, &master, &laptop.record(&master, T0), None)
+    let (owner, _) = join_and_link(&server).await;
+    let mut laptop = device(&owner, "laptop");
+    put(&server, &owner, &laptop.record(&owner, T0), None)
         .await
         .assert_status_ok();
 
     laptop.dh_pub = hex::encode(device_dh_public(&[7u8; 32]));
-    let resp = put(&server, &master, &laptop.record(&master, T0 + 1), None).await;
+    let resp = put(&server, &owner, &laptop.record(&owner, T0 + 1), None).await;
     resp.assert_status(StatusCode::CONFLICT);
     assert_eq!(resp.text(), "device_key_changed");
 }
 
 #[tokio::test]
-async fn retirement_by_the_device_or_the_master_ends_it_for_good() {
+async fn retirement_by_the_device_or_the_controller_ends_it_for_good() {
     let server = common::setup().await;
-    let me = Identity::generate();
-    let (master, _) = join_and_link(&server, &me).await;
-    let a = device(&master, same_key(&me), "a");
-    let b = device(&master, same_key(&me), "b");
-    put(&server, &master, &a.record(&master, T0), None)
+    let (owner, _) = join_and_link(&server).await;
+    let a = device(&owner, "a");
+    let b = device(&owner, "b");
+    put(&server, &owner, &a.record(&owner, T0), None)
         .await
         .assert_status_ok();
-    put(&server, &master, &b.record(&master, T0), None)
+    put(&server, &owner, &b.record(&owner, T0), None)
         .await
         .assert_status_ok();
 
-    let url = |d: &Device| {
-        format!(
-            "/identity/{}/device-keys/{}/retire",
-            master.public_key_hex(),
-            d.device_id
-        )
-    };
+    let url = |d: &Device| format!("/identity/{}/device-keys/{}/retire", owner.id, d.device_id);
     server
         .post(&url(&a))
-        .json(&a.retirement(&master, false))
+        .json(&a.retirement(&owner, false))
         .await
         .assert_status_ok();
     server
         .post(&url(&b))
-        .json(&b.retirement(&master, true))
+        .json(&b.retirement(&owner, true))
         .await
         .assert_status_ok();
 
-    let after = list(&server, &master, None).await;
+    let after = list(&server, &owner, None).await;
     assert!(after.devices.is_empty());
     assert_eq!(after.retirements.len(), 2);
 
-    let again = put(&server, &master, &a.record(&master, T0 + 9), None).await;
+    let again = put(&server, &owner, &a.record(&owner, T0 + 9), None).await;
     again.assert_status(StatusCode::CONFLICT);
     assert_eq!(again.text(), "device_retired");
 
     // A retirement signed by somebody else is refused.
-    let c = device(&master, same_key(&me), "c");
-    put(&server, &master, &c.record(&master, T0), None)
+    let c = device(&owner, "c");
+    put(&server, &owner, &c.record(&owner, T0), None)
         .await
         .assert_status_ok();
-    let stranger = device(&master, Identity::generate(), "s");
-    let mut forged = stranger.retirement(&master, false);
+    let stranger = device(&owner, "s");
+    let mut forged = stranger.retirement(&owner, false);
     forged.device_id = c.device_id.clone();
     server
         .post(&url(&c))
         .json(&forged)
         .await
         .assert_status(StatusCode::BAD_REQUEST);
-    assert_eq!(list(&server, &master, None).await.devices.len(), 1);
+    assert_eq!(list(&server, &owner, None).await.devices.len(), 1);
 }
 
 #[tokio::test]
 async fn a_revoked_subkey_retires_every_record_it_signed() {
     let server = common::setup().await;
-    let me = Identity::generate();
-    let (master, _) = join_and_link(&server, &me).await;
+    let (owner, _) = join_and_link(&server).await;
 
-    let phone_key = Identity::generate();
-    let phone_token = common::authenticate(&server, &phone_key).await;
-    let phone_cert = cert(&master, &phone_key.public_key_hex(), "phone");
-    server
-        .post(&format!("/identity/{}/devices", master.public_key_hex()))
-        .authorization_bearer(&phone_token)
-        .json(&phone_cert)
+    let phone = device(&owner, "phone");
+    put(&server, &owner, &phone.record(&owner, T0), None)
         .await
         .assert_status_ok();
-    let phone = device(&master, phone_key, "phone");
-    put(&server, &master, &phone.record(&master, T0), None)
-        .await
-        .assert_status_ok();
-    assert_eq!(list(&server, &master, None).await.devices.len(), 1);
+    assert_eq!(list(&server, &owner, None).await.devices.len(), 1);
 
-    let sb = RevocationEntry::signing_bytes(
-        &master.public_key_hex(),
-        &phone.signer.public_key_hex(),
-        T0 + 9,
-    );
     server
-        .post(&format!(
-            "/identity/{}/revocations",
-            master.public_key_hex()
+        .post(&format!("/identity/{}/revocations", owner.id))
+        .json(&RevocationEntry::issue(
+            &owner.controller,
+            &owner.id,
+            owner.chain.sequence(),
+            &phone.signer.public_key_hex(),
+            T0 + 9,
         ))
-        .json(&RevocationEntry {
-            master_pubkey: master.public_key_hex(),
-            subkey_pubkey: phone.signer.public_key_hex(),
-            revoked_at: T0 + 9,
-            signature: hex::encode(master.sign(&sb).to_bytes()),
-        })
         .await
         .assert_status_ok();
 
-    assert!(list(&server, &master, None).await.devices.is_empty());
-    put(&server, &master, &phone.record(&master, T0 + 10), None)
+    assert!(list(&server, &owner, None).await.devices.is_empty());
+    put(&server, &owner, &phone.record(&owner, T0 + 10), None)
         .await
         .assert_status(StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
-async fn the_idle_policy_is_set_by_the_device_or_the_master_and_the_highest_sequence_wins() {
+async fn the_idle_policy_is_the_controllers_and_the_highest_sequence_wins() {
     let server = common::setup().await;
-    let me = Identity::generate();
-    let (master, _) = join_and_link(&server, &me).await;
-    let laptop = device(&master, same_key(&me), "laptop");
+    let (owner, _) = join_and_link(&server).await;
+    let laptop = device(&owner, "laptop");
     put(
         &server,
-        &master,
-        &laptop.record(&master, T0),
-        Some(&laptop.policy(&master, 90, 1)),
+        &owner,
+        &laptop.record(&owner, T0),
+        Some(&laptop.policy(&owner, 90, 1)),
     )
     .await
     .assert_status_ok();
 
     let url = format!(
         "/identity/{}/device-keys/{}/idle-policy",
-        master.public_key_hex(),
-        laptop.device_id
+        owner.id, laptop.device_id
     );
     server
         .put(&url)
-        .json(&laptop.policy(&master, 30, 2))
+        .json(&laptop.policy(&owner, 30, 2))
         .await
         .assert_status_ok();
     server
         .put(&url)
-        .json(&laptop.policy(&master, 7, 2))
+        .json(&laptop.policy(&owner, 7, 2))
         .await
         .assert_status(StatusCode::CONFLICT);
-
-    let sb = DeviceIdlePolicy::signing_bytes(&master.public_key_hex(), &laptop.device_id, 0, 3, T0);
-    let by_master = DeviceIdlePolicy {
-        master_pubkey: master.public_key_hex(),
-        device_id: laptop.device_id.clone(),
-        max_idle_days: 0,
-        sequence: 3,
-        issued_at: T0,
-        signer_pubkey: master.public_key_hex(),
-        signature: hex::encode(master.sign(&sb).to_bytes()),
-    };
-    server.put(&url).json(&by_master).await.assert_status_ok();
+    server
+        .put(&url)
+        .json(&laptop.policy(&owner, 0, 3))
+        .await
+        .assert_status_ok();
     assert_eq!(
-        list(&server, &master, None).await.devices[0]
+        list(&server, &owner, None).await.devices[0]
             .idle_policy
             .as_ref()
             .unwrap()
@@ -426,13 +378,20 @@ async fn the_idle_policy_is_set_by_the_device_or_the_master_and_the_highest_sequ
         0
     );
 
-    // Somebody who is neither the master nor the device cannot set it.
-    let stranger = device(&master, Identity::generate(), "s");
-    let mut forged = stranger.policy(&master, 7, 9);
-    forged.device_id = laptop.device_id.clone();
+    // A device cannot set its own limit: only the controller signs one.
+    let sb = DeviceIdlePolicy::signing_bytes(
+        &owner.id,
+        owner.chain.sequence(),
+        &laptop.device_id,
+        7,
+        9,
+        T0,
+    );
+    let mut by_device = laptop.policy(&owner, 7, 9);
+    by_device.signature = hex::encode(laptop.signer.sign(&sb).to_bytes());
     server
         .put(&url)
-        .json(&forged)
+        .json(&by_device)
         .await
         .assert_status(StatusCode::BAD_REQUEST);
 }
@@ -449,32 +408,31 @@ async fn set_last_seen(state: &AppState, device_id: &str, at: i64) {
 #[tokio::test]
 async fn an_unused_device_is_detached_and_a_never_policy_is_left_alone() {
     let server = common::setup().await;
-    let me = Identity::generate();
-    let (master, _) = join_and_link(&server, &me).await;
-    let idle = device(&master, same_key(&me), "idle");
-    let never = device(&master, same_key(&me), "never");
-    let fresh = device(&master, same_key(&me), "fresh");
+    let (owner, _) = join_and_link(&server).await;
+    let idle = device(&owner, "idle");
+    let never = device(&owner, "never");
+    let fresh = device(&owner, "fresh");
     put(
         &server,
-        &master,
-        &idle.record(&master, T0),
-        Some(&idle.policy(&master, 7, 1)),
+        &owner,
+        &idle.record(&owner, T0),
+        Some(&idle.policy(&owner, 7, 1)),
     )
     .await
     .assert_status_ok();
     put(
         &server,
-        &master,
-        &never.record(&master, T0),
-        Some(&never.policy(&master, 0, 1)),
+        &owner,
+        &never.record(&owner, T0),
+        Some(&never.policy(&owner, 0, 1)),
     )
     .await
     .assert_status_ok();
     put(
         &server,
-        &master,
-        &fresh.record(&master, T0),
-        Some(&fresh.policy(&master, 7, 1)),
+        &owner,
+        &fresh.record(&owner, T0),
+        Some(&fresh.policy(&owner, 7, 1)),
     )
     .await
     .assert_status_ok();
@@ -488,7 +446,7 @@ async fn an_unused_device_is_detached_and_a_never_policy_is_left_alone() {
     let mut events = state.dm_tx.subscribe();
     wavvon_hub::device_keys_worker::detach_idle(state).await;
 
-    let after = list(&server, &master, None).await;
+    let after = list(&server, &owner, None).await;
     let live: Vec<&str> = after
         .devices
         .iter()
@@ -501,12 +459,12 @@ async fn an_unused_device_is_detached_and_a_never_policy_is_left_alone() {
     assert_eq!(after.detached[0].record.device_id, idle.device_id);
 
     match events.try_recv() {
-        Ok(DmEvent::DevicesChanged { master: m, .. }) => assert_eq!(m, master.public_key_hex()),
+        Ok(DmEvent::DevicesChanged { master: m, .. }) => assert_eq!(m, owner.id),
         other => panic!("expected a DevicesChanged event, got {:?}", other.is_ok()),
     }
 
     // A detached device never comes back as itself.
-    let again = put(&server, &master, &idle.record(&master, T0 + 50), None).await;
+    let again = put(&server, &owner, &idle.record(&owner, T0 + 50), None).await;
     again.assert_status(StatusCode::CONFLICT);
     assert_eq!(again.text(), "device_detached");
 }
@@ -514,22 +472,22 @@ async fn an_unused_device_is_detached_and_a_never_policy_is_left_alone() {
 #[tokio::test]
 async fn seen_is_accepted_from_the_devices_own_session_only() {
     let server = common::setup().await;
-    let me = Identity::generate();
-    let (master, my_token) = join_and_link(&server, &me).await;
-    let laptop = device(&master, same_key(&me), "laptop");
-    put(&server, &master, &laptop.record(&master, T0), None)
+    let owner = Owner::new();
+    let laptop = device(&owner, "laptop");
+    let token =
+        common::authenticate_device(&server, &laptop.signer, &laptop.cert, &owner.records()).await;
+    put(&server, &owner, &laptop.record(&owner, T0), None)
         .await
         .assert_status_ok();
     set_last_seen(server.state(), &laptop.device_id, 1_000).await;
 
     let url = format!(
         "/identity/{}/device-keys/{}/seen",
-        master.public_key_hex(),
-        laptop.device_id
+        owner.id, laptop.device_id
     );
     server
         .post(&url)
-        .authorization_bearer(&my_token)
+        .authorization_bearer(&token)
         .await
         .assert_status_ok();
     let seen: i64 = sqlx::query_scalar("SELECT last_seen_at FROM device_keys WHERE device_id = $1")
@@ -553,10 +511,10 @@ async fn seen_is_accepted_from_the_devices_own_session_only() {
 }
 
 #[tokio::test]
-async fn a_master_this_hub_does_not_know_needs_a_known_hub_to_ask() {
+async fn an_identity_this_hub_does_not_know_needs_a_known_hub_to_ask() {
     let server = common::setup().await;
-    let stranger = Identity::generate().master().unwrap();
-    let url = format!("/identity/{}/device-keys", stranger.public_key_hex());
+    let stranger = Owner::new();
+    let url = format!("/identity/{}/device-keys", stranger.id);
     server.get(&url).await.assert_status(StatusCode::NOT_FOUND);
     server
         .get(&format!("{url}?hub=http://127.0.0.1:1"))
@@ -565,10 +523,9 @@ async fn a_master_this_hub_does_not_know_needs_a_known_hub_to_ask() {
 }
 
 #[tokio::test]
-async fn a_change_is_announced_to_the_conversations_the_master_is_in() {
+async fn a_change_is_announced_to_the_conversations_the_identity_is_in() {
     let server = common::setup().await;
-    let me = Identity::generate();
-    let (master, my_token) = join_and_link(&server, &me).await;
+    let (owner, my_token) = join_and_link(&server).await;
     let friend = Identity::generate();
     common::authenticate(&server, &friend).await;
     server
@@ -579,8 +536,8 @@ async fn a_change_is_announced_to_the_conversations_the_master_is_in() {
         .assert_status_success();
 
     let mut events = server.state().dm_tx.subscribe();
-    let laptop = device(&master, same_key(&me), "laptop");
-    put(&server, &master, &laptop.record(&master, T0), None)
+    let laptop = device(&owner, "laptop");
+    put(&server, &owner, &laptop.record(&owner, T0), None)
         .await
         .assert_status_ok();
     match events.try_recv() {
@@ -588,9 +545,9 @@ async fn a_change_is_announced_to_the_conversations_the_master_is_in() {
             master: m,
             audience,
         }) => {
-            assert_eq!(m, master.public_key_hex());
+            assert_eq!(m, owner.id);
             assert!(audience.contains(&friend.public_key_hex()));
-            assert!(audience.contains(&me.public_key_hex()));
+            assert!(audience.contains(&owner.id));
         }
         _ => panic!("expected a DevicesChanged event"),
     }
@@ -615,6 +572,45 @@ pub(crate) async fn start_real_hub(name: &str) -> (String, Arc<AppState>, common
         .unwrap();
     });
     (url, state, guard)
+}
+
+/// Signs in over real HTTP as a device of `owner`, presenting the chain.
+pub(crate) async fn http_device_token(
+    hub: &str,
+    signer: &dyn common::DeviceKey,
+    cert: &SubkeyCert,
+    records: &[wavvon_identity::ControlRecord],
+) -> String {
+    let client = reqwest::Client::new();
+    let challenge: Value = client
+        .post(format!("{hub}/auth/challenge"))
+        .json(&json!({ "public_key": signer.pubkey() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let c = challenge["challenge"].as_str().unwrap();
+    let sig = signer.sign_hex(
+        &wavvon_identity::auth_challenge_signing_bytes(&hex::decode(c).unwrap()).unwrap(),
+    );
+    let v: Value = client
+        .post(format!("{hub}/auth/verify"))
+        .json(&json!({
+            "public_key": signer.pubkey(),
+            "challenge": c,
+            "signature": sig,
+            "subkey_cert": cert,
+            "control_chain": records,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    v["token"].as_str().unwrap().to_string()
 }
 
 pub(crate) async fn http_token(hub: &str, identity: &Identity) -> String {
@@ -647,7 +643,35 @@ pub(crate) async fn http_token(hub: &str, identity: &Identity) -> String {
     v["token"].as_str().unwrap().to_string()
 }
 
-/// The master's other home hub learns a record, a retirement and the newest
+/// The owner's master device joins `hub` and the owner publishes a home-hub
+/// list naming `hubs` there.
+pub(crate) async fn join_and_designate(hub: &str, owner: &Owner, hubs: &[String]) {
+    let client = reqwest::Client::new();
+    http_device_token(
+        hub,
+        &owner.master_device,
+        &owner.master_cert(),
+        &owner.records(),
+    )
+    .await;
+    client
+        .post(format!("{hub}/identity/{}/designation", owner.id))
+        .json(&wavvon_identity::HomeHubList::issue(
+            &owner.controller,
+            &owner.id,
+            owner.chain.sequence(),
+            hubs.to_vec(),
+            T0,
+            1,
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+}
+
+/// The identity's other home hub learns a record, a retirement and the newest
 /// `last_seen_at` without the client writing to it.
 #[tokio::test]
 async fn home_hubs_replicate_records_retirements_and_last_seen() {
@@ -655,53 +679,18 @@ async fn home_hubs_replicate_records_retirements_and_last_seen() {
     let (hub_b, state_b, _gb) = start_real_hub("hub-b").await;
     let client = reqwest::Client::new();
 
-    let me = Identity::generate();
-    let master = me.master().unwrap();
+    let owner = Owner::new();
+    let hubs = vec![hub_a.clone(), hub_b.clone()];
     for hub in [&hub_a, &hub_b] {
-        let token = http_token(hub, &me).await;
-        client
-            .post(format!(
-                "{hub}/identity/{}/devices",
-                master.public_key_hex()
-            ))
-            .bearer_auth(&token)
-            .json(&cert(&master, &me.public_key_hex(), "d"))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-        let hubs = vec![hub_a.clone(), hub_b.clone()];
-        let sb =
-            wavvon_identity::HomeHubList::signing_bytes(&master.public_key_hex(), &hubs, T0, 1);
-        client
-            .post(format!(
-                "{hub}/identity/{}/designation",
-                master.public_key_hex()
-            ))
-            .json(&wavvon_identity::HomeHubList {
-                master_pubkey: master.public_key_hex(),
-                hubs,
-                issued_at: T0,
-                sequence: 1,
-                signature: hex::encode(master.sign(&sb).to_bytes()),
-            })
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
+        join_and_designate(hub, &owner, &hubs).await;
     }
 
-    let laptop = device(&master, same_key(&me), "laptop");
-    let gone = device(&master, same_key(&me), "gone");
+    let laptop = device(&owner, "laptop");
+    let gone = device(&owner, "gone");
     for d in [&laptop, &gone] {
         client
-            .put(format!(
-                "{hub_a}/identity/{}/device-keys",
-                master.public_key_hex()
-            ))
-            .json(&json!({ "record": d.record(&master, T0) }))
+            .put(format!("{hub_a}/identity/{}/device-keys", owner.id))
+            .json(&json!({ "record": d.record(&owner, T0) }))
             .send()
             .await
             .unwrap()
@@ -711,10 +700,9 @@ async fn home_hubs_replicate_records_retirements_and_last_seen() {
     client
         .post(format!(
             "{hub_a}/identity/{}/device-keys/{}/retire",
-            master.public_key_hex(),
-            gone.device_id
+            owner.id, gone.device_id
         ))
-        .json(&gone.retirement(&master, true))
+        .json(&gone.retirement(&owner, true))
         .send()
         .await
         .unwrap()
@@ -727,10 +715,7 @@ async fn home_hubs_replicate_records_retirements_and_last_seen() {
     wavvon_hub::device_keys_worker::tick(&state_b).await;
 
     let on_b: DeviceKeysResponse = client
-        .get(format!(
-            "{hub_b}/identity/{}/device-keys",
-            master.public_key_hex()
-        ))
+        .get(format!("{hub_b}/identity/{}/device-keys", owner.id))
         .send()
         .await
         .unwrap()
@@ -754,64 +739,25 @@ async fn home_hubs_replicate_records_retirements_and_last_seen() {
 }
 
 #[tokio::test]
-async fn a_remote_masters_devices_are_read_from_its_home_hubs() {
+async fn a_remote_identitys_devices_are_read_from_its_home_hubs() {
     let (hub_a, state_a, _ga) = start_real_hub("hub-a").await;
     let (hub_b, state_b, _gb) = start_real_hub("hub-b").await;
     let client = reqwest::Client::new();
 
-    // The master lives on hub A only; hub B is the asker.
-    let me = Identity::generate();
-    let master = me.master().unwrap();
-    let token = http_token(&hub_a, &me).await;
+    // The identity lives on hub A only; hub B is the asker.
+    let owner = Owner::new();
+    join_and_designate(&hub_a, &owner, std::slice::from_ref(&hub_a)).await;
+    let laptop = device(&owner, "laptop");
     client
-        .post(format!(
-            "{hub_a}/identity/{}/devices",
-            master.public_key_hex()
-        ))
-        .bearer_auth(&token)
-        .json(&cert(&master, &me.public_key_hex(), "d"))
+        .put(format!("{hub_a}/identity/{}/device-keys", owner.id))
+        .json(&json!({ "record": laptop.record(&owner, T0) }))
         .send()
         .await
         .unwrap()
         .error_for_status()
         .unwrap();
-    let hubs = vec![hub_a.clone()];
-    let sb = wavvon_identity::HomeHubList::signing_bytes(&master.public_key_hex(), &hubs, T0, 1);
-    client
-        .post(format!(
-            "{hub_a}/identity/{}/designation",
-            master.public_key_hex()
-        ))
-        .json(&wavvon_identity::HomeHubList {
-            master_pubkey: master.public_key_hex(),
-            hubs,
-            issued_at: T0,
-            sequence: 1,
-            signature: hex::encode(master.sign(&sb).to_bytes()),
-        })
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    let laptop = device(&master, same_key(&me), "laptop");
-    client
-        .put(format!(
-            "{hub_a}/identity/{}/device-keys",
-            master.public_key_hex()
-        ))
-        .json(&json!({ "record": laptop.record(&master, T0) }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
-    let _ = &state_a;
 
-    let url = format!(
-        "{hub_b}/identity/{}/device-keys?hub={hub_a}",
-        master.public_key_hex()
-    );
+    let url = format!("{hub_b}/identity/{}/device-keys?hub={hub_a}", owner.id);
     // B only follows a hint that names a hub it already knows.
     assert_eq!(
         client.get(&url).send().await.unwrap().status(),
@@ -824,23 +770,8 @@ async fn a_remote_masters_devices_are_read_from_its_home_hubs() {
         .unwrap();
     let got: DeviceKeysResponse = client.get(&url).send().await.unwrap().json().await.unwrap();
     assert_eq!(got.devices.len(), 1);
-    assert_eq!(got.devices[0].record, laptop.record(&master, T0));
-
-    // Asked by the roster key a conversation names, through the same hint.
-    let by_roster = format!(
-        "{hub_b}/identity/{}/device-keys?hub={hub_a}",
-        me.public_key_hex()
-    );
-    let got: DeviceKeysResponse = client
-        .get(&by_roster)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(got.devices.len(), 1);
-    assert_eq!(got.devices[0].record.master_pubkey, master.public_key_hex());
+    assert_eq!(got.devices[0].record, laptop.record(&owner, T0));
+    assert_eq!(got.control.len(), 1, "the chain the records verified under");
 
     // Cached for ten minutes: it survives the source going away.
     sqlx::query("DELETE FROM device_keys")

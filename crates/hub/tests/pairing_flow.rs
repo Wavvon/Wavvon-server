@@ -2,8 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
 use wavvon_identity::{
-    DeviceSubkey, Identity, MasterIdentity, PairingClaim, PairingComplete, PairingOffer,
-    PairingStatus, SubkeyCert,
+    DeviceSubkey, PairingClaim, PairingComplete, PairingOffer, PairingStatus, SubkeyCert,
 };
 
 use crate::common;
@@ -22,21 +21,30 @@ fn random_token() -> String {
     hex::encode(bytes)
 }
 
-fn make_offer(master: &MasterIdentity, token: &str, lifetime_secs: u64) -> PairingOffer {
-    let master_pubkey = master.public_key_hex();
+fn make_offer(owner: &common::Owner, token: &str, lifetime_secs: u64) -> PairingOffer {
     let home_hubs = vec!["https://a.example".to_string()];
     let issued_at = now();
     let expires_at = issued_at + lifetime_secs;
-    let bytes =
-        PairingOffer::signing_bytes(&master_pubkey, &home_hubs, token, issued_at, expires_at);
-    let signature = hex::encode(master.sign(&bytes).to_bytes());
+    let control_seq = owner.chain.sequence();
+    let head_hash = owner.chain.head_hash().unwrap();
+    let bytes = PairingOffer::signing_bytes(
+        &owner.id,
+        control_seq,
+        &head_hash,
+        &home_hubs,
+        token,
+        issued_at,
+        expires_at,
+    );
     PairingOffer {
-        master_pubkey,
+        identity_id: owner.id.clone(),
+        control_seq,
+        head_hash,
         home_hubs,
         pairing_token: token.to_string(),
         issued_at,
         expires_at,
-        signature,
+        signature: owner.sign_hex(&bytes),
     }
 }
 
@@ -51,27 +59,21 @@ fn make_claim(subkey: &DeviceSubkey, token: &str, label: &str) -> PairingClaim {
     }
 }
 
-fn make_cert(master: &MasterIdentity, subkey_pubkey: &str, label: &str) -> SubkeyCert {
-    let master_pubkey = master.public_key_hex();
-    let issued_at = now();
-    let bytes =
-        SubkeyCert::signing_bytes(&master_pubkey, subkey_pubkey, label, issued_at, None, &[]);
-    let signature = hex::encode(master.sign(&bytes).to_bytes());
-    SubkeyCert {
-        master_pubkey,
-        subkey_pubkey: subkey_pubkey.to_string(),
-        device_label: label.to_string(),
-        issued_at,
-        not_after: None,
-        fallback_hubs: vec![],
-        signature,
-    }
+fn make_cert(owner: &common::Owner, subkey_pubkey: &str, label: &str) -> SubkeyCert {
+    owner.cert_for(subkey_pubkey, label)
+}
+
+/// An owner the hub has met: pairing offers are judged against its chain.
+async fn joined(server: &wavvon_test_server::TestServer) -> common::Owner {
+    let owner = common::Owner::new();
+    common::join(server, &owner).await;
+    owner
 }
 
 #[tokio::test]
 async fn full_pairing_handshake() {
     let server = common::setup().await;
-    let master = Identity::generate().master().unwrap();
+    let master = joined(&server).await;
     let token = random_token();
 
     let offer = make_offer(&master, &token, 60);
@@ -143,7 +145,7 @@ async fn full_pairing_handshake() {
             history_sha256,
         } => {
             assert_eq!(returned_cert.subkey_pubkey, phone.public_key_hex());
-            assert!(returned_cert.verify().is_ok());
+            assert!(master.chain.verify_cert(&returned_cert).is_ok());
             assert_eq!(wrapped_blob_key_hex, "deadbeef");
             assert_eq!(wrapped_history_key_hex.as_deref(), Some("cafef00d"));
             assert_eq!(history_sha256.as_deref(), Some("0badf00d"));
@@ -153,18 +155,20 @@ async fn full_pairing_handshake() {
 
     // Cert is also in the device registry now
     let resp = server
-        .get(&format!("/identity/{}/devices", master.public_key_hex()))
+        .get(&format!("/identity/{}/devices", master.id))
         .await;
     resp.assert_status_ok();
     let certs: Vec<SubkeyCert> = resp.json();
-    assert_eq!(certs.len(), 1);
-    assert_eq!(certs[0].subkey_pubkey, phone.public_key_hex());
+    assert_eq!(certs.len(), 2, "the master device and the new one");
+    assert!(certs
+        .iter()
+        .any(|c| c.subkey_pubkey == phone.public_key_hex()));
 }
 
 #[tokio::test]
 async fn offer_rejects_bad_signature() {
     let server = common::setup().await;
-    let master = Identity::generate().master().unwrap();
+    let master = joined(&server).await;
     let token = random_token();
 
     let mut offer = make_offer(&master, &token, 60);
@@ -177,7 +181,7 @@ async fn offer_rejects_bad_signature() {
 #[tokio::test]
 async fn offer_rejects_lifetime_over_5_minutes() {
     let server = common::setup().await;
-    let master = Identity::generate().master().unwrap();
+    let master = joined(&server).await;
     let token = random_token();
 
     let offer = make_offer(&master, &token, 600); // 10 minutes
@@ -197,7 +201,7 @@ async fn claim_rejects_unknown_token() {
 #[tokio::test]
 async fn claim_rejects_bad_proof() {
     let server = common::setup().await;
-    let master = Identity::generate().master().unwrap();
+    let master = joined(&server).await;
     let token = random_token();
     server
         .post("/identity/pairing/offer")
@@ -216,7 +220,7 @@ async fn claim_rejects_bad_proof() {
 #[tokio::test]
 async fn double_claim_is_rejected() {
     let server = common::setup().await;
-    let master = Identity::generate().master().unwrap();
+    let master = joined(&server).await;
     let token = random_token();
     server
         .post("/identity/pairing/offer")
@@ -242,7 +246,7 @@ async fn double_claim_is_rejected() {
 #[tokio::test]
 async fn complete_before_claim_is_rejected() {
     let server = common::setup().await;
-    let master = Identity::generate().master().unwrap();
+    let master = joined(&server).await;
     let token = random_token();
     server
         .post("/identity/pairing/offer")
@@ -270,7 +274,7 @@ async fn complete_before_claim_is_rejected() {
 #[tokio::test]
 async fn complete_rejects_subkey_mismatch() {
     let server = common::setup().await;
-    let master = Identity::generate().master().unwrap();
+    let master = joined(&server).await;
     let token = random_token();
     server
         .post("/identity/pairing/offer")
@@ -306,8 +310,8 @@ async fn complete_rejects_subkey_mismatch() {
 #[tokio::test]
 async fn complete_rejects_master_mismatch() {
     let server = common::setup().await;
-    let master = Identity::generate().master().unwrap();
-    let other_master = Identity::generate().master().unwrap();
+    let master = joined(&server).await;
+    let other_master = joined(&server).await;
     let token = random_token();
 
     server
@@ -345,7 +349,7 @@ async fn complete_rejects_master_mismatch() {
 #[tokio::test]
 async fn a_history_bundle_is_uploaded_after_the_claim_and_read_once() {
     let server = common::setup().await;
-    let master = Identity::generate().master().unwrap();
+    let master = joined(&server).await;
     let token = random_token();
     server
         .post("/identity/pairing/offer")

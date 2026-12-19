@@ -99,13 +99,16 @@ sqlx + Tantivy FTS. Handles: channels (text + voice + forum + banner + spawner),
 messages, polls/events (incl. organizer staging), roles + role categories,
 moderation, E2E DMs, federation (outbox DMs, alliances, federated ban lists),
 apps (slash commands, mini-apps, hub events) and webhooks, soundboard,
-recovery-contact attestation, and background workers for DM outbox delivery,
-ban-list sync, data retention + rotation-request expiry, and cert maintenance.
+and background workers for DM outbox delivery, ban-list sync, data retention
+and cert maintenance. A hub also keeps the control chain of every identity it
+is a home hub of (`identity_chain.rs`).
 
 It is also a **home hub** for whoever designates it: `routes/identity.rs` holds
-the personal axis — the master-signed `HomeHubList` designation, the device
-registry (`subkey_certs`) and revocations, pairing's short-lived state, and the
-user's encrypted prefs blob. A DM accepted here is mirror-forwarded to the
+the personal axis — the controller-signed `HomeHubList` designation, the
+control chain, the device registry (`subkey_certs`) and revocations, pairing's
+short-lived state, and the user's encrypted prefs blob. A hub never designates
+itself as anyone's home hub: every recovery and home-hub choice is signed by
+the user. A DM accepted here is mirror-forwarded to the
 recipient's other home hubs through the same outbox. See the wiki's
 `home-hub.md`; the split from community-axis state is the two-axis rule below.
 
@@ -144,11 +147,13 @@ clients release publishes the address to copy; nothing in this repo pins a
 clients version. An invite page (`/join/<code>`) lists the hosted client and
 the entries the admin keeps in `invite_clients` (`/admin/invite-clients`).
 
-Defines every signed envelope type: `HomeHubList`, `SubkeyCert`, `PairingOffer`,
-DM envelopes, prefs blob, recovery request/attestation
-(`wavvon/recovery-request/v1`, `wavvon/recovery-attestation/v1`), and more. Each
-has a versioned tag (`b"wavvon/<name>/v1\0"`) and length-prefixed binary
-encoding. Also: BIP39 recovery phrases (24 words <-> secret key), X25519 ECDH
+Defines every signed envelope type: `ControlRecord` (genesis, transfer,
+recovery), `HomeHubList`, `SubkeyCert`, `PairingOffer`, DM envelopes, prefs
+blob, the recovery policy, request, guardian proofs and vouch
+(`wavvon/recovery-request/v2` and friends), and more. Each has a versioned tag
+(`b"wavvon/<name>/v1\0"`) and length-prefixed binary encoding. Also: the
+recovery-phrase guardian factor (24 BIP39 words, a recovery factor and never
+an identity), a pure-Rust WebAuthn verifier for passkey guardians, X25519 ECDH
 from an Ed25519 seed for E2E DMs, AES-256-GCM, PoW helpers.
 
 **Every client must match this crate byte-for-byte.** Test vectors are data in
@@ -331,30 +336,34 @@ the hub belongs in that cleanup too; a table left out of it outlives the
 membership silently. A *voice* kick is different: it only takes someone out
 of one room.
 
-**Recovery/attestation signing uses the identity key the hub knows the user by**
-(the roster pubkey), NOT a derived multi-device master key — contacts are
-designated and requests approved against hub-known pubkeys. The master key signs
-only multi-device material (subkey certs, etc.).
+**Signing roles (identity-control.md).** The identity id is the public half of
+a one-time genesis key, not derived from anything; the genesis key signs record
+0 and is dropped. One master device holds the controller key. Genesis is signed
+by the genesis key, a transfer by the **outgoing** controller, a recovery by the
+**incoming** controller plus guardian evidence. Certs, the home-hub list,
+revocations, idle policy and the recovery policy are signed by the controller;
+a prefs blob by any linked device with its cert. Getting these roles backwards
+is the bug class to watch for.
 
 **Two-axis state model.** Community-axis state (channels, messages, roles) lives
 on community hubs. Personal-axis state (prefs, DM history, block/mute/ignore,
 home hub list, custom themes, drafts) lives on the user's home hub(s). Don't mix
 them.
 
-**Identity is a keypair, not an account.** No email, password, or username.
-Identity = Ed25519 public key (hex). Multi-device via BIP39 master phrase +
-signed subkey certs. Auth accepts an optional subkey cert — see
-`resolve_canonical_identity` in `crates/hub/src/auth/handlers.rs`; don't bypass
-it in endpoints that key off user identity.
+**Identity is an id under a control chain, not an account.** No email,
+password or username. The roster key of a user is the identity id; devices are
+subkeys with certs the controller signed. Auth takes a subkey cert and the
+`control_chain` it was issued under — see `resolve_canonical_identity` in
+`crates/hub/src/auth/handlers.rs`; don't bypass it in endpoints that key off
+user identity. A cert is judged against the higher of the presented chain and
+the chain the hub holds, so a stale chain never revives a dead device. A key
+with no cert (a hub, a peer, a program) stays its own canonical id.
 
-**Resolving a roster pubkey to its master: use `master_of`, never
-`users.master_pubkey` alone.** Clients register a device cert when they
-*connect*, which is strictly earlier than the auth that presents it and writes
-`users.master_pubkey` — so `subkey_certs` is the only place the link exists for
-a while, and often forever. The DM fan-out read `users` alone while the
-mirror path already fell back to certs, so the same recipient was mirrored to
-and never fanned out to, silently. Anything that answers "which master is this
-member?" goes through one resolver.
+**Resolving a device key to its identity: use `master_of`.** Clients register a
+device cert when they *connect*, which is strictly earlier than the auth that
+presents it, so `subkey_certs` is the only place the link exists for a while.
+Anything that answers "which identity is this member?" goes through one
+resolver.
 
 ---
 

@@ -168,17 +168,17 @@ async fn list_local(
 ) -> Result<Json<Vec<AlliancePerson>>, (StatusCode, String)> {
     let search = q.map(|q| format!("%{q}%"));
     let rows = sqlx::query_as::<_, AlliancePerson>(
-        "SELECT public_key, master_pubkey, display_name, avatar FROM (
+        "SELECT public_key, identity_id, display_name, avatar FROM (
              SELECT u.public_key, u.display_name, u.avatar,
-                    COALESCE(u.master_pubkey,
-                             (SELECT c.master_pubkey FROM subkey_certs c
-                              WHERE c.subkey_pubkey = u.public_key LIMIT 1)) AS master_pubkey
+                    COALESCE(u.identity_id,
+                             (SELECT c.identity_id FROM subkey_certs c
+                              WHERE c.subkey_pubkey = u.public_key LIMIT 1)) AS identity_id
              FROM users u
              WHERE u.is_member AND u.findable_by_allies
                AND NOT EXISTS (SELECT 1 FROM bans b WHERE b.target_public_key = u.public_key)
                AND ($1::text IS NULL OR u.display_name LIKE $1)
          ) t
-         WHERE EXISTS (SELECT 1 FROM home_hub_designations d WHERE d.master_pubkey = t.master_pubkey)
+         WHERE EXISTS (SELECT 1 FROM home_hub_designations d WHERE d.identity_id = t.identity_id)
            AND ($2::text IS NULL OR
                 (COALESCE(display_name, ''), public_key) >
                 ((SELECT COALESCE(display_name, '') FROM users WHERE public_key = $2), $2))

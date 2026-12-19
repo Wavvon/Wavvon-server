@@ -431,9 +431,9 @@ pub fn base_state(db: PgPool) -> AppState {
         dm_tx: broadcast::channel(16).0,
         online_users: RwLock::new(std::collections::HashMap::new()),
         screen_shares: RwLock::new(HashMap::new()),
-        federated_masters: RwLock::new(HashMap::new()),
         remote_device_keys: RwLock::new(HashMap::new()),
         voice_device_records: RwLock::new(HashMap::new()),
+        voice_device_chains: RwLock::new(HashMap::new()),
         app_sessions: RwLock::new(std::collections::HashMap::new()),
         http_client: reqwest::Client::new(),
         farm_url: None,
@@ -530,6 +530,156 @@ pub async fn authenticate(server: &TestServer, identity: &Identity) -> String {
         .await;
     let verify: VerifyResponse = resp.json();
     verify.token
+}
+
+/// Clock used for every signed record the identity tests make.
+#[allow(dead_code)]
+pub const T0: u64 = 1_700_000_000;
+
+/// Anything that holds an Ed25519 key a device signs with.
+#[allow(dead_code)]
+pub trait DeviceKey {
+    fn pubkey(&self) -> String;
+    fn sign_hex(&self, message: &[u8]) -> String;
+}
+
+impl DeviceKey for Identity {
+    fn pubkey(&self) -> String {
+        self.public_key_hex()
+    }
+    fn sign_hex(&self, message: &[u8]) -> String {
+        hex::encode(self.sign(message).to_bytes())
+    }
+}
+
+impl DeviceKey for wavvon_identity::DeviceSubkey {
+    fn pubkey(&self) -> String {
+        self.public_key_hex()
+    }
+    fn sign_hex(&self, message: &[u8]) -> String {
+        hex::encode(self.sign(message).to_bytes())
+    }
+}
+
+/// An identity as a test sees it: the id, the controller key and the chain.
+/// `master_device` is the device the genesis names; tests that need another
+/// signer issue a cert for any key with [`Owner::cert_for`].
+#[allow(dead_code)]
+pub struct Owner {
+    pub id: String,
+    pub controller: wavvon_identity::ControllerKey,
+    pub chain: wavvon_identity::ControlChain,
+    pub master_device: wavvon_identity::DeviceSubkey,
+}
+
+#[allow(dead_code)]
+impl Owner {
+    pub fn new() -> Self {
+        let new = wavvon_identity::create_identity("master", T0, 0).unwrap();
+        Self {
+            id: new.identity_id.clone(),
+            chain: wavvon_identity::ControlChain::from_genesis(new.genesis).unwrap(),
+            controller: new.controller,
+            master_device: new.subkey,
+        }
+    }
+
+    pub fn records(&self) -> Vec<wavvon_identity::ControlRecord> {
+        self.chain.records().to_vec()
+    }
+
+    /// A cert for `subkey` signed in the current era.
+    pub fn cert_for(&self, subkey: &str, label: &str) -> wavvon_identity::SubkeyCert {
+        wavvon_identity::SubkeyCert::issue(
+            &self.controller,
+            &self.id,
+            self.chain.sequence(),
+            subkey,
+            label,
+            T0,
+            None,
+            vec![],
+        )
+    }
+
+    /// The master moves to a new device: a transfer record signed by the
+    /// outgoing controller, carrying the old master device's cert alive.
+    pub fn transfer(&self) -> Owner {
+        let controller = wavvon_identity::ControllerKey::generate();
+        let device = wavvon_identity::DeviceSubkey::generate("new master".into());
+        let record = wavvon_identity::ControlRecord::transfer(
+            self.chain.head(),
+            &self.controller,
+            &controller.public_key_hex(),
+            &device.public_key_hex(),
+            vec![device.public_key_hex(), self.master_device.public_key_hex()],
+            vec![],
+            T0 + 1,
+        )
+        .unwrap();
+        let mut chain = self.chain.clone();
+        chain.push(record).unwrap();
+        Owner {
+            id: self.id.clone(),
+            controller,
+            chain,
+            master_device: device,
+        }
+    }
+
+    pub fn master_cert(&self) -> wavvon_identity::SubkeyCert {
+        self.cert_for(&self.master_device.public_key_hex(), "master")
+    }
+
+    pub fn sign_hex(&self, message: &[u8]) -> String {
+        self.controller.sign_hex(message)
+    }
+}
+
+/// Signs in as `device`, presenting `cert` and the chain `records`.
+#[allow(dead_code)]
+pub async fn authenticate_device(
+    server: &TestServer,
+    device: &dyn DeviceKey,
+    cert: &wavvon_identity::SubkeyCert,
+    records: &[wavvon_identity::ControlRecord],
+) -> String {
+    let pub_key = device.pubkey();
+    let resp = server
+        .post("/auth/challenge")
+        .json(&json!({ "public_key": pub_key }))
+        .await;
+    let challenge: ChallengeResponse = resp.json();
+    let signature = device.sign_hex(
+        &wavvon_identity::auth_challenge_signing_bytes(&hex::decode(&challenge.challenge).unwrap())
+            .unwrap(),
+    );
+    let resp = server
+        .post("/auth/verify")
+        .json(&json!({
+            "public_key": pub_key,
+            "challenge": challenge.challenge,
+            "signature": signature,
+            "subkey_cert": cert,
+            "control_chain": records,
+        }))
+        .await;
+    resp.assert_status_ok();
+    let verify: VerifyResponse = resp.json();
+    verify.token
+}
+
+/// The owner's master device signs in: the hub now knows the identity and
+/// holds its chain.
+#[allow(dead_code)]
+pub async fn join(server: &TestServer, owner: &Owner) -> String {
+    authenticate_device(
+        server,
+        &owner.master_device,
+        &owner.master_cert(),
+        &owner.records(),
+    )
+    .await
 }
 
 /// A harness whose hub serves a web client out of `dir`, plus an owner token.

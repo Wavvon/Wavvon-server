@@ -53,6 +53,9 @@ pub struct VerifyRequest {
     /// the farm's half of `resolve_canonical_identity`.
     #[serde(default)]
     pub subkey_cert: Option<wavvon_identity::SubkeyCert>,
+    /// The control chain the cert was issued under (identity-control.md).
+    #[serde(default)]
+    pub control_chain: Option<Vec<wavvon_identity::ControlRecord>>,
 }
 
 #[derive(Serialize)]
@@ -193,25 +196,31 @@ pub async fn verify(
                     "subkey_cert is for a different key".to_string(),
                 ));
             }
-            cert.verify().map_err(|_| {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    "Invalid subkey_cert signature".to_string(),
-                )
-            })?;
             if cert.not_after.is_some_and(|exp| (now as u64) >= exp) {
                 return Err((StatusCode::UNAUTHORIZED, "subkey_cert expired".to_string()));
             }
+            let chain = crate::routes::revoke::judge_chain(
+                &state.db,
+                &cert.identity_id,
+                req.control_chain.as_deref(),
+            )
+            .await?;
+            chain.verify_cert(cert).map_err(|_| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    "subkey_cert is not live under the control chain".to_string(),
+                )
+            })?;
             if crate::routes::revoke::device_revoked(
                 &state.db,
-                &cert.master_pubkey,
+                &cert.identity_id,
                 &cert.subkey_pubkey,
             )
             .await
             {
                 return Err((StatusCode::UNAUTHORIZED, "Key has been revoked".to_string()));
             }
-            Some(cert.master_pubkey.clone())
+            Some(cert.identity_id.clone())
         }
     };
     // What the token speaks for, and what every hub of this farm will read as

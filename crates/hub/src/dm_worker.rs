@@ -240,6 +240,7 @@ async fn load_envelope(
         .as_ref()
         .and_then(|e| e.signer_cert.clone());
 
+    let own_url = state.public_url().await;
     Ok(Some(FederatedDmRequest {
         message_id: msg.0,
         conversation_id: msg.1,
@@ -251,7 +252,7 @@ async fn load_envelope(
         signature: msg.5,
         created_at: msg.6,
         encrypted_envelope,
-        sender_hub_url: None,
+        sender_hub_url: Some(own_url).filter(|u| !u.is_empty()),
         signer_cert,
         // Set per row by the caller: the message is neither an original nor a
         // copy, the *delivery* is.

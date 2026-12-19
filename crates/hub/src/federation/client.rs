@@ -644,6 +644,48 @@ impl FederationClient {
             .context("Invalid designation response")
     }
 
+    pub async fn get_control(
+        &self,
+        base_url: &str,
+        identity_id: &str,
+    ) -> Result<Vec<wavvon_identity::ControlRecord>> {
+        self.http
+            .get(format!(
+                "{}/identity/{identity_id}/control",
+                base_url.trim_end_matches('/')
+            ))
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .await
+            .context("Failed to fetch a control chain")?
+            .error_for_status()
+            .context("No control chain there")?
+            .json()
+            .await
+            .context("Invalid control chain response")
+    }
+
+    pub async fn post_identity_control(
+        &self,
+        base_url: &str,
+        identity_id: &str,
+        records: &[wavvon_identity::ControlRecord],
+    ) -> Result<()> {
+        self.http
+            .post(format!(
+                "{}/federation/identity-control/{identity_id}",
+                base_url.trim_end_matches('/')
+            ))
+            .json(records)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+            .context("Failed to forward a control chain")?
+            .error_for_status()
+            .context("Peer refused the control chain")?;
+        Ok(())
+    }
+
     pub async fn post_federated_dm(
         &self,
         base_url: &str,

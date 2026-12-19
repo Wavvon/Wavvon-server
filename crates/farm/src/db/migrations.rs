@@ -360,5 +360,17 @@ pub async fn run(pool: &PgPool) -> Result<()> {
     .execute(pool)
     .await?;
 
+    // The highest control chain seen per identity (identity-control.md): a
+    // cert is judged against it, so an old chain cannot revive a dead device.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS farm_control_chains (
+            identity_id TEXT PRIMARY KEY,
+            chain_json  TEXT NOT NULL,
+            sequence    BIGINT NOT NULL
+        )",
+    )
+    .execute(pool)
+    .await?;
+
     Ok(())
 }

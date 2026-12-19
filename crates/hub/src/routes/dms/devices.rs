@@ -21,7 +21,7 @@ use super::keys::MAX_SLOTS;
 use super::messages::master_of;
 use super::models::ConvMember;
 use crate::routes::device_keys::local_list;
-use crate::routes::identity::master_is_known_here;
+use crate::routes::identity::identity_is_known_here;
 use crate::state::AppState;
 
 pub(super) async fn check_slot_coverage(
@@ -34,7 +34,7 @@ pub(super) async fn check_slot_coverage(
     check_left_out_shape(env, left_out)?;
 
     let sender_master = match &env.signer_cert {
-        Some(cert) => Some(cert.master_pubkey.clone()),
+        Some(cert) => Some(cert.identity_id.clone()),
         None => master_of(state, sender).await,
     };
 
@@ -62,7 +62,7 @@ pub(super) async fn check_slot_coverage(
     let mut mismatch = false;
     let mut live: HashSet<String> = HashSet::new();
     for (master, is_sender) in masters {
-        if !master_is_known_here(&state.db, &master).await? {
+        if !identity_is_known_here(&state.db, &master).await? {
             every_list_known = false;
             continue;
         }

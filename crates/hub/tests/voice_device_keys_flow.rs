@@ -2,12 +2,10 @@
 //! joining device's record rides inside `voice_join`, the hub checks it and
 //! hands it to the room's peers, and key bundles are addressed by device.
 
+use crate::device_keys_flow::{device, http_device_token, start_real_hub, Device, Owner, T0};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message as TsMessage;
-use wavvon_identity::Identity;
-
-use crate::device_keys_flow::{device, http_token, same_key, start_real_hub, Device, T0};
 
 type Ws = (
     futures_util::stream::SplitSink<
@@ -68,20 +66,19 @@ async fn silent(ws: &mut Ws, unwanted: &str) -> bool {
 }
 
 struct Member {
-    identity: Identity,
+    owner: Owner,
     token: String,
     device: Device,
     record: Value,
 }
 
 async fn member(hub: &str, label: &str) -> Member {
-    let identity = Identity::generate();
-    let master = identity.master().unwrap();
-    let token = http_token(hub, &identity).await;
-    let device = device(&master, same_key(&identity), label);
-    let record = serde_json::to_value(device.record(&master, T0)).unwrap();
+    let owner = Owner::new();
+    let device = device(&owner, label);
+    let token = http_device_token(hub, &device.signer, &device.cert, &owner.records()).await;
+    let record = serde_json::to_value(device.record(&owner, T0)).unwrap();
     Member {
-        identity,
+        owner,
         token,
         device,
         record,
@@ -130,14 +127,14 @@ async fn records_reach_the_peers_and_keys_are_addressed_by_device() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|p| p["public_key"] == alice.identity.public_key_hex())
+        .find(|p| p["public_key"] == alice.owner.id)
         .expect("alice is in the roster");
     assert_eq!(alice_entry["device_record"], alice.record);
 
     // Alice learns of Bob's device both ways: the record, and the key request.
     let announced = loop {
         let v = wait_for(&mut alice_ws, "voice_participant_joined").await;
-        if v["participant"]["public_key"] == bob.identity.public_key_hex() {
+        if v["participant"]["public_key"] == bob.owner.id {
             break v;
         }
     };
@@ -152,7 +149,7 @@ async fn records_reach_the_peers_and_keys_are_addressed_by_device() {
             "type": "voice_key_offer",
             "channel_id": channel,
             "bundles": [{
-                "recipient_pubkey": bob.identity.public_key_hex(),
+                "recipient_pubkey": bob.owner.id,
                 "recipient_device_id": bob.device.device_id,
                 "ciphertext_hex": "aa",
                 "nonce_hex": "bb",
@@ -163,7 +160,7 @@ async fn records_reach_the_peers_and_keys_are_addressed_by_device() {
     let got = wait_for(&mut bob_ws, "voice_key_received").await;
     assert_eq!(got["sender_device_id"], alice.device.device_id);
     assert_eq!(got["recipient_device_id"], bob.device.device_id);
-    assert_eq!(got["from_pubkey"], alice.identity.public_key_hex());
+    assert_eq!(got["from_pubkey"], alice.owner.id);
 
     // A wrap for some other device of Bob's is dropped, not delivered.
     send(
@@ -172,7 +169,7 @@ async fn records_reach_the_peers_and_keys_are_addressed_by_device() {
             "type": "voice_key_offer",
             "channel_id": channel,
             "bundles": [{
-                "recipient_pubkey": bob.identity.public_key_hex(),
+                "recipient_pubkey": bob.owner.id,
                 "recipient_device_id": "ff".repeat(16),
                 "ciphertext_hex": "aa",
                 "nonce_hex": "bb",
@@ -207,7 +204,7 @@ async fn a_keyless_join_is_allowed_but_has_nothing_to_wrap_to() {
             "type": "voice_key_offer",
             "channel_id": channel,
             "bundles": [{
-                "recipient_pubkey": alice.identity.public_key_hex(),
+                "recipient_pubkey": alice.owner.id,
                 "recipient_device_id": alice.device.device_id,
                 "ciphertext_hex": "aa",
                 "nonce_hex": "bb",
@@ -242,10 +239,10 @@ async fn a_record_that_is_forged_foreign_or_gone_is_refused() {
 
     // A retired device cannot join, as far as this hub knows.
     sqlx::query(
-        "INSERT INTO device_retirements (master_pubkey, device_id, retired_at, retirement_json, registered_at)
+        "INSERT INTO device_retirements (identity_id, device_id, retired_at, retirement_json, registered_at)
          VALUES ($1, $2, 0, '{}', 0)",
     )
-    .bind(alice.record["master_pubkey"].as_str().unwrap())
+    .bind(alice.record["identity_id"].as_str().unwrap())
     .bind(&alice.device.device_id)
     .execute(&state.db)
     .await

@@ -84,7 +84,7 @@ pub async fn run() -> Result<()> {
                     // The same cleanup as a ban from the hub, minus what only
                     // a running hub holds (open sockets, group DM seats).
                     let master: Option<String> =
-                        sqlx::query_scalar("SELECT master_pubkey FROM users WHERE public_key = $1")
+                        sqlx::query_scalar("SELECT identity_id FROM users WHERE public_key = $1")
                             .bind(&pubkey)
                             .fetch_optional(&db)
                             .await?

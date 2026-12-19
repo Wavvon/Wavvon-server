@@ -7,10 +7,10 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 use wavvon_hub::routes::dm_models::ConversationResponse;
 use wavvon_identity::dm::generate_device_id;
-use wavvon_identity::{dm_v3_signing_bytes, DmSlot, Identity};
+use wavvon_identity::{dm_v3_signing_bytes, DmSlot};
 
 use crate::common;
-use crate::device_keys_flow::{device, join_and_link, put, same_key, Device};
+use crate::device_keys_flow::{device, join_and_link, put, Device, Owner};
 
 fn slot(device_id: &str) -> DmSlot {
     DmSlot {
@@ -22,30 +22,32 @@ fn slot(device_id: &str) -> DmSlot {
     }
 }
 
-/// A v3 envelope signed by `sender` (subkey 0, no cert) from `sender_device`.
-fn envelope(conv: &str, sender: &Identity, sender_device: &str, slots: &[&str]) -> Value {
+/// A v3 envelope from `sender`, signed by one of its devices with the cert
+/// that chains the device key to the identity.
+fn envelope(conv: &str, sender: &Owner, from: &Device, slots: &[&str]) -> Value {
     let message_id = uuid::Uuid::new_v4().to_string();
     let slots: Vec<DmSlot> = slots.iter().map(|d| slot(d)).collect();
     let nonce = "01".repeat(12);
     let ct = "cc".repeat(20);
-    let sb = dm_v3_signing_bytes(conv, &message_id, sender_device, &nonce, &ct, &slots);
+    let sb = dm_v3_signing_bytes(conv, &message_id, &from.device_id, &nonce, &ct, &slots);
     json!({
         "v": 3,
         "conv_id": conv,
         "message_id": message_id,
-        "sender_pubkey": sender.public_key_hex(),
-        "sender_device_id": sender_device,
+        "sender_pubkey": sender.id,
+        "sender_device_id": from.device_id,
+        "signer_cert": from.cert,
         "body_nonce_hex": nonce,
         "body_ct_hex": ct,
         "slots": slots,
-        "signature_hex": hex::encode(sender.sign(&sb).to_bytes()),
+        "signature_hex": hex::encode(from.signer.sign(&sb).to_bytes()),
     })
 }
 
 struct Pair {
     server: common::TestHarness,
-    alice: Identity,
-    bob: Identity,
+    alice: Owner,
+    bob: Owner,
     alice_token: String,
     bob_token: String,
     alice_laptop: Device,
@@ -57,17 +59,15 @@ struct Pair {
 /// Alice has two devices and Bob one, all published here, and a conversation.
 async fn pair() -> Pair {
     let server = common::setup().await;
-    let alice = Identity::generate();
-    let bob = Identity::generate();
-    let (alice_master, alice_token) = join_and_link(&server, &alice).await;
-    let (bob_master, bob_token) = join_and_link(&server, &bob).await;
-    let alice_laptop = device(&alice_master, same_key(&alice), "laptop");
-    let alice_phone = device(&alice_master, same_key(&alice), "phone");
-    let bob_phone = device(&bob_master, same_key(&bob), "phone");
+    let (alice, alice_token) = join_and_link(&server).await;
+    let (bob, bob_token) = join_and_link(&server).await;
+    let alice_laptop = device(&alice, "laptop");
+    let alice_phone = device(&alice, "phone");
+    let bob_phone = device(&bob, "phone");
     for (m, d) in [
-        (&alice_master, &alice_laptop),
-        (&alice_master, &alice_phone),
-        (&bob_master, &bob_phone),
+        (&alice, &alice_laptop),
+        (&alice, &alice_phone),
+        (&bob, &bob_phone),
     ] {
         put(&server, m, &d.record(m, crate::device_keys_flow::T0), None)
             .await
@@ -76,7 +76,7 @@ async fn pair() -> Pair {
     let resp = server
         .post("/conversations")
         .authorization_bearer(&alice_token)
-        .json(&json!({ "members": [bob.public_key_hex()] }))
+        .json(&json!({ "members": [bob.id] }))
         .await;
     resp.assert_status(StatusCode::CREATED);
     let conv: ConversationResponse = resp.json();
@@ -116,12 +116,11 @@ impl Pair {
 
     /// A second device of Bob's, published here.
     async fn bob_laptop(&self) -> Device {
-        let master = self.bob.master().unwrap();
-        let laptop = device(&master, same_key(&self.bob), "laptop");
+        let laptop = device(&self.bob, "laptop");
         put(
             &self.server,
-            &master,
-            &laptop.record(&master, crate::device_keys_flow::T0),
+            &self.bob,
+            &laptop.record(&self.bob, crate::device_keys_flow::T0),
             None,
         )
         .await
@@ -136,7 +135,7 @@ async fn a_message_covering_every_device_is_stored_once_under_the_senders_id() {
     let env = envelope(
         &p.conv,
         &p.alice,
-        &p.alice_laptop.device_id,
+        &p.alice_laptop,
         &[&p.alice_phone.device_id, &p.bob_phone.device_id],
     );
     let resp = p.send(&env).await;
@@ -171,7 +170,7 @@ async fn a_slot_for_a_device_the_hub_has_not_met_is_accepted() {
     let env = envelope(
         &p.conv,
         &p.alice,
-        &p.alice_laptop.device_id,
+        &p.alice_laptop,
         &[
             &p.alice_phone.device_id,
             &p.bob_phone.device_id,
@@ -189,7 +188,7 @@ async fn a_missing_slot_is_a_409_carrying_the_current_lists() {
     let no_bob = envelope(
         &p.conv,
         &p.alice,
-        &p.alice_laptop.device_id,
+        &p.alice_laptop,
         &[&p.alice_phone.device_id],
     );
     let resp = p.send(&no_bob).await;
@@ -198,11 +197,6 @@ async fn a_missing_slot_is_a_409_carrying_the_current_lists() {
     assert_eq!(body["error"], "devices_changed");
     let masters = body["masters"].as_object().unwrap();
     assert_eq!(masters.len(), 2, "the sender's and the recipient's lists");
-    let bob_master = p
-        .bob_phone
-        .record(&p.alice.master().unwrap(), 0)
-        .master_pubkey;
-    let _ = bob_master;
     let device_ids: Vec<&str> = masters
         .values()
         .flat_map(|l| l["devices"].as_array().unwrap())
@@ -215,7 +209,7 @@ async fn a_missing_slot_is_a_409_carrying_the_current_lists() {
     let no_sibling = envelope(
         &p.conv,
         &p.alice,
-        &p.alice_laptop.device_id,
+        &p.alice_laptop,
         &[&p.bob_phone.device_id],
     );
     p.send(&no_sibling)
@@ -241,7 +235,7 @@ async fn a_blocked_device_left_out_does_not_stop_the_send_to_the_others() {
     let env = envelope(
         &p.conv,
         &p.alice,
-        &p.alice_laptop.device_id,
+        &p.alice_laptop,
         &[&p.alice_phone.device_id, &p.bob_phone.device_id],
     );
     p.send_leaving_out(&env, &[&blocked.device_id])
@@ -276,7 +270,7 @@ async fn a_live_device_neither_slotted_nor_left_out_is_still_a_409() {
     let env = envelope(
         &p.conv,
         &p.alice,
-        &p.alice_laptop.device_id,
+        &p.alice_laptop,
         &[&p.alice_phone.device_id],
     );
     let resp = p.send_leaving_out(&env, &[&blocked.device_id]).await;
@@ -293,7 +287,7 @@ async fn a_bad_left_out_list_is_a_400() {
         envelope(
             &p.conv,
             &p.alice,
-            &p.alice_laptop.device_id,
+            &p.alice_laptop,
             &[&p.alice_phone.device_id, &p.bob_phone.device_id],
         )
     };
@@ -327,7 +321,7 @@ async fn a_malformed_or_forged_envelope_is_refused() {
         envelope(
             &p.conv,
             &p.alice,
-            &p.alice_laptop.device_id,
+            &p.alice_laptop,
             &[&p.alice_phone.device_id, &p.bob_phone.device_id],
         )
     };
@@ -363,14 +357,15 @@ async fn a_malformed_or_forged_envelope_is_refused() {
         .await
         .assert_status(StatusCode::BAD_REQUEST);
 
-    let stranger = Identity::generate();
+    let stranger = Owner::new();
+    let stranger_device = device(&stranger, "x");
     let mut as_alice = envelope(
         &p.conv,
         &stranger,
-        &p.alice_laptop.device_id,
+        &stranger_device,
         &[&p.alice_phone.device_id, &p.bob_phone.device_id],
     );
-    as_alice["sender_pubkey"] = json!(p.alice.public_key_hex());
+    as_alice["sender_pubkey"] = json!(p.alice.id);
     p.send(&as_alice)
         .await
         .assert_status(StatusCode::BAD_REQUEST);
@@ -391,50 +386,27 @@ async fn the_hub_advertises_dms_devices() {
 /// reading from it sees what a sibling sent. One hop: the copy is not copied.
 #[tokio::test]
 async fn the_accepting_hub_mirrors_a_message_to_the_senders_other_home_hubs() {
-    use crate::device_keys_flow::{cert, http_token, start_real_hub, T0};
+    use crate::device_keys_flow::{
+        http_device_token, http_token, join_and_designate, start_real_hub,
+    };
     let (hub_a, state_a, _ga) = start_real_hub("hub-a").await;
     let (hub_b, state_b, _gb) = start_real_hub("hub-b").await;
     let client = reqwest::Client::new();
 
-    let alice = Identity::generate();
-    let bob = Identity::generate();
-    let master = alice.master().unwrap();
+    let alice = Owner::new();
+    let bob = wavvon_identity::Identity::generate();
     let hubs = vec![hub_a.clone(), hub_b.clone()];
     for hub in [&hub_a, &hub_b] {
-        let token = http_token(hub, &alice).await;
-        client
-            .post(format!(
-                "{hub}/identity/{}/devices",
-                master.public_key_hex()
-            ))
-            .bearer_auth(&token)
-            .json(&cert(&master, &alice.public_key_hex(), "d"))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
-        let sb =
-            wavvon_identity::HomeHubList::signing_bytes(&master.public_key_hex(), &hubs, T0, 1);
-        client
-            .post(format!(
-                "{hub}/identity/{}/designation",
-                master.public_key_hex()
-            ))
-            .json(&wavvon_identity::HomeHubList {
-                master_pubkey: master.public_key_hex(),
-                hubs: hubs.clone(),
-                issued_at: T0,
-                sequence: 1,
-                signature: hex::encode(master.sign(&sb).to_bytes()),
-            })
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap();
+        join_and_designate(hub, &alice, &hubs).await;
     }
-    let alice_token = http_token(&hub_a, &alice).await;
+    let alice_laptop = device(&alice, "laptop");
+    let alice_token = http_device_token(
+        &hub_a,
+        &alice_laptop.signer,
+        &alice_laptop.cert,
+        &alice.records(),
+    )
+    .await;
     http_token(&hub_a, &bob).await;
     let conv: ConversationResponse = client
         .post(format!("{hub_a}/conversations"))
@@ -447,8 +419,7 @@ async fn the_accepting_hub_mirrors_a_message_to_the_senders_other_home_hubs() {
         .await
         .unwrap();
 
-    let device_id = generate_device_id();
-    let env = envelope(&conv.id, &alice, &device_id, &[&generate_device_id()]);
+    let env = envelope(&conv.id, &alice, &alice_laptop, &[&generate_device_id()]);
     let resp = client
         .post(format!("{hub_a}/conversations/{}/messages", conv.id))
         .bearer_auth(&alice_token)
@@ -468,7 +439,13 @@ async fn the_accepting_hub_mirrors_a_message_to_the_senders_other_home_hubs() {
     .unwrap();
     assert_eq!(queued, 1, "a mirror row for the sender's other home hub");
 
-    let alice_token_b = http_token(&hub_b, &alice).await;
+    let alice_token_b = http_device_token(
+        &hub_b,
+        &alice_laptop.signer,
+        &alice_laptop.cert,
+        &alice.records(),
+    )
+    .await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let rows = loop {
         wavvon_hub::dm_worker::tick(&state_a).await.unwrap();

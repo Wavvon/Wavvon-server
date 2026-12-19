@@ -18,9 +18,7 @@ use crate::routes::dm_models::*;
 use crate::state::{AppState, DmEvent};
 
 use super::devices::check_slot_coverage;
-use super::keys::{
-    bind_cert_master, check_envelope_shape, verify_envelope_sender, verify_tiered_signature,
-};
+use super::keys::{check_envelope_shape, verify_envelope_sender, verify_tiered_signature};
 use super::models::{
     ensure_user_stub, load_members, parse_dm_attachments, ConvMember, DmMessageRow,
 };
@@ -158,8 +156,7 @@ pub async fn send_dm(
         // A signer_cert verifies against the cert's subkey and returns its
         // master for the binding check; without one the signature is the
         // authenticated canonical identity's own.
-        let cert_master = verify_envelope_sender(env, &user.public_key)?;
-        bind_cert_master(cert_master, &user)?;
+        verify_envelope_sender(&state, env, &user.public_key, None).await?;
         check_slot_coverage(
             &state,
             env,
@@ -266,14 +263,16 @@ pub async fn send_dm(
             );
             // Tiered: a paired device holds its subkey and a cert, never the
             // canonical key the conversation knows it by.
-            let cert_master = verify_tiered_signature(
+            verify_tiered_signature(
+                &state,
                 &signing_bytes,
                 sig_hex,
                 req.plaintext_signer_cert.as_ref(),
                 &user.public_key,
                 "plaintext_signature",
-            )?;
-            bind_cert_master(cert_master, &user)?;
+                None,
+            )
+            .await?;
             Some(sig_hex.clone())
         } else {
             None
@@ -355,7 +354,9 @@ pub async fn send_dm(
             signature: req.plaintext_signature.clone(),
             created_at: now,
             encrypted_envelope: req.encrypted_envelope.clone(),
-            sender_hub_url: None,
+            // Where a receiving hub that holds no control chain for the sender
+            // can read it, to check the cert the message carries.
+            sender_hub_url: Some(state.public_url().await).filter(|u| !u.is_empty()),
             // Forward the cert-chained attribution proof (if any) so a
             // federated hub can verify a paired-device sender without a
             // session — see dm_models.rs::FederatedDmRequest::signer_cert.
@@ -680,22 +681,7 @@ pub async fn receive_federated_dm(
         // envelopes"). No signer_cert verifies against `req.sender`
         // directly — today's behavior, unchanged.
         check_envelope_shape(env, &req.conversation_id, &req.message_id)?;
-        let cert_master = verify_envelope_sender(env, &req.sender)?;
-        // Prefer the per-envelope cert; fall back to the top-level
-        // forwarded cert for a peer that only set that one.
-        let master_opt =
-            cert_master.or_else(|| req.signer_cert.as_ref().map(|c| c.master_pubkey.clone()));
-        if let Some(master) = master_opt {
-            let bound =
-                resolve_master_binding(&state, &req.sender, &master, req.sender_hub_url.as_deref())
-                    .await?;
-            if !bound {
-                return Err((
-                    StatusCode::UNAUTHORIZED,
-                    "signer_cert master is not bound to sender".to_string(),
-                ));
-            }
-        }
+        verify_envelope_sender(&state, env, &req.sender, req.sender_hub_url.as_deref()).await?;
 
         let ciphertext_json = serde_json::to_string(env)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Encode: {e}")))?;
@@ -748,25 +734,17 @@ pub async fn receive_federated_dm(
         );
         // Tiered like the encrypted envelopes: a paired device signs with its
         // subkey, and the forwarded cert must chain it to the sender.
-        let cert_master = verify_tiered_signature(
+        verify_tiered_signature(
+            &state,
             &signing_bytes,
             sig_hex,
             req.signer_cert.as_ref(),
             &req.sender,
             "sender",
+            req.sender_hub_url.as_deref(),
         )
+        .await
         .map_err(|(_, e)| (StatusCode::UNAUTHORIZED, e))?;
-        if let Some(master) = cert_master {
-            let bound =
-                resolve_master_binding(&state, &req.sender, &master, req.sender_hub_url.as_deref())
-                    .await?;
-            if !bound {
-                return Err((
-                    StatusCode::UNAUTHORIZED,
-                    "signer_cert master is not bound to sender".to_string(),
-                ));
-            }
-        }
 
         sqlx::query(
             "INSERT INTO dm_messages (id, conversation_id, sender, content, attachments, signature, created_at, is_encrypted, ciphertext_json)
@@ -843,14 +821,14 @@ pub async fn receive_federated_dm(
 /// A home hub list is signed by, and stored under, the **master** key — which
 /// is derived from the identity seed and is not the pubkey the roster knows
 /// anyone by. The hub learns the link from a device cert: at auth
-/// (`resolve_canonical_identity` writes `users.master_pubkey`) or when one is
+/// (`resolve_canonical_identity` writes `users.identity_id`) or when one is
 /// registered. An identity that has never presented a cert — a single device
 /// whose owner never named it — has no link here, and so no home hub list this
 /// hub can find. That is a limit of what the hub knows, not of the mirroring:
 /// it is the same condition under which a *sender's* hub declines to fan out.
 pub(crate) async fn master_of(state: &AppState, member: &str) -> Option<String> {
     let from_users: Option<String> =
-        sqlx::query_scalar("SELECT master_pubkey FROM users WHERE public_key = $1")
+        sqlx::query_scalar("SELECT identity_id FROM users WHERE public_key = $1")
             .bind(member)
             .fetch_optional(&state.db)
             .await
@@ -859,19 +837,13 @@ pub(crate) async fn master_of(state: &AppState, member: &str) -> Option<String> 
     if from_users.is_some() {
         return from_users;
     }
-    // A cert registered without an auth that carried it still names the master.
-    let from_certs: Option<String> =
-        sqlx::query_scalar("SELECT master_pubkey FROM subkey_certs WHERE subkey_pubkey = $1")
-            .bind(member)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
-    if from_certs.is_some() {
-        return from_certs;
-    }
-    // A stranger met through federation, proven by resolve_master_binding.
-    state.federated_masters.read().await.get(member).cloned()
+    // A cert registered without an auth that carried it still names the identity.
+    sqlx::query_scalar("SELECT identity_id FROM subkey_certs WHERE subkey_pubkey = $1")
+        .bind(member)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// The hubs a master designated, fetched from `hub_url` and verified against
@@ -882,14 +854,19 @@ pub(crate) async fn fetch_remote_designation(
     hub_url: &str,
     master: &str,
 ) -> Option<Vec<String>> {
-    let list = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        state.federation_client.get_designation(hub_url, master),
-    )
+    let (list, records) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let list = state
+            .federation_client
+            .get_designation(hub_url, master)
+            .await?;
+        let records = state.federation_client.get_control(hub_url, master).await?;
+        anyhow::Ok((list, records))
+    })
     .await
     .ok()?
     .ok()?;
-    (list.master_pubkey == master && list.verify().is_ok()).then_some(list.hubs)
+    let chain = wavvon_identity::verify_control_chain(master, &records).ok()?;
+    (list.identity_id == master && chain.verify_home_hub_list(&list).is_ok()).then_some(list.hubs)
 }
 
 /// Queue a copy of `message_id` to every other home hub of the **sender**:
@@ -901,7 +878,7 @@ async fn queue_sender_mirrors(state: &AppState, sender: &str, message_id: &str, 
         return;
     };
     let hubs_json: Option<String> =
-        sqlx::query_scalar("SELECT hubs_json FROM home_hub_designations WHERE master_pubkey = $1")
+        sqlx::query_scalar("SELECT hubs_json FROM home_hub_designations WHERE identity_id = $1")
             .bind(&master)
             .fetch_optional(&state.db)
             .await
@@ -956,7 +933,7 @@ async fn queue_home_hub_mirrors(state: &AppState, req: &FederatedDmRequest, now:
         };
 
         let hubs_json: Option<String> = sqlx::query_scalar(
-            "SELECT hubs_json FROM home_hub_designations WHERE master_pubkey = $1",
+            "SELECT hubs_json FROM home_hub_designations WHERE identity_id = $1",
         )
         .bind(&master)
         .fetch_optional(&state.db)
@@ -999,89 +976,6 @@ async fn queue_home_hub_mirrors(state: &AppState, req: &FederatedDmRequest, now:
     }
 }
 
-/// Resolve whether `master` (a `signer_cert.master_pubkey` carried on an
-/// incoming federated DM) is bound to `canonical` (`req.sender`) — i.e.
-/// that the master genuinely certified `canonical` as one of its own
-/// subkeys, not just the subkey that signed this particular envelope
-/// (docs/docs/decisions.md "Paired-device DMs attribute to canonical via
-/// cert-chained envelopes", binding tier (c)).
-///
-/// Tries the local `users` row first (covers senders this hub already
-/// knows about — including the origin hub, where `resolve_canonical_identity`
-/// populated it at auth time). Falls back to fetching the sender's device
-/// registry from `sender_hub_url` and checking for a self-cert
-/// (`subkey_pubkey == canonical`, signed by `master`), caching the result
-/// in memory so future messages from the same sender skip the round-trip.
-///
-/// That fallback is a cert fetched from a URL the request names and signed
-/// only by the master it vouches for, so it proves nothing a hostile peer
-/// could not mint. It is therefore never written to `users.master_pubkey`
-/// (sign-in would then seat that master as the member), and it is never
-/// consulted for a member of this hub: their binding comes from their own
-/// sign-in here or not at all.
-pub(super) async fn resolve_master_binding(
-    state: &AppState,
-    canonical: &str,
-    master: &str,
-    sender_hub_url: Option<&str>,
-) -> Result<bool, (StatusCode, String)> {
-    let local_master: Option<String> =
-        sqlx::query_scalar("SELECT master_pubkey FROM users WHERE public_key = $1")
-            .bind(canonical)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
-            .flatten();
-
-    if let Some(m) = local_master {
-        return Ok(m == master);
-    }
-    let is_member: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE public_key = $1 AND is_member)",
-    )
-    .bind(canonical)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    if is_member {
-        return Ok(false);
-    }
-    if let Some(m) = state.federated_masters.read().await.get(canonical) {
-        return Ok(m == master);
-    }
-
-    let Some(hub_url) = sender_hub_url else {
-        return Ok(false);
-    };
-
-    let Ok(resp) = state
-        .http_client
-        .get(format!("{hub_url}/identity/{master}/devices"))
-        .send()
-        .await
-    else {
-        return Ok(false);
-    };
-
-    let Ok(certs) = resp.json::<Vec<wavvon_identity::SubkeyCert>>().await else {
-        return Ok(false);
-    };
-
-    let proven = certs
-        .iter()
-        .any(|c| c.subkey_pubkey == canonical && c.master_pubkey == master && c.verify().is_ok());
-
-    if proven {
-        state
-            .federated_masters
-            .write()
-            .await
-            .insert(canonical.to_string(), master.to_string());
-    }
-
-    Ok(proven)
-}
-
 /// Where a member takes delivery: every hub on their home hub list when it can
 /// be found, else the hub recorded for them in the conversation. Empty for a
 /// member with neither, which is a local one.
@@ -1089,16 +983,16 @@ pub(super) async fn delivery_urls(
     state: &AppState,
     m: &ConvMember,
 ) -> Result<Vec<String>, (StatusCode, String)> {
-    // Step 1: look up master_pubkey for this member. Same resolver the
-    // mirror path uses — reading only `users.master_pubkey` here meant
+    // Step 1: look up identity_id for this member. Same resolver the
+    // mirror path uses — reading only `users.identity_id` here meant
     // a member whose cert was registered without a re-auth got mirrored
     // to but never fanned out to.
-    let master_pubkey: Option<String> = master_of(state, &m.public_key).await;
+    let identity_id: Option<String> = master_of(state, &m.public_key).await;
 
     // Step 2: if a master is known, try the designation table.
-    let designation_urls: Option<Vec<String>> = if let Some(ref mpk) = master_pubkey {
+    let designation_urls: Option<Vec<String>> = if let Some(ref mpk) = identity_id {
         let hubs_json: Option<String> = sqlx::query_scalar(
-            "SELECT hubs_json FROM home_hub_designations WHERE master_pubkey = $1",
+            "SELECT hubs_json FROM home_hub_designations WHERE identity_id = $1",
         )
         .bind(mpk)
         .fetch_optional(&state.db)
@@ -1112,7 +1006,7 @@ pub(super) async fn delivery_urls(
 
     // A remote member's designation is not stored here; their own hub
     // is the authority, so ask it (alliance-member-discovery.md §5).
-    let designation_urls = match (designation_urls, &master_pubkey, &m.hub_url) {
+    let designation_urls = match (designation_urls, &identity_id, &m.hub_url) {
         (None, Some(mpk), Some(url)) => fetch_remote_designation(state, url, mpk).await,
         (local, _, _) => local,
     };

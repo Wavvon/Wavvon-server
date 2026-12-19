@@ -1239,7 +1239,7 @@ async fn reader_of(
     match super::vouched_member(headers) {
         Some(member) if models::caller_is_peer(state, &user.public_key).await? => Ok(AuthUser {
             public_key: member,
-            master_pubkey: None,
+            identity_id: None,
             ..user
         }),
         _ => Ok(user),

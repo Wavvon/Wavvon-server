@@ -214,7 +214,7 @@ pub async fn mint_voice_grant(
             // re-authenticates the *master* through its own challenge, and a
             // grant naming a subkey would not match on a paired device.
             subject_pubkey: user
-                .master_pubkey
+                .identity_id
                 .clone()
                 .unwrap_or_else(|| user.public_key.clone()),
             origin_hub_pubkey: our_pubkey.clone(),

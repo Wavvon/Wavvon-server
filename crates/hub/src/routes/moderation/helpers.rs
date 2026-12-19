@@ -149,7 +149,7 @@ pub async fn is_federated_banned(
     public_key: &str,
 ) -> Result<bool, (StatusCode, String)> {
     let master_pk: Option<String> =
-        sqlx::query_scalar("SELECT master_pubkey FROM users WHERE public_key = $1")
+        sqlx::query_scalar("SELECT identity_id FROM users WHERE public_key = $1")
             .bind(public_key)
             .fetch_optional(db)
             .await
@@ -175,7 +175,7 @@ pub async fn close_sessions_of_federally_banned(state: &crate::state::AppState) 
     // decided by `is_federated_banned`, never re-spelled as SQL here.
     let candidates: Vec<String> = match sqlx::query_scalar(
         "SELECT public_key FROM users
-         WHERE COALESCE(master_pubkey, public_key) IN (
+         WHERE COALESCE(identity_id, public_key) IN (
              SELECT target_master_pubkey FROM federated_bans
              UNION SELECT target_pubkey FROM federated_ban_overrides
                    WHERE override_type = 'blacklist')",
@@ -258,7 +258,7 @@ pub async fn get_federation_banlist(
         .iter()
         .map(|(pubkey, reason, added_at)| {
             serde_json::json!({
-                "master_pubkey": pubkey,
+                "identity_id": pubkey,
                 "reason": reason,
                 "added_at": added_at,
             })

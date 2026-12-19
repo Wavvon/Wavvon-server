@@ -1,11 +1,13 @@
+mod control;
+mod controller;
 pub mod device;
 pub mod dm;
 pub mod ecies;
-mod master;
 mod pow;
 mod recovery;
 mod subkey;
 pub mod voice;
+mod webauthn;
 mod wire;
 
 use anyhow::{Context, Result};
@@ -56,25 +58,38 @@ pub fn restrict_secret(path: impl AsRef<Path>) {
     #[cfg(not(unix))]
     let _ = path;
 }
+pub use control::{
+    create_identity, fork_winner, longest_chain, verify_control_chain, ControlChain, ControlKind,
+    ControlPin, ControlRecord, ControllerCandidate, ForkOutcome, NewIdentity, PinVerdict,
+};
+pub use controller::ControllerKey;
 pub use device::{is_valid_device_id, DeviceIdlePolicy, DeviceKeyRecord, DeviceKeyRetirement};
-pub use master::MasterIdentity;
 pub use pow::{compute_security_level, leading_zero_bits, verify_security_level};
+pub use recovery::{
+    friend_commitment, phrase_proof_signing_bytes, Factor, FactorAttestation, FactorKind,
+    FactorProof, GuardianAcceptance, GuardianApproval, PolicyHub, RecoveryCancel, RecoveryEvidence,
+    RecoveryPhrase, RecoveryPolicy, RecoveryRequest, RecoveryVouch, MAX_OPEN_REQUESTS,
+    MIN_WAIT_SECONDS, REQUEST_EXPIRY_SECONDS,
+};
 pub use subkey::DeviceSubkey;
 pub use voice::{
     voice_key_unwrap, voice_key_wrap, voice_key_wrap_with_nonce, voice_packet_open,
     voice_packet_seal,
 };
+pub use webauthn::{
+    verify_webauthn_assertion, webauthn_challenge, PasskeyCredential, WebAuthnAssertion,
+    COSE_EDDSA, COSE_ES256, COSE_RS256,
+};
 pub use wire::{
     auth_challenge_signing_bytes, bound_auth_challenge_signing_bytes, dm_v3_signing_bytes,
     federated_plaintext_dm_signing_bytes, federated_plaintext_dm_v2_signing_bytes,
     history_sha256_hex, hub_rotation_signing_bytes, outgoing_webhook_signing_key,
-    recovery_attestation_signing_bytes, recovery_request_signing_bytes, verify_auth_challenge,
-    verify_bound_auth_challenge, voice_grant_signing_bytes, webhook_delivery_signing_bytes,
-    webhook_hmac_sha256, DmEnvelopeV3, DmSlot, HomeHubList, PairingClaim, PairingComplete,
-    PairingOffer, PairingStatus, PublicHubEntry, PublicHubProfile, RevocationEntry,
-    SignedPrefsBlob, SubkeyCert, AUTH_CHALLENGE_LEN, AUTH_CHALLENGE_SCHEME,
-    BOUND_AUTH_CHALLENGE_SCHEME, HEADER_HUB_PUBKEY, HEADER_SIGNATURE_V1, HEADER_TIMESTAMP,
-    HEADER_WEBHOOK_ID,
+    signed_record_hash, verify_auth_challenge, verify_bound_auth_challenge,
+    voice_grant_signing_bytes, webhook_delivery_signing_bytes, webhook_hmac_sha256, DmEnvelopeV3,
+    DmSlot, HomeHubList, PairingClaim, PairingComplete, PairingOffer, PairingStatus,
+    PublicHubEntry, PublicHubProfile, RevocationEntry, SignedPrefsBlob, SubkeyCert,
+    AUTH_CHALLENGE_LEN, AUTH_CHALLENGE_SCHEME, BOUND_AUTH_CHALLENGE_SCHEME, HEADER_HUB_PUBKEY,
+    HEADER_SIGNATURE_V1, HEADER_TIMESTAMP, HEADER_WEBHOOK_ID,
 };
 
 pub struct Identity {
@@ -185,21 +200,6 @@ impl Identity {
         self.security_nonce = nonce;
         self.security_level = level;
         level
-    }
-
-    /// Derive the master keypair from this identity's secret bytes.
-    /// Phase-1 helper toward multi-device pairing — the secret bytes
-    /// double as BIP39 entropy and as the seed input to HKDF.
-    pub fn master(&self) -> Result<MasterIdentity> {
-        let entropy = Zeroizing::new(self.signing_key.to_bytes());
-        MasterIdentity::derive_from_entropy(&entropy)
-    }
-
-    /// Wrap this identity as subkey 0 with a user-facing label.
-    /// Non-upgraded hubs see the same pubkey they always saw.
-    pub fn as_subkey_zero(&self, label: String) -> DeviceSubkey {
-        let entropy = Zeroizing::new(self.signing_key.to_bytes());
-        DeviceSubkey::subkey_zero_from_entropy(&entropy, label)
     }
 }
 
@@ -315,73 +315,11 @@ mod tests {
     }
 
     #[test]
-    fn recovery_phrase_roundtrip() {
-        let identity = Identity::generate();
-        let phrase = identity.recovery_phrase();
-        let words: Vec<&str> = phrase.split_whitespace().collect();
-        assert_eq!(words.len(), 24);
-
-        let restored = Identity::from_recovery_phrase(&phrase).unwrap();
-        assert_eq!(identity.public_key_hex(), restored.public_key_hex());
-    }
-
-    #[test]
-    fn recovery_phrase_rejects_invalid() {
-        let result = Identity::from_recovery_phrase("not a valid recovery phrase");
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn proof_of_work_rejects_fake_nonce() {
         let identity = Identity::generate();
         // Fake nonce should not verify at level 20
         let valid = verify_security_level(&identity.public_key_hex(), 12345, 20);
         assert!(!valid);
-    }
-
-    #[test]
-    fn master_derivation_is_deterministic() {
-        let identity = Identity::generate();
-        let m1 = identity.master().unwrap();
-        let m2 = identity.master().unwrap();
-        assert_eq!(m1.public_key_hex(), m2.public_key_hex());
-    }
-
-    #[test]
-    fn master_pubkey_distinct_from_subkey_zero() {
-        let identity = Identity::generate();
-        let master = identity.master().unwrap();
-        assert_ne!(master.public_key_hex(), identity.public_key_hex());
-    }
-
-    #[test]
-    fn subkey_zero_preserves_existing_pubkey() {
-        let identity = Identity::generate();
-        let subkey = identity.as_subkey_zero("test-device".to_string());
-        assert_eq!(subkey.public_key_hex(), identity.public_key_hex());
-    }
-
-    #[test]
-    fn master_from_phrase_matches_master_from_identity() {
-        let identity = Identity::generate();
-        let phrase = identity.recovery_phrase();
-        let m_from_phrase = MasterIdentity::derive_from_phrase(&phrase).unwrap();
-        let m_from_identity = identity.master().unwrap();
-        assert_eq!(
-            m_from_phrase.public_key_hex(),
-            m_from_identity.public_key_hex()
-        );
-    }
-
-    #[test]
-    fn master_sign_and_verify() {
-        let identity = Identity::generate();
-        let master = identity.master().unwrap();
-        let message = b"phase 1 wiring";
-        let signature = master.sign(message);
-
-        let result = verify_signature(&master.public_key_hex(), message, &signature.to_bytes());
-        assert!(result.is_ok());
     }
 
     #[test]
@@ -403,118 +341,5 @@ mod tests {
         let sig_a = original.sign(msg).to_bytes();
         let sig_b = restored.sign(msg).to_bytes();
         assert_eq!(sig_a, sig_b);
-    }
-
-    #[test]
-    fn home_hub_list_sign_and_verify_roundtrip() {
-        let identity = Identity::generate();
-        let master = identity.master().unwrap();
-        let master_pubkey = master.public_key_hex();
-        let hubs = vec![
-            "https://a.example".to_string(),
-            "https://b.example".to_string(),
-        ];
-        let issued_at = 1_700_000_000;
-        let sequence = 1;
-
-        let bytes = HomeHubList::signing_bytes(&master_pubkey, &hubs, issued_at, sequence);
-        let signature = hex::encode(master.sign(&bytes).to_bytes());
-
-        let entry = HomeHubList {
-            master_pubkey,
-            hubs,
-            issued_at,
-            sequence,
-            signature,
-        };
-        assert!(entry.verify().is_ok());
-    }
-
-    #[test]
-    fn home_hub_list_rejects_tampered_payload() {
-        let identity = Identity::generate();
-        let master = identity.master().unwrap();
-        let master_pubkey = master.public_key_hex();
-        let hubs = vec!["https://a.example".to_string()];
-
-        let bytes = HomeHubList::signing_bytes(&master_pubkey, &hubs, 1, 1);
-        let signature = hex::encode(master.sign(&bytes).to_bytes());
-
-        let mut entry = HomeHubList {
-            master_pubkey,
-            hubs,
-            issued_at: 1,
-            sequence: 1,
-            signature,
-        };
-        entry.hubs.push("https://attacker.example".to_string());
-        assert!(entry.verify().is_err());
-    }
-
-    #[test]
-    fn subkey_cert_sign_and_verify_roundtrip() {
-        let identity = Identity::generate();
-        let master = identity.master().unwrap();
-        let master_pubkey = master.public_key_hex();
-        let subkey = DeviceSubkey::generate("phone".to_string());
-        let subkey_pubkey = subkey.public_key_hex();
-
-        let bytes = SubkeyCert::signing_bytes(
-            &master_pubkey,
-            &subkey_pubkey,
-            "phone",
-            1_700_000_000,
-            None,
-            &[],
-        );
-        let signature = hex::encode(master.sign(&bytes).to_bytes());
-
-        let cert = SubkeyCert {
-            master_pubkey,
-            subkey_pubkey,
-            device_label: "phone".to_string(),
-            issued_at: 1_700_000_000,
-            not_after: None,
-            fallback_hubs: vec![],
-            signature,
-        };
-        assert!(cert.verify().is_ok());
-    }
-
-    #[test]
-    fn revocation_entry_sign_and_verify_roundtrip() {
-        let identity = Identity::generate();
-        let master = identity.master().unwrap();
-        let master_pubkey = master.public_key_hex();
-        let revoked_subkey = DeviceSubkey::generate("compromised".to_string()).public_key_hex();
-
-        let bytes = RevocationEntry::signing_bytes(&master_pubkey, &revoked_subkey, 1_700_000_500);
-        let signature = hex::encode(master.sign(&bytes).to_bytes());
-
-        let entry = RevocationEntry {
-            master_pubkey,
-            subkey_pubkey: revoked_subkey,
-            revoked_at: 1_700_000_500,
-            signature,
-        };
-        assert!(entry.verify().is_ok());
-    }
-
-    #[test]
-    fn signed_prefs_blob_sign_and_verify_roundtrip() {
-        let identity = Identity::generate();
-        let master = identity.master().unwrap();
-        let master_pubkey = master.public_key_hex();
-        let ciphertext = b"opaque ciphertext bytes";
-        let bytes = SignedPrefsBlob::signing_bytes(&master_pubkey, 7, ciphertext);
-        let signature = hex::encode(master.sign(&bytes).to_bytes());
-
-        let blob = SignedPrefsBlob {
-            master_pubkey,
-            blob_version: 7,
-            ciphertext_hex: hex::encode(ciphertext),
-            signature,
-        };
-        assert!(blob.verify().is_ok());
     }
 }

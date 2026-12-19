@@ -51,7 +51,6 @@ pub mod posts;
 pub mod preview;
 pub mod profile;
 pub mod push;
-pub mod recovery;
 pub mod reports;
 pub mod role_categories;
 pub mod role_models;
