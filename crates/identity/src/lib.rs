@@ -116,6 +116,16 @@ impl Identity {
         }
     }
 
+    /// Rebuilds an identity from its 32-byte secret key, the inverse of
+    /// `secret_key_hex`. The security fields start at zero, as in `generate`.
+    pub fn from_secret_key_bytes(secret: &[u8; 32]) -> Self {
+        Self {
+            signing_key: SigningKey::from_bytes(secret),
+            security_nonce: 0,
+            security_level: 0,
+        }
+    }
+
     pub fn public_key_hex(&self) -> String {
         let verifying_key: VerifyingKey = self.signing_key.verifying_key();
         hex::encode(verifying_key.as_bytes())
@@ -268,6 +278,17 @@ mod tests {
 
         let result = verify_signature(&pub_key_hex, message, &signature.to_bytes());
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn from_secret_key_bytes_restores_the_same_key() {
+        let identity = Identity::generate();
+        let secret: [u8; 32] = hex::decode(identity.secret_key_hex().as_str())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let restored = Identity::from_secret_key_bytes(&secret);
+        assert_eq!(restored.public_key_hex(), identity.public_key_hex());
     }
 
     #[test]
