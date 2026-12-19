@@ -288,6 +288,47 @@ pub async fn verify_voice_record(
     Ok(())
 }
 
+/// Forgets stored idle policies the head no longer keeps alive (signed in an
+/// older era and not carried by the transfer; a recovery carries none). The
+/// device falls back to "no limit" until the new controller signs a fresh
+/// policy, and that policy is not held back by the dead one's sequence.
+pub async fn purge_dead_policies(db: &sqlx::PgPool, identity_id: &str) -> Result<(), String> {
+    let chain = match crate::identity_chain::load_chain(db, identity_id)
+        .await
+        .map_err(|(_, m)| m)?
+    {
+        Some(c) => c,
+        None => return Ok(()),
+    };
+    let rows = sqlx::query(
+        "SELECT device_id, idle_policy_json FROM device_keys
+          WHERE identity_id = $1 AND idle_policy_json IS NOT NULL",
+    )
+    .bind(identity_id)
+    .fetch_all(db)
+    .await
+    .map_err(|e| e.to_string())?;
+    for row in rows {
+        let json: String = row.get("idle_policy_json");
+        let alive = serde_json::from_str::<DeviceIdlePolicy>(&json)
+            .ok()
+            .is_some_and(|p| p.verify(&chain).is_ok());
+        if !alive {
+            sqlx::query(
+                "UPDATE device_keys
+                    SET max_idle_days = 0, idle_sequence = 0, idle_policy_json = NULL
+                  WHERE identity_id = $1 AND device_id = $2",
+            )
+            .bind(identity_id)
+            .bind(row.get::<String, _>("device_id"))
+            .execute(db)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 /// Stores an idle policy when its sequence beats the stored one. Only the
 /// controller sets one (identity-control.md: only the master sets idle limits).
 pub async fn accept_policy(
@@ -301,6 +342,9 @@ pub async fn accept_policy(
     policy
         .verify(&chain)
         .map_err(|e| bad(format!("Bad idle policy: {e}")))?;
+    purge_dead_policies(&state.db, &policy.identity_id)
+        .await
+        .map_err(db_err)?;
 
     let json =
         serde_json::to_string(policy).map_err(|e| db_err(format!("serialize policy: {e}")))?;
@@ -544,6 +588,9 @@ pub async fn local_list(
     master: &str,
     with_last_seen: bool,
 ) -> Result<DeviceKeysResponse, (StatusCode, String)> {
+    purge_dead_policies(&state.db, master)
+        .await
+        .map_err(db_err)?;
     let rows = sqlx::query(
         "SELECT d.record_json, d.idle_policy_json, d.last_seen_at, d.detached_at,
                 (r.device_id IS NOT NULL) AS retired,

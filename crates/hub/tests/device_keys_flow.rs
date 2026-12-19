@@ -396,6 +396,55 @@ async fn the_idle_policy_is_the_controllers_and_the_highest_sequence_wins() {
         .assert_status(StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn a_policy_from_before_a_transfer_is_dropped_and_can_be_replaced() {
+    let server = common::setup().await;
+    let (owner, _) = join_and_link(&server).await;
+    let laptop = device(&owner, "laptop");
+    put(
+        &server,
+        &owner,
+        &laptop.record(&owner, T0),
+        Some(&laptop.policy(&owner, 7, 1)),
+    )
+    .await
+    .assert_status_ok();
+
+    let moved = owner.transfer();
+    server
+        .post(&format!("/identity/{}/control", owner.id))
+        .json(&moved.records())
+        .await
+        .assert_status_ok();
+
+    // The era-0 policy is not carried, so it is neither served nor applied.
+    let after = list(&server, &owner, None).await;
+    assert!(after.devices[0].idle_policy.is_none());
+    let state = server.state();
+    set_last_seen(state, &laptop.device_id, 1).await;
+    wavvon_hub::device_keys_worker::detach_idle(state).await;
+    assert!(list(&server, &owner, None).await.detached.is_empty());
+
+    // The new controller's policy at the same sequence number is accepted.
+    let url = format!(
+        "/identity/{}/device-keys/{}/idle-policy",
+        owner.id, laptop.device_id
+    );
+    server
+        .put(&url)
+        .json(&laptop.policy(&moved, 30, 1))
+        .await
+        .assert_status_ok();
+    assert_eq!(
+        list(&server, &owner, None).await.devices[0]
+            .idle_policy
+            .as_ref()
+            .unwrap()
+            .max_idle_days,
+        30
+    );
+}
+
 async fn set_last_seen(state: &AppState, device_id: &str, at: i64) {
     sqlx::query("UPDATE device_keys SET last_seen_at = $2 WHERE device_id = $1")
         .bind(device_id)
