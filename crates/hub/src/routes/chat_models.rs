@@ -1293,6 +1293,10 @@ pub struct VoiceRosterEntry {
     pub public_key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_record: Option<wavvon_identity::DeviceKeyRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_chain: Option<Vec<wavvon_identity::ControlRecord>>,
 }
 
 // ---------------------------------------------------------------------------

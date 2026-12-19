@@ -417,6 +417,8 @@ pub async fn get_voice_roster(state: &AppState, channel_id: &str) -> Vec<VoiceRo
 
     let keys: Vec<String> = ch_map.keys().cloned().collect();
     let invisible = crate::routes::users::invisible_subset(&state.db, &keys).await;
+    let records = state.voice_device_records.read().await.clone();
+    let chains = state.voice_device_chains.read().await.clone();
 
     let mut result = Vec::new();
     for (pk, sid) in ch_map {
@@ -432,6 +434,8 @@ pub async fn get_voice_roster(state: &AppState, channel_id: &str) -> Vec<VoiceRo
                 .flatten();
         result.push(VoiceRosterEntry {
             sender_id: sid,
+            device_record: records.get(&pk).cloned(),
+            device_chain: chains.get(&pk).cloned(),
             public_key: pk,
             display_name,
         });
