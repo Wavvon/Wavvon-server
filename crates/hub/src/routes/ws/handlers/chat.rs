@@ -167,6 +167,12 @@ pub(in crate::routes::ws) async fn handle_set_status(
                                 .await
                                 .get(&cs.public_key)
                                 .cloned(),
+                            device_chain: state
+                                .voice_device_chains
+                                .read()
+                                .await
+                                .get(&cs.public_key)
+                                .cloned(),
                         },
                     },
                 ));

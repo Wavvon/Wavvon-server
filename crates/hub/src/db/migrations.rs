@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 53;
+pub const SCHEMA_VERSION: i32 = 54;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1129,6 +1129,82 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                 .execute(&mut *conn)
                 .await?;
         }
+        54 => {
+            // Identity control (identity-control.md): the identity is a stable
+            // id, not a key derived from a phrase, and a signed control chain
+            // says who acts for it. No identity carries over (identity-control-
+            // rollout.md §1): rows written under the phrase-derived master are
+            // meaningless now, so they go, and so do the per-hub recovery
+            // contacts the guardians replace. Until 1.0 a step may be destructive.
+            // A database that already went through this step (a test rewinds
+            // `schema_version` and runs the steps again) has no old column to
+            // rename, and nothing left to clear.
+            for (table, column) in [
+                ("home_hub_designations", "master_pubkey"),
+                ("subkey_certs", "master_pubkey"),
+                ("subkey_revocations", "master_pubkey"),
+                ("prefs_blobs", "master_pubkey"),
+                ("pairing_offers", "master_pubkey"),
+                ("device_keys", "master_pubkey"),
+                ("device_retirements", "master_pubkey"),
+                ("users", "master_pubkey"),
+            ] {
+                let present: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                      WHERE table_schema = current_schema()
+                        AND table_name = $1 AND column_name = $2)",
+                )
+                .bind(table)
+                .bind(column)
+                .fetch_one(&mut *conn)
+                .await?;
+                if !present {
+                    continue;
+                }
+                if table != "users" {
+                    sqlx::query(&format!("DELETE FROM {table}"))
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} RENAME COLUMN {column} TO identity_id"
+                ))
+                .execute(&mut *conn)
+                .await?;
+            }
+            for ddl in [
+                "ALTER TABLE home_hub_designations ADD COLUMN IF NOT EXISTS control_seq BIGINT NOT NULL DEFAULT 0",
+                "ALTER TABLE subkey_certs ADD COLUMN IF NOT EXISTS control_seq BIGINT NOT NULL DEFAULT 0",
+                "ALTER TABLE subkey_revocations ADD COLUMN IF NOT EXISTS control_seq BIGINT NOT NULL DEFAULT 0",
+                "ALTER TABLE prefs_blobs ADD COLUMN IF NOT EXISTS signer_pubkey TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE prefs_blobs ADD COLUMN IF NOT EXISTS signer_cert_json TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE pairing_offers ADD COLUMN IF NOT EXISTS control_seq BIGINT NOT NULL DEFAULT 0",
+                "ALTER TABLE pairing_offers ADD COLUMN IF NOT EXISTS head_hash TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE device_retirements ADD COLUMN IF NOT EXISTS control_seq BIGINT NOT NULL DEFAULT 0",
+                "CREATE TABLE IF NOT EXISTS identity_control (
+                    identity_id TEXT NOT NULL,
+                    sequence    BIGINT NOT NULL,
+                    kind        TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    record_hash TEXT NOT NULL,
+                    received_at BIGINT NOT NULL,
+                    PRIMARY KEY (identity_id, sequence)
+                )",
+                "CREATE TABLE IF NOT EXISTS controller_candidates (
+                    identity_id      TEXT NOT NULL,
+                    candidate_pubkey TEXT NOT NULL,
+                    candidate_json   TEXT NOT NULL,
+                    expires_at       BIGINT NOT NULL,
+                    PRIMARY KEY (identity_id, candidate_pubkey)
+                )",
+                "DROP TABLE IF EXISTS rotation_attestations",
+                "DROP TABLE IF EXISTS key_rotation_requests",
+                "DROP TABLE IF EXISTS recovery_contacts",
+                "DROP TABLE IF EXISTS recovery_settings",
+            ] {
+                sqlx::query(ddl).execute(&mut *conn).await?;
+            }
+        }
         _ => unreachable!("no schema step {version}"),
     }
     Ok(())
@@ -1311,10 +1387,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
     )
     .execute(pool)
     .await?;
-
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_users_master_pubkey ON users(master_pubkey)")
-        .execute(pool)
-        .await?;
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS sessions (
@@ -2390,56 +2462,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
             pubkey       TEXT PRIMARY KEY,
             profile_json TEXT NOT NULL,
             updated_at   BIGINT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS recovery_settings (
-            owner_pubkey TEXT PRIMARY KEY,
-            threshold    BIGINT NOT NULL DEFAULT 1,
-            created_at   BIGINT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS recovery_contacts (
-            owner_pubkey   TEXT NOT NULL,
-            contact_pubkey TEXT NOT NULL,
-            created_at     BIGINT NOT NULL,
-            PRIMARY KEY (owner_pubkey, contact_pubkey)
-        )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS key_rotation_requests (
-            id         TEXT PRIMARY KEY,
-            old_pubkey TEXT NOT NULL,
-            new_pubkey TEXT NOT NULL,
-            reason     TEXT,
-            status     TEXT NOT NULL DEFAULT 'pending',
-            created_at BIGINT NOT NULL,
-            decided_at BIGINT,
-            decided_by TEXT,
-            nonce              TEXT -- binds a contact attestation to one request
-        )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS rotation_attestations (
-            id              TEXT PRIMARY KEY,
-            request_id      TEXT NOT NULL,
-            attester_pubkey TEXT NOT NULL,
-            signature       TEXT NOT NULL,
-            attested_at     BIGINT NOT NULL,
-            UNIQUE (request_id, attester_pubkey)
         )",
     )
     .execute(pool)

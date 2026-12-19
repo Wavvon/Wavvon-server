@@ -99,7 +99,6 @@ mod preview_flow;
 mod proximity_voice_flow;
 mod push_flow;
 mod rate_limit_flow;
-mod recovery_flow;
 mod role_categories_flow;
 mod role_mentions_flow;
 mod role_order_flow;

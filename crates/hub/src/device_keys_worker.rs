@@ -40,7 +40,7 @@ pub async fn tick(state: &AppState) {
 
 async fn replicate(state: &AppState) {
     let masters: Vec<(String, String)> =
-        match sqlx::query_as("SELECT master_pubkey, hubs_json FROM home_hub_designations")
+        match sqlx::query_as("SELECT identity_id, hubs_json FROM home_hub_designations")
             .fetch_all(&state.db)
             .await
         {
@@ -71,6 +71,13 @@ async fn replicate(state: &AppState) {
 
 async fn pull_from(state: &AppState, master: &str, hub: &str) {
     if let Some(theirs) = fetch_device_keys(state, hub, master).await {
+        if !theirs.control.is_empty() {
+            if let Ok(chain) =
+                crate::identity_chain::assemble(&state.db, master, theirs.control.clone()).await
+            {
+                let _ = crate::identity_chain::accept_chain(&state.db, &chain).await;
+            }
+        }
         for ret in &theirs.retirements {
             let _ = accept_retirement(state, ret).await;
         }
@@ -80,7 +87,7 @@ async fn pull_from(state: &AppState, master: &str, hub: &str) {
         // A newer policy for a device this hub already holds.
         for d in &theirs.devices {
             if let Some(p) = &d.idle_policy {
-                let _ = accept_policy(state, p, Some(&d.record)).await;
+                let _ = accept_policy(state, p).await;
             }
         }
     }
@@ -115,7 +122,7 @@ async fn merge_last_seen(state: &AppState, master: &str, hub: &str) {
         let at = (s.last_seen_at as i64).min(now);
         let _ = sqlx::query(
             "UPDATE device_keys SET last_seen_at = GREATEST(last_seen_at, $3)
-              WHERE master_pubkey = $1 AND device_id = $2",
+              WHERE identity_id = $1 AND device_id = $2",
         )
         .bind(master)
         .bind(&s.device_id)
@@ -134,9 +141,9 @@ pub async fn detach_idle(state: &AppState) {
           WHERE d.detached_at IS NULL AND d.max_idle_days > 0
             AND d.last_seen_at < $1 - d.max_idle_days::BIGINT * 86400
             AND NOT EXISTS (SELECT 1 FROM device_retirements r
-                             WHERE r.master_pubkey = d.master_pubkey
+                             WHERE r.identity_id = d.identity_id
                                AND r.device_id = d.device_id)
-        RETURNING d.master_pubkey, d.signer_pubkey",
+        RETURNING d.identity_id, d.signer_pubkey",
     )
     .bind(now)
     .fetch_all(&state.db)
@@ -151,7 +158,7 @@ pub async fn detach_idle(state: &AppState) {
 
     let mut masters: Vec<String> = Vec::new();
     for row in due {
-        let master: String = row.get("master_pubkey");
+        let master: String = row.get("identity_id");
         let signer: String = row.get("signer_pubkey");
         if crate::auth::handlers::is_detached_paired_device(&state.db, &master, &signer).await {
             // Its open sessions go too; a new sign-in is refused at auth.

@@ -44,7 +44,7 @@ async fn member(
         .assert_status_success();
     if designated {
         let master = format!("master-{name}");
-        sqlx::query("UPDATE users SET master_pubkey = $1 WHERE public_key = $2")
+        sqlx::query("UPDATE users SET identity_id = $1 WHERE public_key = $2")
             .bind(&master)
             .bind(id.public_key_hex())
             .execute(&h.state().db)
@@ -52,7 +52,7 @@ async fn member(
             .unwrap();
         sqlx::query(
             "INSERT INTO home_hub_designations
-             (master_pubkey, hubs_json, issued_at, sequence, signature, updated_at)
+             (identity_id, hubs_json, issued_at, sequence, signature, updated_at)
              VALUES ($1, '[]', 0, 1, 'sig', 0)",
         )
         .bind(&master)
@@ -113,7 +113,7 @@ async fn an_ally_sees_only_opted_in_reachable_members() {
     let people: serde_json::Value = resp.json();
     assert_eq!(people.as_array().unwrap().len(), 1, "got {people}");
     assert_eq!(people[0]["public_key"], alice.public_key_hex());
-    assert_eq!(people[0]["master_pubkey"], "master-Alice");
+    assert_eq!(people[0]["identity_id"], "master-Alice");
     assert_eq!(people[0]["display_name"], "Alice");
     // Nothing beyond the four fields leaves the hub.
     assert_eq!(people[0].as_object().unwrap().len(), 4);

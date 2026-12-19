@@ -38,8 +38,18 @@ pub async fn post_offer(
     State(state): State<Arc<AppState>>,
     Json(offer): Json<PairingOffer>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    let chain = crate::identity_chain::require_chain(&state.db, &offer.identity_id).await?;
+    let head_hash = chain
+        .head_hash()
+        .map_err(|e| db_err(format!("head hash: {e}")))?;
+    if offer.control_seq != chain.sequence() || offer.head_hash != head_hash {
+        return Err((
+            StatusCode::CONFLICT,
+            "The offer was made against another control head".to_string(),
+        ));
+    }
     offer
-        .verify()
+        .verify_signature(chain.head_controller())
         .map_err(|e| bad(format!("Bad signature: {e}")))?;
 
     if offer.expires_at <= offer.issued_at {
@@ -63,19 +73,21 @@ pub async fn post_offer(
 
     sqlx::query(
         "INSERT INTO pairing_offers
-            (pairing_token, master_pubkey, home_hubs_json, issued_at, expires_at,
-             offer_signature, state, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8)
+            (pairing_token, identity_id, home_hubs_json, issued_at, expires_at,
+             offer_signature, state, created_at, updated_at, control_seq, head_hash)
+         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10)
          ON CONFLICT(pairing_token) DO NOTHING",
     )
     .bind(&offer.pairing_token)
-    .bind(&offer.master_pubkey)
+    .bind(&offer.identity_id)
     .bind(&home_hubs_json)
     .bind(offer.issued_at as i64)
     .bind(offer.expires_at as i64)
     .bind(&offer.signature)
     .bind(unix_timestamp())
     .bind(unix_timestamp())
+    .bind(offer.control_seq as i64)
+    .bind(&offer.head_hash)
     .execute(&state.db)
     .await
     .map_err(db_err)?;
@@ -138,15 +150,15 @@ pub async fn post_complete(
     State(state): State<Arc<AppState>>,
     Json(complete): Json<PairingComplete>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    complete
-        .cert
-        .verify()
-        .map_err(|e| bad(format!("Bad cert signature: {e}")))?;
+    let chain = crate::identity_chain::require_chain(&state.db, &complete.cert.identity_id).await?;
+    chain
+        .verify_cert(&complete.cert)
+        .map_err(|e| bad(format!("Bad cert: {e}")))?;
 
     prune_expired(&state.db).await;
 
     let row = sqlx::query(
-        "SELECT state, master_pubkey, subkey_pubkey, expires_at
+        "SELECT state, identity_id, subkey_pubkey, expires_at
          FROM pairing_offers WHERE pairing_token = $1",
     )
     .bind(&complete.pairing_token)
@@ -159,7 +171,7 @@ pub async fn post_complete(
     ))?;
 
     let current_state: String = row.get("state");
-    let offer_master: String = row.get("master_pubkey");
+    let offer_master: String = row.get("identity_id");
     let claimed_subkey: Option<String> = row.get("subkey_pubkey");
     let expires_at: i64 = row.get("expires_at");
 
@@ -173,8 +185,8 @@ pub async fn post_complete(
         ));
     }
 
-    if complete.cert.master_pubkey != offer_master {
-        return Err(bad("cert master_pubkey doesn't match offer"));
+    if complete.cert.identity_id != offer_master {
+        return Err(bad("cert identity_id doesn't match offer"));
     }
     if Some(&complete.cert.subkey_pubkey) != claimed_subkey.as_ref() {
         return Err(bad("cert subkey_pubkey doesn't match claim"));
@@ -189,17 +201,18 @@ pub async fn post_complete(
 
     sqlx::query(
         "INSERT INTO subkey_certs
-            (master_pubkey, subkey_pubkey, device_label, issued_at,
-             not_after, fallback_hubs_json, signature, registered_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         ON CONFLICT(master_pubkey, subkey_pubkey) DO UPDATE SET
+            (identity_id, subkey_pubkey, device_label, issued_at,
+             not_after, fallback_hubs_json, signature, registered_at, control_seq)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT(identity_id, subkey_pubkey) DO UPDATE SET
+            control_seq = excluded.control_seq,
             device_label = excluded.device_label,
             issued_at = excluded.issued_at,
             not_after = excluded.not_after,
             fallback_hubs_json = excluded.fallback_hubs_json,
             signature = excluded.signature",
     )
-    .bind(&complete.cert.master_pubkey)
+    .bind(&complete.cert.identity_id)
     .bind(&complete.cert.subkey_pubkey)
     .bind(&complete.cert.device_label)
     .bind(complete.cert.issued_at as i64)
@@ -207,6 +220,7 @@ pub async fn post_complete(
     .bind(&fallback_json)
     .bind(&complete.cert.signature)
     .bind(unix_timestamp())
+    .bind(complete.cert.control_seq as i64)
     .execute(&mut *tx)
     .await
     .map_err(db_err)?;

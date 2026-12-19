@@ -210,6 +210,7 @@ async fn peers_admitted_as_members_are_demoted_once_and_people_are_spared() {
         "INSERT INTO user_roles (user_public_key, role_id, assigned_at) VALUES ('hub-owner', 'builtin-owner', 1)",
         "INSERT INTO sessions (token, public_key, created_at, scope) VALUES ('t1', 'hub-only', 1, 'member')",
         "DELETE FROM hub_settings WHERE key = 'peer_membership_cleanup_v1'",
+        "ALTER TABLE users RENAME COLUMN identity_id TO master_pubkey",
     ] {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
@@ -282,6 +283,25 @@ async fn a_step_does_not_rerun_on_restart() {
 async fn a_database_without_the_marker_runs_every_step() {
     let (pool, _guard) = common::create_test_db().await;
 
+    // The shape of a database that predates the marker: the personal-axis
+    // tables still key by `master_pubkey`, which step 54 renames.
+    for table in [
+        "users",
+        "home_hub_designations",
+        "subkey_certs",
+        "subkey_revocations",
+        "prefs_blobs",
+        "pairing_offers",
+        "device_keys",
+        "device_retirements",
+    ] {
+        sqlx::query(&format!(
+            "ALTER TABLE {table} RENAME COLUMN identity_id TO master_pubkey"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
     for sql in [
         "DROP TABLE schema_version",
         "INSERT INTO users (public_key, first_seen_at) VALUES ('owner', 1)",

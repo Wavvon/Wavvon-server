@@ -1352,7 +1352,7 @@ async fn verify_raw(
     server: &TestServer,
     identity: &Identity,
     invite_code: Option<&str>,
-    subkey_cert: Option<serde_json::Value>,
+    subkey_cert: Option<(serde_json::Value, serde_json::Value)>,
 ) -> wavvon_test_server::TestResponse {
     let pub_key = identity.public_key_hex();
     let resp = server
@@ -1373,8 +1373,9 @@ async fn verify_raw(
     if let Some(code) = invite_code {
         body["invite_code"] = json!(code);
     }
-    if let Some(cert) = subkey_cert {
+    if let Some((cert, chain)) = subkey_cert {
         body["subkey_cert"] = cert;
+        body["control_chain"] = chain;
     }
     server.post("/auth/verify").json(&body).await
 }
@@ -1516,38 +1517,22 @@ async fn bound_invite_admits_a_paired_device_by_the_master_it_names() {
     // One identity, two keys: the master a listing would name, and the device
     // key that actually signs the challenge.
     let device = Identity::generate();
-    let master = device.master().unwrap();
-    let master_pubkey = master.public_key_hex();
+    let master = common::Owner::new();
+    let identity_id = master.id.clone();
     let subkey_pubkey = device.public_key_hex();
-    assert_ne!(master_pubkey, subkey_pubkey);
+    assert_ne!(identity_id, subkey_pubkey);
 
     let invite = mint_invite(
         &server,
         &owner_token,
-        json!({ "bound_pubkey": master_pubkey }),
+        json!({ "bound_pubkey": identity_id }),
     )
     .await;
 
-    let issued_at = 1_700_000_000u64;
-    let bytes = wavvon_identity::SubkeyCert::signing_bytes(
-        &master_pubkey,
-        &subkey_pubkey,
-        "Paired device",
-        issued_at,
-        None,
-        &[],
-    );
-    let cert = json!({
-        "master_pubkey": master_pubkey,
-        "subkey_pubkey": subkey_pubkey,
-        "device_label": "Paired device",
-        "issued_at": issued_at,
-        "not_after": null,
-        "fallback_hubs": [],
-        "signature": hex::encode(master.sign(&bytes).to_bytes()),
-    });
+    let cert = serde_json::to_value(master.cert_for(&subkey_pubkey, "Paired device")).unwrap();
+    let chain = serde_json::to_value(master.records()).unwrap();
 
-    verify_raw(&server, &device, Some(&invite.code), Some(cert))
+    verify_raw(&server, &device, Some(&invite.code), Some((cert, chain)))
         .await
         .assert_status_ok();
 }

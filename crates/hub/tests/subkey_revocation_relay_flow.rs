@@ -13,7 +13,7 @@ use axum::Router;
 use tokio::net::TcpListener;
 use wavvon_hub::state::AppState;
 use wavvon_hub::subkey_revocation_worker;
-use wavvon_identity::{DeviceSubkey, Identity, RevocationEntry};
+use wavvon_identity::{DeviceSubkey, RevocationEntry};
 
 use crate::common;
 
@@ -34,17 +34,23 @@ fn unix_now() -> i64 {
         .as_secs() as i64
 }
 
-fn make_revocation(master: &Identity, subkey_pubkey: &str, revoked_at: u64) -> RevocationEntry {
-    let master_key = master.master().unwrap();
-    let master_pubkey = master_key.public_key_hex();
-    let bytes = RevocationEntry::signing_bytes(&master_pubkey, subkey_pubkey, revoked_at);
-    let signature = hex::encode(master_key.sign(&bytes).to_bytes());
-    RevocationEntry {
-        master_pubkey,
-        subkey_pubkey: subkey_pubkey.to_string(),
+fn make_revocation(owner: &common::Owner, subkey_pubkey: &str, revoked_at: u64) -> RevocationEntry {
+    RevocationEntry::issue(
+        &owner.controller,
+        &owner.id,
+        owner.chain.sequence(),
+        subkey_pubkey,
         revoked_at,
-        signature,
-    }
+    )
+}
+
+/// The hub holds the identity's chain, as it does once a device has signed in.
+async fn new_owner(state: &AppState) -> common::Owner {
+    let owner = common::Owner::new();
+    wavvon_hub::identity_chain::accept_chain(&state.db, &owner.chain)
+        .await
+        .unwrap();
+    owner
 }
 
 /// Starts a minimal axum server on a random port. The handler for
@@ -76,18 +82,18 @@ async fn start_mock_hub(revocations_json: String) -> String {
 
 async fn insert_subkey_cert(
     db: &sqlx::PgPool,
-    master_pubkey: &str,
+    identity_id: &str,
     subkey_pubkey: &str,
     home_hub_url: &str,
 ) {
     let now = unix_now();
     sqlx::query(
         "INSERT INTO subkey_certs
-         (master_pubkey, subkey_pubkey, device_label, issued_at, not_after,
+         (identity_id, subkey_pubkey, device_label, issued_at, not_after,
           fallback_hubs_json, home_hub_url, signature, registered_at)
          VALUES ($1, $2, 'test', $3, NULL, '[]', $4, 'sig', $3)",
     )
-    .bind(master_pubkey)
+    .bind(identity_id)
     .bind(subkey_pubkey)
     .bind(now)
     .bind(home_hub_url)
@@ -96,11 +102,11 @@ async fn insert_subkey_cert(
     .unwrap();
 }
 
-async fn revocation_exists(db: &sqlx::PgPool, master_pubkey: &str, subkey_pubkey: &str) -> bool {
+async fn revocation_exists(db: &sqlx::PgPool, identity_id: &str, subkey_pubkey: &str) -> bool {
     let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM subkey_revocations WHERE master_pubkey = $1 AND subkey_pubkey = $2",
+        "SELECT COUNT(*) FROM subkey_revocations WHERE identity_id = $1 AND subkey_pubkey = $2",
     )
-    .bind(master_pubkey)
+    .bind(identity_id)
     .bind(subkey_pubkey)
     .fetch_one(db)
     .await
@@ -117,9 +123,8 @@ async fn revocation_exists(db: &sqlx::PgPool, master_pubkey: &str, subkey_pubkey
 async fn revoked_subkey_inserted_after_tick() {
     let (state, _guard) = make_state().await;
 
-    let identity = Identity::generate();
-    let master_key = identity.master().unwrap();
-    let master_pubkey = master_key.public_key_hex();
+    let identity = new_owner(&state).await;
+    let identity_id = identity.id.clone();
     let subkey_pubkey = DeviceSubkey::generate("dev".to_string()).public_key_hex();
     let revoked_at = unix_now() as u64 - 100;
 
@@ -128,17 +133,17 @@ async fn revoked_subkey_inserted_after_tick() {
 
     let home_hub_url = start_mock_hub(revocations_json).await;
 
-    insert_subkey_cert(&state.db, &master_pubkey, &subkey_pubkey, &home_hub_url).await;
+    insert_subkey_cert(&state.db, &identity_id, &subkey_pubkey, &home_hub_url).await;
 
     assert!(
-        !revocation_exists(&state.db, &master_pubkey, &subkey_pubkey).await,
+        !revocation_exists(&state.db, &identity_id, &subkey_pubkey).await,
         "revocation should not exist before tick"
     );
 
     subkey_revocation_worker::tick(&state).await;
 
     assert!(
-        revocation_exists(&state.db, &master_pubkey, &subkey_pubkey).await,
+        revocation_exists(&state.db, &identity_id, &subkey_pubkey).await,
         "revocation should exist after tick"
     );
 }
@@ -152,8 +157,8 @@ async fn revoked_subkey_inserted_after_tick() {
 async fn a_revocation_posted_after_a_poll_is_still_applied() {
     let (state, _guard) = make_state().await;
 
-    let identity = Identity::generate();
-    let master_pubkey = identity.master().unwrap().public_key_hex();
+    let identity = new_owner(&state).await;
+    let identity_id = identity.id.clone();
     let subkey_pubkey = DeviceSubkey::generate("dev".to_string()).public_key_hex();
     let signed_long_ago = unix_now() as u64 - 86_400;
     let late = serde_json::to_string(&vec![make_revocation(
@@ -187,13 +192,13 @@ async fn a_revocation_posted_after_a_poll_is_still_applied() {
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    insert_subkey_cert(&state.db, &master_pubkey, &subkey_pubkey, &home_hub_url).await;
+    insert_subkey_cert(&state.db, &identity_id, &subkey_pubkey, &home_hub_url).await;
 
     subkey_revocation_worker::tick(&state).await;
     *body.lock().unwrap() = late;
     subkey_revocation_worker::tick(&state).await;
 
-    assert!(revocation_exists(&state.db, &master_pubkey, &subkey_pubkey).await);
+    assert!(revocation_exists(&state.db, &identity_id, &subkey_pubkey).await);
 }
 
 /// tick() is a no-op when subkey_certs is empty (no home hubs to discover).
@@ -215,9 +220,8 @@ async fn only_matching_master_revocations_inserted() {
     let (state, _guard) = make_state().await;
 
     // Identity A — has a revocation.
-    let identity_a = Identity::generate();
-    let master_a = identity_a.master().unwrap();
-    let master_pubkey_a = master_a.public_key_hex();
+    let identity_a = new_owner(&state).await;
+    let master_pubkey_a = identity_a.id.clone();
     let subkey_a = DeviceSubkey::generate("dev".to_string()).public_key_hex();
     let revoked_at_a = unix_now() as u64 - 10;
     let entry_a = make_revocation(&identity_a, &subkey_a, revoked_at_a);
@@ -225,9 +229,8 @@ async fn only_matching_master_revocations_inserted() {
     insert_subkey_cert(&state.db, &master_pubkey_a, &subkey_a, &hub_a_url).await;
 
     // Identity B — hub returns empty list.
-    let identity_b = Identity::generate();
-    let master_b = identity_b.master().unwrap();
-    let master_pubkey_b = master_b.public_key_hex();
+    let identity_b = new_owner(&state).await;
+    let master_pubkey_b = identity_b.id.clone();
     let subkey_b = DeviceSubkey::generate("dev".to_string()).public_key_hex();
     let hub_b_url = start_mock_hub("[]".to_string()).await;
     insert_subkey_cert(&state.db, &master_pubkey_b, &subkey_b, &hub_b_url).await;
@@ -250,15 +253,14 @@ async fn only_matching_master_revocations_inserted() {
 async fn unreachable_hub_does_not_panic() {
     let (state, _guard) = make_state().await;
 
-    let identity = Identity::generate();
-    let master_key = identity.master().unwrap();
-    let master_pubkey = master_key.public_key_hex();
+    let identity = new_owner(&state).await;
+    let identity_id = identity.id.clone();
     let subkey_pubkey = DeviceSubkey::generate("dev".to_string()).public_key_hex();
 
     // Port 1 is reserved; connection will be refused immediately.
     let home_hub_url = "http://127.0.0.1:1";
 
-    insert_subkey_cert(&state.db, &master_pubkey, &subkey_pubkey, home_hub_url).await;
+    insert_subkey_cert(&state.db, &identity_id, &subkey_pubkey, home_hub_url).await;
 
     subkey_revocation_worker::tick(&state).await;
 

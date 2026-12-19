@@ -190,7 +190,7 @@ pub struct PendingAllianceInviteRow {
 #[derive(Serialize, Deserialize, Debug, sqlx::FromRow)]
 pub struct AlliancePerson {
     pub public_key: String,
-    pub master_pubkey: String,
+    pub identity_id: String,
     pub display_name: Option<String>,
     pub avatar: Option<String>,
 }

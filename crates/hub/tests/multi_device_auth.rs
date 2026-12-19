@@ -6,7 +6,7 @@ use wavvon_hub::auth::models::{ChallengeResponse, VerifyResponse};
 use wavvon_hub::routes::me::MeResponse;
 use wavvon_hub::server;
 use wavvon_hub::state::AppState;
-use wavvon_identity::{DeviceSubkey, Identity, MasterIdentity, SubkeyCert};
+use wavvon_identity::{DeviceSubkey, Identity, SubkeyCert};
 use wavvon_test_server::TestServer;
 
 use crate::common;
@@ -22,27 +22,15 @@ async fn setup() -> (common::TestHarness, PgPool) {
     (server, db)
 }
 
-fn make_cert(master: &MasterIdentity, subkey_pubkey: &str, label: &str) -> SubkeyCert {
-    let master_pubkey = master.public_key_hex();
-    let issued_at = 1_700_000_000;
-    let bytes =
-        SubkeyCert::signing_bytes(&master_pubkey, subkey_pubkey, label, issued_at, None, &[]);
-    let signature = hex::encode(master.sign(&bytes).to_bytes());
-    SubkeyCert {
-        master_pubkey,
-        subkey_pubkey: subkey_pubkey.to_string(),
-        device_label: label.to_string(),
-        issued_at,
-        not_after: None,
-        fallback_hubs: vec![],
-        signature,
-    }
+fn make_cert(owner: &common::Owner, subkey_pubkey: &str, label: &str) -> SubkeyCert {
+    owner.cert_for(subkey_pubkey, label)
 }
 
 async fn auth_with_cert(
     server: &TestServer,
     subkey: &DeviceSubkey,
     cert: Option<&SubkeyCert>,
+    owner: Option<&common::Owner>,
 ) -> Result<String, String> {
     let pub_key = subkey.public_key_hex();
     let resp = server
@@ -61,6 +49,9 @@ async fn auth_with_cert(
     });
     if let Some(cert) = cert {
         body["subkey_cert"] = serde_json::to_value(cert).unwrap();
+    }
+    if let Some(owner) = owner {
+        body["control_chain"] = serde_json::to_value(owner.records()).unwrap();
     }
 
     let resp = server.post("/auth/verify").json(&body).await;
@@ -98,11 +89,11 @@ async fn auth_legacy(server: &TestServer, identity: &Identity) -> String {
 #[tokio::test]
 async fn paired_device_auths_and_records_master() {
     let (server, db) = setup().await;
-    let master = Identity::generate().master().unwrap();
+    let master = common::Owner::new();
     let phone = DeviceSubkey::generate("phone".into());
     let cert = make_cert(&master, &phone.public_key_hex(), "phone");
 
-    let token = auth_with_cert(&server, &phone, Some(&cert))
+    let token = auth_with_cert(&server, &phone, Some(&cert), Some(&master))
         .await
         .expect("auth should succeed");
     assert!(!token.is_empty());
@@ -112,94 +103,59 @@ async fn paired_device_auths_and_records_master() {
     let resp = server.get("/me").authorization_bearer(&token).await;
     resp.assert_status_ok();
     let me: MeResponse = resp.json();
-    assert_eq!(me.public_key, master.public_key_hex());
+    assert_eq!(me.public_key, master.id);
 
     // The user row records the master.
     let stored_master: Option<String> =
-        sqlx::query_scalar("SELECT master_pubkey FROM users WHERE public_key = $1")
-            .bind(master.public_key_hex())
+        sqlx::query_scalar("SELECT identity_id FROM users WHERE public_key = $1")
+            .bind(&master.id)
             .fetch_one(&db)
             .await
             .unwrap();
-    assert_eq!(stored_master, Some(master.public_key_hex()));
+    assert_eq!(stored_master, Some(master.id.clone()));
 }
 
 #[tokio::test]
 async fn second_paired_device_finds_existing_user() {
     let (server, db) = setup().await;
-    let master = Identity::generate().master().unwrap();
+    let master = common::Owner::new();
 
     let phone = DeviceSubkey::generate("phone".into());
     let phone_cert = make_cert(&master, &phone.public_key_hex(), "phone");
-    auth_with_cert(&server, &phone, Some(&phone_cert))
+    auth_with_cert(&server, &phone, Some(&phone_cert), Some(&master))
         .await
         .expect("phone auth");
 
     // Second device, same master. Should NOT create a new user row.
     let desktop = DeviceSubkey::generate("desktop".into());
     let desktop_cert = make_cert(&master, &desktop.public_key_hex(), "desktop");
-    let token = auth_with_cert(&server, &desktop, Some(&desktop_cert))
+    let token = auth_with_cert(&server, &desktop, Some(&desktop_cert), Some(&master))
         .await
         .expect("desktop auth");
 
     // Both devices see themselves as the same canonical user.
     let resp = server.get("/me").authorization_bearer(&token).await;
     let me: MeResponse = resp.json();
-    assert_eq!(me.public_key, master.public_key_hex());
+    assert_eq!(me.public_key, master.id);
 
-    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE master_pubkey = $1")
-        .bind(master.public_key_hex())
+    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE identity_id = $1")
+        .bind(&master.id)
         .fetch_one(&db)
         .await
         .unwrap();
     assert_eq!(user_count, 1);
-}
-
-#[tokio::test]
-async fn legacy_user_upgrade_preserves_canonical_pubkey() {
-    let (server, db) = setup().await;
-
-    // Alice exists as a legacy single-key user.
-    let alice = Identity::generate();
-    auth_legacy(&server, &alice).await;
-    let alice_pubkey = alice.public_key_hex();
-
-    // Alice now has a master derived from her phrase and presents
-    // a cert for her existing key (subkey 0 = legacy pubkey).
-    let alice_master = alice.master().unwrap();
-    let subkey_zero = alice.as_subkey_zero("desktop".into());
-    let cert = make_cert(&alice_master, &alice_pubkey, "desktop");
-    auth_with_cert(&server, &subkey_zero, Some(&cert))
-        .await
-        .expect("upgrade auth");
-
-    // The canonical pubkey is still Alice's legacy pubkey — her
-    // existing role assignments and memberships are intact.
-    let user_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-        .fetch_one(&db)
-        .await
-        .unwrap();
-    assert_eq!(user_count, 1);
-
-    let stored_master: Option<String> =
-        sqlx::query_scalar("SELECT master_pubkey FROM users WHERE public_key = $1")
-            .bind(&alice_pubkey)
-            .fetch_one(&db)
-            .await
-            .unwrap();
-    assert_eq!(stored_master, Some(alice_master.public_key_hex()));
 }
 
 #[tokio::test]
 async fn cert_with_subkey_pubkey_mismatch_is_rejected() {
     let (server, _db) = setup().await;
-    let master = Identity::generate().master().unwrap();
+    let master = common::Owner::new();
     let phone = DeviceSubkey::generate("phone".into());
     // Cert references a different subkey than the one auth'ing.
     let other_subkey = DeviceSubkey::generate("other".into());
     let cert = make_cert(&master, &other_subkey.public_key_hex(), "phone");
 
-    let result = auth_with_cert(&server, &phone, Some(&cert)).await;
+    let result = auth_with_cert(&server, &phone, Some(&cert), Some(&master)).await;
     assert!(result.is_err());
 }
 
@@ -217,12 +173,12 @@ async fn legacy_auth_still_works_unchanged() {
     assert_eq!(me.public_key, alice.public_key_hex());
 
     let stored_master: Option<String> =
-        sqlx::query_scalar("SELECT master_pubkey FROM users WHERE public_key = $1")
+        sqlx::query_scalar("SELECT identity_id FROM users WHERE public_key = $1")
             .bind(alice.public_key_hex())
             .fetch_one(&db)
             .await
             .unwrap();
-    // Legacy users have NULL master_pubkey until they upgrade.
+    // Legacy users have NULL identity_id until they upgrade.
     assert_eq!(stored_master, None);
 }
 
@@ -230,7 +186,7 @@ async fn legacy_auth_still_works_unchanged() {
 async fn master_hijack_attempt_is_blocked_by_coalesce() {
     // Even if a malicious second user's cert claims a master that
     // happens to equal someone else's public_key (legacy collision),
-    // COALESCE(users.master_pubkey, ...) preserves whatever was there
+    // COALESCE(users.identity_id, ...) preserves whatever was there
     // first. Real-world this is statistically impossible with 256-bit
     // keys, but the defensive logic is worth a regression test.
     let (server, db) = setup().await;
@@ -244,16 +200,16 @@ async fn master_hijack_attempt_is_blocked_by_coalesce() {
     // claiming a master he doesn't own. Test the next-best thing:
     // a paired device for Bob completes auth and Alice's row is
     // untouched.
-    let bob_master = Identity::generate().master().unwrap();
+    let bob_master = common::Owner::new();
     let bob_phone = DeviceSubkey::generate("phone".into());
     let bob_cert = make_cert(&bob_master, &bob_phone.public_key_hex(), "phone");
-    auth_with_cert(&server, &bob_phone, Some(&bob_cert))
+    auth_with_cert(&server, &bob_phone, Some(&bob_cert), Some(&bob_master))
         .await
         .expect("bob auth");
 
     // Alice's row should still have NULL master.
     let alice_master_value: Option<String> =
-        sqlx::query_scalar("SELECT master_pubkey FROM users WHERE public_key = $1")
+        sqlx::query_scalar("SELECT identity_id FROM users WHERE public_key = $1")
             .bind(&alice_pubkey)
             .fetch_one(&db)
             .await
@@ -278,9 +234,9 @@ async fn master_hijack_attempt_is_blocked_by_coalesce() {
 async fn insert_revocation(db: &PgPool, subkey_pubkey: &str) {
     sqlx::query(
         "INSERT INTO subkey_revocations
-         (master_pubkey, subkey_pubkey, revoked_at, signature, registered_at)
+         (identity_id, subkey_pubkey, revoked_at, signature, registered_at)
          VALUES ('test-master', $1, 1, 'test-sig', 1)
-         ON CONFLICT (master_pubkey, subkey_pubkey) DO NOTHING",
+         ON CONFLICT (identity_id, subkey_pubkey) DO NOTHING",
     )
     .bind(subkey_pubkey)
     .execute(db)
@@ -318,16 +274,16 @@ async fn revoked_key_is_rejected_by_middleware() {
 #[tokio::test]
 async fn revoked_paired_device_loses_its_session_and_cannot_sign_in() {
     let (server, db) = setup().await;
-    let master = Identity::generate().master().unwrap();
+    let master = common::Owner::new();
     let phone = DeviceSubkey::generate("phone".into());
     let laptop = DeviceSubkey::generate("laptop".into());
     let phone_cert = make_cert(&master, &phone.public_key_hex(), "phone");
     let laptop_cert = make_cert(&master, &laptop.public_key_hex(), "laptop");
 
-    let phone_token = auth_with_cert(&server, &phone, Some(&phone_cert))
+    let phone_token = auth_with_cert(&server, &phone, Some(&phone_cert), Some(&master))
         .await
         .unwrap();
-    let laptop_token = auth_with_cert(&server, &laptop, Some(&laptop_cert))
+    let laptop_token = auth_with_cert(&server, &laptop, Some(&laptop_cert), Some(&master))
         .await
         .unwrap();
 
@@ -338,7 +294,7 @@ async fn revoked_paired_device_loses_its_session_and_cannot_sign_in() {
     assert!(resp.text().contains("revoked"));
 
     assert_eq!(
-        auth_with_cert(&server, &phone, Some(&phone_cert)).await,
+        auth_with_cert(&server, &phone, Some(&phone_cert), Some(&master)).await,
         Err("status: 401 Unauthorized".to_string())
     );
 
@@ -352,31 +308,21 @@ async fn revoked_paired_device_loses_its_session_and_cannot_sign_in() {
 #[tokio::test]
 async fn expired_cert_is_rejected() {
     let (server, _db) = setup().await;
-    let master = Identity::generate().master().unwrap();
+    let master = common::Owner::new();
     let phone = DeviceSubkey::generate("phone".into());
-    let master_pubkey = master.public_key_hex();
-    let subkey_pubkey = phone.public_key_hex();
-    let (issued_at, not_after) = (1_700_000_000, Some(1_700_000_001));
-    let bytes = SubkeyCert::signing_bytes(
-        &master_pubkey,
-        &subkey_pubkey,
+    let cert = SubkeyCert::issue(
+        &master.controller,
+        &master.id,
+        0,
+        &phone.public_key_hex(),
         "phone",
-        issued_at,
-        not_after,
-        &[],
+        1_700_000_000,
+        Some(1_700_000_001),
+        vec![],
     );
-    let cert = SubkeyCert {
-        signature: hex::encode(master.sign(&bytes).to_bytes()),
-        master_pubkey,
-        subkey_pubkey,
-        device_label: "phone".to_string(),
-        issued_at,
-        not_after,
-        fallback_hubs: vec![],
-    };
 
     assert_eq!(
-        auth_with_cert(&server, &phone, Some(&cert)).await,
+        auth_with_cert(&server, &phone, Some(&cert), Some(&master)).await,
         Err("status: 401 Unauthorized".to_string())
     );
 }
@@ -410,24 +356,24 @@ async fn non_revoked_key_is_not_affected() {
 
 /// A device that presents its cert at auth must land in the device registry,
 /// not only on the user row. The two are read by different things: home-hub
-/// lookups follow `users.master_pubkey`, while the Devices screen lists
+/// lookups follow `users.identity_id`, while the Devices screen lists
 /// `subkey_certs` — so recording one without the other left a device linked
 /// and invisible to its own owner, with nothing reporting it.
 #[tokio::test]
 async fn auth_records_the_presented_cert_in_the_device_registry() {
     let (server, db) = setup().await;
-    let master = Identity::generate().master().unwrap();
+    let master = common::Owner::new();
     let laptop = DeviceSubkey::generate("laptop".into());
     let cert = make_cert(&master, &laptop.public_key_hex(), "laptop");
 
-    auth_with_cert(&server, &laptop, Some(&cert))
+    auth_with_cert(&server, &laptop, Some(&cert), Some(&master))
         .await
         .expect("auth should succeed");
 
     let label: Option<String> = sqlx::query_scalar(
-        "SELECT device_label FROM subkey_certs WHERE master_pubkey = $1 AND subkey_pubkey = $2",
+        "SELECT device_label FROM subkey_certs WHERE identity_id = $1 AND subkey_pubkey = $2",
     )
-    .bind(master.public_key_hex())
+    .bind(&master.id)
     .bind(laptop.public_key_hex())
     .fetch_optional(&db)
     .await
@@ -440,7 +386,7 @@ async fn auth_records_the_presented_cert_in_the_device_registry() {
 
     // And the endpoint that list actually calls agrees.
     let resp = server
-        .get(&format!("/identity/{}/devices", master.public_key_hex()))
+        .get(&format!("/identity/{}/devices", master.id))
         .await;
     resp.assert_status_ok();
     let devices: Vec<serde_json::Value> = resp.json();
@@ -455,39 +401,38 @@ async fn auth_records_the_presented_cert_in_the_device_registry() {
 #[tokio::test]
 async fn a_banned_device_is_not_recorded_in_the_registry() {
     let (server, db) = setup().await;
-    let master = Identity::generate().master().unwrap();
+    let master = common::Owner::new();
     let laptop = DeviceSubkey::generate("laptop".into());
     let cert = make_cert(&master, &laptop.public_key_hex(), "laptop");
 
     // Sign in once so the canonical row exists, then ban it.
-    auth_with_cert(&server, &laptop, Some(&cert))
+    auth_with_cert(&server, &laptop, Some(&cert), Some(&master))
         .await
         .expect("first auth should succeed");
     sqlx::query(
         "INSERT INTO bans (target_public_key, banned_by, reason, created_at)
          VALUES ($1, $1, NULL, 0)",
     )
-    .bind(master.public_key_hex())
+    .bind(&master.id)
     .execute(&db)
     .await
     .unwrap();
-    sqlx::query("DELETE FROM subkey_certs WHERE master_pubkey = $1")
-        .bind(master.public_key_hex())
+    sqlx::query("DELETE FROM subkey_certs WHERE identity_id = $1")
+        .bind(&master.id)
         .execute(&db)
         .await
         .unwrap();
 
     let second = DeviceSubkey::generate("phone".into());
     let second_cert = make_cert(&master, &second.public_key_hex(), "phone");
-    auth_with_cert(&server, &second, Some(&second_cert))
+    auth_with_cert(&server, &second, Some(&second_cert), Some(&master))
         .await
         .expect_err("a banned identity must not be able to sign in");
 
-    let rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM subkey_certs WHERE master_pubkey = $1")
-            .bind(master.public_key_hex())
-            .fetch_one(&db)
-            .await
-            .unwrap();
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM subkey_certs WHERE identity_id = $1")
+        .bind(&master.id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
     assert_eq!(rows, 0, "a refused sign-in must not write to the registry");
 }

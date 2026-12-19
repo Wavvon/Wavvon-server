@@ -91,8 +91,6 @@ pub async fn end_membership_records(
         "DELETE FROM app_profiles WHERE pubkey = $1",
         "DELETE FROM webhooks WHERE created_by_pubkey = $1",
         "DELETE FROM outgoing_webhooks WHERE created_by_pubkey = $1",
-        "DELETE FROM recovery_contacts WHERE owner_pubkey = $1",
-        "DELETE FROM recovery_settings WHERE owner_pubkey = $1",
     ] {
         sqlx::query(sql).bind(target).execute(&mut *tx).await?;
     }
@@ -111,13 +109,15 @@ pub async fn end_membership_records(
     // Home-hub services: a hub that ended the membership is no home.
     let keys: Vec<&str> = std::iter::once(target).chain(master).collect();
     for sql in [
-        "DELETE FROM prefs_blobs WHERE master_pubkey = ANY($1)",
-        "DELETE FROM home_hub_designations WHERE master_pubkey = ANY($1)",
+        "DELETE FROM prefs_blobs WHERE identity_id = ANY($1)",
+        "DELETE FROM home_hub_designations WHERE identity_id = ANY($1)",
         "DELETE FROM pairing_history WHERE pairing_token IN
-            (SELECT pairing_token FROM pairing_offers WHERE master_pubkey = ANY($1))",
-        "DELETE FROM pairing_offers WHERE master_pubkey = ANY($1)",
-        "DELETE FROM device_keys WHERE master_pubkey = ANY($1)",
-        "DELETE FROM device_retirements WHERE master_pubkey = ANY($1)",
+            (SELECT pairing_token FROM pairing_offers WHERE identity_id = ANY($1))",
+        "DELETE FROM pairing_offers WHERE identity_id = ANY($1)",
+        "DELETE FROM device_keys WHERE identity_id = ANY($1)",
+        "DELETE FROM device_retirements WHERE identity_id = ANY($1)",
+        "DELETE FROM identity_control WHERE identity_id = ANY($1)",
+        "DELETE FROM controller_candidates WHERE identity_id = ANY($1)",
     ] {
         sqlx::query(sql).bind(&keys).execute(&mut *tx).await?;
     }

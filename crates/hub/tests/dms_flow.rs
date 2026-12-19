@@ -650,9 +650,9 @@ async fn send_dm_uses_home_hub_designation_when_present() {
     assert!(resp.status().is_success());
     let conv: ConversationResponse = resp.json().await.unwrap();
 
-    // Give Bob a master_pubkey in Hub A's users table.
+    // Give Bob a identity_id in Hub A's users table.
     let bob_master_hex = bob_master.public_key_hex();
-    sqlx::query("UPDATE users SET master_pubkey = $1 WHERE public_key = $2")
+    sqlx::query("UPDATE users SET identity_id = $1 WHERE public_key = $2")
         .bind(&bob_master_hex)
         .bind(bob.public_key_hex())
         .execute(&hub_a_state.db)
@@ -667,7 +667,7 @@ async fn send_dm_uses_home_hub_designation_when_present() {
         .as_secs() as i64;
     sqlx::query(
         "INSERT INTO home_hub_designations
-         (master_pubkey, hubs_json, issued_at, sequence, signature, updated_at)
+         (identity_id, hubs_json, issued_at, sequence, signature, updated_at)
          VALUES ($1, $2, $3, 1, 'test', $4)",
     )
     .bind(&bob_master_hex)
@@ -712,7 +712,7 @@ async fn send_dm_uses_home_hub_designation_when_present() {
 
 /// The roster→master link can come from a registered cert alone, with no auth
 /// that ever carried it — a device registers its self-cert on connect, and
-/// `users.master_pubkey` is only written when a *later* auth presents it. The
+/// `users.identity_id` is only written when a *later* auth presents it. The
 /// fan-out used to read `users` only while the mirror path already fell back to
 /// `subkey_certs`, so these members were mirrored to and never fanned out to.
 /// Nothing surfaced: the DM was stored locally and the sender saw success.
@@ -748,11 +748,11 @@ async fn send_dm_uses_designation_when_master_is_known_only_from_a_cert() {
         .unwrap()
         .as_secs() as i64;
 
-    // Deliberately NOT setting users.master_pubkey: the cert row is the only
+    // Deliberately NOT setting users.identity_id: the cert row is the only
     // place this hub can learn the link from.
     sqlx::query(
         "INSERT INTO subkey_certs
-         (master_pubkey, subkey_pubkey, device_label, issued_at, not_after,
+         (identity_id, subkey_pubkey, device_label, issued_at, not_after,
           fallback_hubs_json, signature, registered_at)
          VALUES ($1, $2, 'This device', $3, NULL, '[]', 'test', $3)",
     )
@@ -766,7 +766,7 @@ async fn send_dm_uses_designation_when_master_is_known_only_from_a_cert() {
     let hubs_json = serde_json::to_string(&vec![hub_b.clone()]).unwrap();
     sqlx::query(
         "INSERT INTO home_hub_designations
-         (master_pubkey, hubs_json, issued_at, sequence, signature, updated_at)
+         (identity_id, hubs_json, issued_at, sequence, signature, updated_at)
          VALUES ($1, $2, $3, 1, 'test', $4)",
     )
     .bind(&bob_master_hex)
@@ -1211,44 +1211,6 @@ async fn federated_dm_accepts_registered_peer_hub() {
 // home-hub.md "DM delivery", step 2: mirror-forward between home hubs
 // ---------------------------------------------------------------------------
 
-/// Sign a self-cert: `master` certifying `subkey` as one of its own devices.
-/// That is the link a hub uses to answer "which master does this roster pubkey
-/// belong to", and so "where else does this person read their DMs".
-fn self_cert(master: &Identity, subkey_pubkey: &str, hub_url: &str) -> serde_json::Value {
-    let issued_at = 1_700_000_000u64;
-    let fallback = vec![hub_url.to_string()];
-    let bytes = wavvon_identity::SubkeyCert::signing_bytes(
-        &master.public_key_hex(),
-        subkey_pubkey,
-        "test device",
-        issued_at,
-        None,
-        &fallback,
-    );
-    json!({
-        "master_pubkey": master.public_key_hex(),
-        "subkey_pubkey": subkey_pubkey,
-        "device_label": "test device",
-        "issued_at": issued_at,
-        "not_after": null,
-        "fallback_hubs": fallback,
-        "signature": hex::encode(master.sign(&bytes).to_bytes()),
-    })
-}
-
-fn home_hub_list(master: &Identity, hubs: &[String]) -> serde_json::Value {
-    let issued_at = 1_700_000_000u64;
-    let bytes =
-        wavvon_identity::HomeHubList::signing_bytes(&master.public_key_hex(), hubs, issued_at, 1);
-    json!({
-        "master_pubkey": master.public_key_hex(),
-        "hubs": hubs,
-        "issued_at": issued_at,
-        "sequence": 1,
-        "signature": hex::encode(master.sign(&bytes).to_bytes()),
-    })
-}
-
 /// The sender's hub knows one address for the recipient; the recipient reads
 /// from another. Without the mirror-forward the message is simply invisible
 /// there — which is the reported bug, and the half of "any hub in the list is
@@ -1260,58 +1222,33 @@ async fn an_accepting_hub_mirrors_a_dm_to_the_other_home_hubs() {
     let (hub_c, _hub_c_state, _hub_c_guard) = start_real_hub("hub-c").await;
     let client = reqwest::Client::new();
 
+    use crate::device_keys_flow::{http_device_token, join_and_designate, Owner};
     let alice = Identity::generate();
-    let bob = Identity::generate();
-    let bob_master = Identity::generate();
     let alice_token = authenticate_http(&hub_a, &alice).await;
-    let bob_token_c = authenticate_http(&hub_c, &bob).await;
-    let bob_token_b = authenticate_http(&hub_b, &bob).await;
 
-    // Bob's home hubs are B and C, and both hubs learn which master he is —
-    // the designation is signed by, and stored under, that key. Registering
-    // the cert needs Bob's session on each hub: it is the device proving it
-    // holds the subkey the cert names.
-    for (hub, bob_token) in [(&hub_b, &bob_token_b), (&hub_c, &bob_token_c)] {
-        let resp = client
-            .post(format!(
-                "{hub}/identity/{}/devices",
-                bob_master.public_key_hex()
-            ))
-            .bearer_auth(bob_token)
-            .json(&self_cert(&bob_master, &bob.public_key_hex(), hub))
-            .send()
-            .await
-            .unwrap();
-        assert!(
-            resp.status().is_success(),
-            "register cert on {hub}: {}",
-            resp.status()
-        );
-
-        let resp = client
-            .post(format!(
-                "{hub}/identity/{}/designation",
-                bob_master.public_key_hex()
-            ))
-            .json(&home_hub_list(&bob_master, &[hub_b.clone(), hub_c.clone()]))
-            .send()
-            .await
-            .unwrap();
-        assert!(
-            resp.status().is_success(),
-            "publish designation on {hub}: {}",
-            resp.status()
-        );
+    // Bob's home hubs are B and C: his master device signs in at each and the
+    // controller publishes the list there.
+    let bob = Owner::new();
+    let bob_homes = vec![hub_b.clone(), hub_c.clone()];
+    for hub in [&hub_b, &hub_c] {
+        join_and_designate(hub, &bob, &bob_homes).await;
     }
+    let bob_token_c = http_device_token(
+        &hub_c,
+        &bob.master_device,
+        &bob.master_cert(),
+        &bob.records(),
+    )
+    .await;
 
     // Alice's hub knows exactly one address for Bob: hub B. This is the case
     // the mirror exists for — a sender that cannot fan out itself.
     let mut member_hubs = HashMap::new();
-    member_hubs.insert(bob.public_key_hex(), hub_b.clone());
+    member_hubs.insert(bob.id.clone(), hub_b.clone());
     let resp = client
         .post(format!("{hub_a}/conversations"))
         .bearer_auth(&alice_token)
-        .json(&json!({ "members": [bob.public_key_hex()], "member_hubs": member_hubs }))
+        .json(&json!({ "members": [bob.id], "member_hubs": member_hubs }))
         .send()
         .await
         .unwrap();
@@ -1330,7 +1267,13 @@ async fn an_accepting_hub_mirrors_a_dm_to_the_other_home_hubs() {
     assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
 
     // It lands on B, the address Alice's hub had.
-    let bob_token_b = authenticate_http(&hub_b, &bob).await;
+    let bob_token_b = http_device_token(
+        &hub_b,
+        &bob.master_device,
+        &bob.master_cert(),
+        &bob.records(),
+    )
+    .await;
     wait_for_federated_dms(&client, &hub_a_state, &hub_b, &bob_token_b, &conv.id, 1).await;
 
     // B queues the copy for C; the wait below drives B's outbox to deliver it.
@@ -1545,7 +1488,7 @@ async fn federated_dm_block_check_ignores_an_empty_member_list() {
 /// (Wavvon-clients#126). A cert from some other master does not.
 #[tokio::test]
 async fn federated_plaintext_dm_accepts_a_cert_chained_signature() {
-    let (hub, state, _guard) = start_real_hub("hub-paired-plain").await;
+    let (hub, _state, _guard) = start_real_hub("hub-paired-plain").await;
     let client = reqwest::Client::new();
     let alice = Identity::generate();
     authenticate_http(&hub, &alice).await;
@@ -1576,16 +1519,13 @@ async fn federated_plaintext_dm_accepts_a_cert_chained_signature() {
         .unwrap()
         .token;
 
-    // The sender's canonical key and its master, as this hub already knows them.
-    let master = Identity::generate();
-    let canonical = Identity::generate().public_key_hex();
-    sqlx::query("INSERT INTO users (public_key, first_seen_at, last_seen_at, master_pubkey) VALUES ($1, 0, 0, $2)")
-        .bind(&canonical)
-        .bind(master.public_key_hex())
-        .execute(&state.db)
-        .await
-        .unwrap();
+    // The sender is an identity this hub has met through one of its devices.
+    use crate::device_keys_flow::{http_device_token, Owner};
+    let owner = Owner::new();
     let device = Identity::generate();
+    let device_cert = owner.cert_for(&device.public_key_hex(), "test device");
+    http_device_token(&hub, &device, &device_cert, &owner.records()).await;
+    let canonical = owner.id.clone();
     let conv = "eeee0000111122223333444455556666";
 
     let deliver = |id: &'static str, cert: serde_json::Value| {
@@ -1617,7 +1557,7 @@ async fn federated_plaintext_dm_accepts_a_cert_chained_signature() {
 
     let ok = deliver(
         "aaaa0000111122223333444455556661",
-        self_cert(&master, &device.public_key_hex(), &hub),
+        serde_json::to_value(&device_cert).unwrap(),
     )
     .await;
     assert!(
@@ -1625,10 +1565,10 @@ async fn federated_plaintext_dm_accepts_a_cert_chained_signature() {
         "a cert-chained plaintext DM must be accepted: {ok}"
     );
 
-    let stranger = Identity::generate();
+    let stranger = Owner::new();
     let refused = deliver(
         "aaaa0000111122223333444455556662",
-        self_cert(&stranger, &device.public_key_hex(), &hub),
+        serde_json::to_value(stranger.cert_for(&device.public_key_hex(), "test device")).unwrap(),
     )
     .await;
     assert_eq!(refused, reqwest::StatusCode::UNAUTHORIZED);

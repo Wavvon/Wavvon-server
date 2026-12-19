@@ -1279,14 +1279,35 @@ async fn a_visitor_joins_with_its_device_record_and_nothing_is_published() {
         .unwrap();
     let visitor_token = session["token"].as_str().unwrap();
 
-    use crate::device_keys_flow::{device, T0};
-    let master = user_b.master().unwrap();
-    let dev = device(
-        &master,
-        crate::device_keys_flow::same_key(&user_b),
+    // The visitor's identity lives on another hub, so this hub holds no chain
+    // for it: the chain travels beside the record. The visitor signs with the
+    // key of its session.
+    use crate::device_keys_flow::{Owner, T0};
+    let owner = Owner::new();
+    let cert = owner.cert_for(&user_b.public_key_hex(), "visitor");
+    let (_, dh_pub) = wavvon_identity::dm::generate_device_dh_keypair();
+    let device_id = wavvon_identity::dm::generate_device_id();
+    let dh_pub = hex::encode(dh_pub);
+    let sb = wavvon_identity::DeviceKeyRecord::signing_bytes(
+        &owner.id,
+        &device_id,
+        &user_b.public_key_hex(),
+        &dh_pub,
         "visitor",
+        T0,
     );
-    let record = serde_json::to_value(dev.record(&master, T0)).unwrap();
+    let record = serde_json::to_value(wavvon_identity::DeviceKeyRecord {
+        identity_id: owner.id.clone(),
+        device_id,
+        signer_pubkey: user_b.public_key_hex(),
+        dh_pubkey_hex: dh_pub,
+        label: "visitor".into(),
+        issued_at: T0,
+        signer_cert: cert,
+        signature: hex::encode(user_b.sign(&sb).to_bytes()),
+    })
+    .unwrap();
+    let chain = serde_json::to_value(owner.records()).unwrap();
     let mut forged = record.clone();
     forged["dh_pubkey_hex"] = json!("dd".repeat(32));
 
@@ -1298,11 +1319,12 @@ async fn a_visitor_joins_with_its_device_record_and_nothing_is_published() {
     let join = |record: serde_json::Value| {
         let ws_url = ws_url.clone();
         let channel_id = channel_id.clone();
+        let chain = chain.clone();
         async move {
             let (ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
             let (mut tx, mut rx) = ws.split();
             tx.send(tokio_tungstenite::tungstenite::Message::Text(
-                json!({ "type": "voice_join", "channel_id": channel_id, "device_record": record })
+                json!({ "type": "voice_join", "channel_id": channel_id, "device_record": record, "device_chain": chain })
                     .to_string(),
             ))
             .await
@@ -1337,6 +1359,7 @@ async fn a_visitor_joins_with_its_device_record_and_nothing_is_published() {
         .find(|p| p["public_key"] == user_b.public_key_hex())
         .expect("the visitor is in its own roster");
     assert_eq!(me["device_record"], record, "peers get the record inline");
+    assert_eq!(me["device_chain"], chain, "and the chain it verifies under");
 }
 
 /// Hub A re-resolves the channel against its own shared set and never trusts

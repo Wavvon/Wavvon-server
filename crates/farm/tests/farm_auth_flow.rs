@@ -499,28 +499,42 @@ async fn auth_post_carries_exactly_one_allow_origin() {
 // Multi-device: subkey certs
 // ---------------------------------------------------------------------------
 
-/// Sign a cert for `subkey` with `master`, the way a paired device's issuer does.
-fn subkey_cert(master: &Identity, subkey_pubkey: &str) -> serde_json::Value {
-    let master_pubkey = master.public_key_hex();
-    let device_label = "Paired laptop".to_string();
-    let issued_at = 1_700_000_000u64;
-    let signing_bytes = wavvon_identity::SubkeyCert::signing_bytes(
-        &master_pubkey,
-        subkey_pubkey,
-        &device_label,
-        issued_at,
-        None,
-        &[],
-    );
-    json!({
-        "master_pubkey": master_pubkey,
-        "subkey_pubkey": subkey_pubkey,
-        "device_label": device_label,
-        "issued_at": issued_at,
-        "not_after": null,
-        "fallback_hubs": [],
-        "signature": hex::encode(master.sign(&signing_bytes).to_bytes()),
-    })
+/// An identity as the farm meets it: the id, the controller that signs certs,
+/// and the one-record chain every cert is issued under.
+struct Owner {
+    id: String,
+    new: wavvon_identity::NewIdentity,
+}
+
+impl Owner {
+    fn new() -> Self {
+        let new = wavvon_identity::create_identity("first", 1_700_000_000, 0).unwrap();
+        Self {
+            id: new.identity_id.clone(),
+            new,
+        }
+    }
+
+    fn chain(&self) -> serde_json::Value {
+        json!([self.new.genesis])
+    }
+
+    fn cert_for(&self, subkey_pubkey: &str) -> wavvon_identity::SubkeyCert {
+        wavvon_identity::SubkeyCert::issue(
+            &self.new.controller,
+            &self.id,
+            0,
+            subkey_pubkey,
+            "Paired laptop",
+            1_700_000_000,
+            None,
+            vec![],
+        )
+    }
+
+    fn cert(&self, subkey_pubkey: &str) -> serde_json::Value {
+        serde_json::to_value(self.cert_for(subkey_pubkey)).unwrap()
+    }
 }
 
 async fn challenge_and_sign(server: &TestServer, id: &Identity) -> (String, String) {
@@ -544,7 +558,7 @@ async fn challenge_and_sign(server: &TestServer, id: &Identity) -> (String, Stri
 #[tokio::test]
 async fn verify_with_a_subkey_cert_speaks_for_the_master() {
     let (server, state, _guard) = setup().await;
-    let master = Identity::generate();
+    let master = Owner::new();
     let device = Identity::generate();
     let device_pubkey = device.public_key_hex();
 
@@ -555,22 +569,16 @@ async fn verify_with_a_subkey_cert_speaks_for_the_master() {
             "public_key": device_pubkey,
             "challenge": challenge,
             "signature": signature,
-            "subkey_cert": subkey_cert(&master, &device_pubkey),
+            "subkey_cert": master.cert(&device_pubkey),
+            "control_chain": master.chain(),
         }))
         .await;
     vr.assert_status_ok();
 
     let token = vr.json::<Value>()["token"].as_str().unwrap().to_string();
     let payload = verify_token(&state.public_key_hex(), &token).unwrap();
-    assert_eq!(
-        payload.sub,
-        master.public_key_hex(),
-        "sub must be the master"
-    );
-    assert_eq!(
-        payload.master.as_deref(),
-        Some(master.public_key_hex().as_str())
-    );
+    assert_eq!(payload.sub, master.id, "sub must be the master");
+    assert_eq!(payload.master.as_deref(), Some(master.id.as_str()));
 
     // The device's own row records which master it resolved to.
     let stored: Option<String> =
@@ -579,13 +587,13 @@ async fn verify_with_a_subkey_cert_speaks_for_the_master() {
             .fetch_one(&state.db)
             .await
             .unwrap();
-    assert_eq!(stored.as_deref(), Some(master.public_key_hex().as_str()));
+    assert_eq!(stored.as_deref(), Some(master.id.as_str()));
 }
 
 #[tokio::test]
 async fn verify_rejects_a_cert_issued_for_another_key() {
     let (server, _, _guard) = setup().await;
-    let master = Identity::generate();
+    let master = Owner::new();
     let device = Identity::generate();
     let someone_else = Identity::generate();
 
@@ -597,7 +605,8 @@ async fn verify_rejects_a_cert_issued_for_another_key() {
             "challenge": challenge,
             "signature": signature,
             // A perfectly valid cert — for a different subkey.
-            "subkey_cert": subkey_cert(&master, &someone_else.public_key_hex()),
+            "subkey_cert": master.cert(&someone_else.public_key_hex()),
+            "control_chain": master.chain(),
         }))
         .await;
     vr.assert_status_unauthorized();
@@ -606,11 +615,11 @@ async fn verify_rejects_a_cert_issued_for_another_key() {
 #[tokio::test]
 async fn verify_rejects_a_cert_nobody_signed() {
     let (server, _, _guard) = setup().await;
-    let master = Identity::generate();
+    let master = Owner::new();
     let device = Identity::generate();
     let device_pubkey = device.public_key_hex();
 
-    let mut cert = subkey_cert(&master, &device_pubkey);
+    let mut cert = master.cert(&device_pubkey);
     // Same shape, forged signature.
     cert["signature"] = json!("11".repeat(64));
 
@@ -622,6 +631,7 @@ async fn verify_rejects_a_cert_nobody_signed() {
             "challenge": challenge,
             "signature": signature,
             "subkey_cert": cert,
+            "control_chain": master.chain(),
         }))
         .await;
     vr.assert_status_unauthorized();
@@ -634,14 +644,14 @@ async fn verify_rejects_a_cert_nobody_signed() {
 #[tokio::test]
 async fn totp_applies_to_a_paired_device_of_the_admin() {
     let (server, state, _guard) = setup().await;
-    let admin = Identity::generate();
+    let admin = Owner::new();
     let device = Identity::generate();
     let device_pubkey = device.public_key_hex();
 
     sqlx::query(
         "UPDATE farms SET admin_pubkey = $1, totp_secret = $2, totp_enabled = TRUE WHERE id = 1",
     )
-    .bind(admin.public_key_hex())
+    .bind(&admin.id)
     .bind("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
     .execute(&state.db)
     .await
@@ -654,7 +664,8 @@ async fn totp_applies_to_a_paired_device_of_the_admin() {
             "public_key": device_pubkey,
             "challenge": challenge,
             "signature": signature,
-            "subkey_cert": subkey_cert(&admin, &device_pubkey),
+            "subkey_cert": admin.cert(&device_pubkey),
+            "control_chain": admin.chain(),
         }))
         .await;
 
@@ -672,7 +683,7 @@ async fn totp_applies_to_a_paired_device_of_the_admin() {
 #[tokio::test]
 async fn a_forwarded_revocation_refuses_the_device_and_ends_sessions() {
     let (server, _state, _guard) = setup().await;
-    let master = Identity::generate();
+    let master = Owner::new();
     let device = Identity::generate();
     let device_pubkey = device.public_key_hex();
     let sign_in = || async {
@@ -683,7 +694,8 @@ async fn a_forwarded_revocation_refuses_the_device_and_ends_sessions() {
                 "public_key": device_pubkey,
                 "challenge": challenge,
                 "signature": signature,
-                "subkey_cert": subkey_cert(&master, &device_pubkey),
+                "subkey_cert": master.cert(&device_pubkey),
+            "control_chain": master.chain(),
             }))
             .await
     };
@@ -698,20 +710,17 @@ async fn a_forwarded_revocation_refuses_the_device_and_ends_sessions() {
         .await
         .assert_status_ok();
 
-    let bytes = wavvon_identity::RevocationEntry::signing_bytes(
-        &master.public_key_hex(),
+    let issued = wavvon_identity::RevocationEntry::issue(
+        &master.new.controller,
+        &master.id,
+        0,
         &device_pubkey,
         5,
     );
-    let entry = json!({
-        "master_pubkey": master.public_key_hex(),
-        "subkey_pubkey": device_pubkey,
-        "revoked_at": 5,
-        "signature": hex::encode(master.sign(&bytes).to_bytes()),
-    });
+    let entry = json!({ "entry": issued, "control": master.chain() });
     // A forged one is refused and changes nothing.
     let mut forged = entry.clone();
-    forged["signature"] = json!("00".repeat(64));
+    forged["entry"]["signature"] = json!("00".repeat(64));
     server
         .post("/farm/revocations")
         .json(&forged)

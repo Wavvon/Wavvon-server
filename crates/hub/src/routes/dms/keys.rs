@@ -2,8 +2,6 @@ use axum::http::StatusCode;
 
 use wavvon_identity::DmEnvelopeV3;
 
-use crate::auth::middleware::AuthUser;
-
 // ---------------------------------------------------------------------------
 // Signing-bytes helpers — delegate to the identity crate
 // ---------------------------------------------------------------------------
@@ -94,15 +92,17 @@ pub(super) fn check_envelope_shape(
 ///   `authoritative_sender`. Returns `None`.
 /// - `signer_cert` present: verifies the cert (master→subkey) and the
 ///   envelope signature against `cert.subkey_pubkey`. Returns
-///   `Some(cert.master_pubkey)` so the caller can bind it to
+///   `Some(cert.identity_id)` so the caller can bind it to
 ///   `authoritative_sender` however is appropriate for that call site —
 ///   this helper does not perform that binding itself, since it differs
 ///   between an authenticated session (trivial) and a federated request
 ///   (may need a device-registry lookup).
-pub(super) fn verify_envelope_sender(
+pub(super) async fn verify_envelope_sender(
+    state: &crate::state::AppState,
     env: &DmEnvelopeV3,
     authoritative_sender: &str,
-) -> Result<Option<String>, (StatusCode, String)> {
+    hint: Option<&str>,
+) -> Result<(), (StatusCode, String)> {
     if env.sender_pubkey != authoritative_sender {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -110,81 +110,85 @@ pub(super) fn verify_envelope_sender(
         ));
     }
     verify_tiered_signature(
+        state,
         &env.to_signing_bytes(),
         &env.signature_hex,
         env.signer_cert.as_ref(),
         authoritative_sender,
         "envelope",
+        hint,
     )
+    .await
 }
 
 /// The tiered check itself, for every payload a paired device can sign.
 ///
-/// Extracted because it is the same rule three times over — the 1:1 envelope,
-/// the group envelope and the sender-key distribution — and it had been
-/// implemented once. The other two verified against the canonical pubkey with
-/// no cert tier at all, which a paired device cannot produce a signature for:
-/// it holds its own subkey and the cert naming it, and nothing else. So group
-/// DMs did not work from any device except the one that created the identity,
-/// and neither did distributing the sender key needed to start one.
+/// A device signs with its own subkey and carries the cert naming it. The cert
+/// must belong to the sender (the identity id is the sender's key) and be live
+/// under the sender's control chain: the one this hub holds, or else the one
+/// the sender's hub serves (`hint`), which is verified and not stored.
 ///
 /// `what` names the payload in the error: three call sites all reporting
 /// "Invalid signature" would tell an operator nothing.
-pub(super) fn verify_tiered_signature(
+pub(super) async fn verify_tiered_signature(
+    state: &crate::state::AppState,
     msg: &[u8],
     signature_hex: &str,
     signer_cert: Option<&wavvon_identity::SubkeyCert>,
     authoritative_sender: &str,
     what: &str,
-) -> Result<Option<String>, (StatusCode, String)> {
+    hint: Option<&str>,
+) -> Result<(), (StatusCode, String)> {
     let sig_bytes = hex::decode(signature_hex)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Bad signature hex: {e}")))?;
+    let invalid = |e: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("Invalid {what} signature: {e}"),
+        )
+    };
 
     match signer_cert {
-        None => {
-            wavvon_identity::verify_signature(authoritative_sender, msg, &sig_bytes).map_err(
-                |e| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        format!("Invalid {what} signature: {e}"),
-                    )
-                },
-            )?;
-            Ok(None)
-        }
+        None => wavvon_identity::verify_signature(authoritative_sender, msg, &sig_bytes)
+            .map_err(|e| invalid(e.to_string())),
         Some(cert) => {
-            cert.verify()
+            if cert.identity_id != authoritative_sender {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "signer_cert does not belong to the sender".to_string(),
+                ));
+            }
+            verify_cert_live(state, cert, hint)
+                .await
                 .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid signer cert: {e}")))?;
-            wavvon_identity::verify_signature(&cert.subkey_pubkey, msg, &sig_bytes).map_err(
-                |e| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        format!("Invalid {what} signature: {e}"),
-                    )
-                },
-            )?;
-            Ok(Some(cert.master_pubkey.clone()))
+            wavvon_identity::verify_signature(&cert.subkey_pubkey, msg, &sig_bytes)
+                .map_err(|e| invalid(e.to_string()))
         }
     }
 }
 
-/// The binding half: a cert only speaks for the identity it belongs to.
-///
-/// Without it a valid cert from *any* identity would let its holder sign as
-/// this session — the signature checks out against that cert's subkey, and
-/// nothing has said the cert is this user's.
-pub(super) fn bind_cert_master(
-    cert_master: Option<String>,
-    user: &AuthUser,
-) -> Result<(), (StatusCode, String)> {
-    let Some(master) = cert_master else {
-        return Ok(());
-    };
-    if Some(master.as_str()) != user.master_pubkey.as_deref() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "signer_cert master does not match the authenticated session".to_string(),
-        ));
+/// Whether `cert` is live under its identity's chain, looked up here and then
+/// at `hint`.
+async fn verify_cert_live(
+    state: &crate::state::AppState,
+    cert: &wavvon_identity::SubkeyCert,
+    hint: Option<&str>,
+) -> Result<(), String> {
+    let id = &cert.identity_id;
+    if let Some(chain) = crate::identity_chain::load_chain(&state.db, id)
+        .await
+        .map_err(|(_, m)| m)?
+    {
+        if chain.verify_cert(cert).is_ok() {
+            return Ok(());
+        }
     }
-    Ok(())
+    let hub = hint.ok_or_else(|| "no control chain covers this cert".to_string())?;
+    let records = state
+        .federation_client
+        .get_control(hub, id)
+        .await
+        .map_err(|e| format!("could not read the control chain: {e}"))?;
+    let chain = wavvon_identity::verify_control_chain(id, &records).map_err(|e| e.to_string())?;
+    chain.verify_cert(cert).map_err(|e| e.to_string())
 }

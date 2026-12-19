@@ -3,11 +3,9 @@ use std::sync::Arc;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message as TsMessage;
-use wavvon_hub::auth::models::{ChallengeResponse, VerifyResponse};
 use wavvon_hub::routes::chat_models::ChannelResponse;
 use wavvon_hub::server;
 use wavvon_hub::state::AppState;
-use wavvon_identity::Identity;
 
 use crate::common;
 
@@ -32,63 +30,44 @@ async fn start_hub() -> (String, Arc<AppState>, common::TestDbGuard) {
     (url, state, guard)
 }
 
-async fn authenticate_http(base: &str, identity: &Identity) -> String {
-    let client = reqwest::Client::new();
-    let pub_key = identity.public_key_hex();
-
-    let resp: ChallengeResponse = client
-        .post(format!("{base}/auth/challenge"))
-        .json(&json!({ "public_key": pub_key }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-
-    let challenge_bytes = hex::decode(&resp.challenge).unwrap();
-    let signature =
-        identity.sign(&wavvon_identity::auth_challenge_signing_bytes(&challenge_bytes).unwrap());
-
-    let verify: VerifyResponse = client
-        .post(format!("{base}/auth/verify"))
-        .json(&json!({
-            "public_key": pub_key,
-            "challenge": resp.challenge,
-            "signature": hex::encode(signature.to_bytes()),
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-
-    verify.token
+/// A member as the hub sees one: an identity with a single certified device.
+struct User {
+    owner: crate::device_keys_flow::Owner,
+    device: crate::device_keys_flow::Device,
 }
 
-/// One device per identity for the whole test binary: the record a join
-/// carries and the id a key bundle is addressed to must agree.
-fn device_of(identity: &Identity) -> (Value, String) {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static DEVICES: OnceLock<Mutex<HashMap<String, (Value, String)>>> = OnceLock::new();
-    let mut map = DEVICES.get_or_init(Default::default).lock().unwrap();
-    map.entry(identity.public_key_hex())
-        .or_insert_with(|| {
-            let master = identity.master().unwrap();
-            let dev = crate::device_keys_flow::device(
-                &master,
-                crate::device_keys_flow::same_key(identity),
-                "test",
-            );
-            let record = dev.record(&master, crate::device_keys_flow::T0);
-            (serde_json::to_value(record).unwrap(), dev.device_id)
-        })
-        .clone()
+impl User {
+    fn generate() -> Self {
+        let owner = crate::device_keys_flow::Owner::new();
+        let device = crate::device_keys_flow::device(&owner, "test");
+        Self { owner, device }
+    }
+
+    fn public_key_hex(&self) -> String {
+        self.owner.id.clone()
+    }
 }
 
-fn join_msg(identity: &Identity, channel_id: &str) -> Value {
+async fn authenticate_http(base: &str, user: &User) -> String {
+    crate::device_keys_flow::http_device_token(
+        base,
+        &user.device.signer,
+        &user.device.cert,
+        &user.owner.records(),
+    )
+    .await
+}
+
+/// The record a join carries and the id a key bundle is addressed to.
+fn device_of(user: &User) -> (Value, String) {
+    let record = user.device.record(&user.owner, crate::device_keys_flow::T0);
+    (
+        serde_json::to_value(record).unwrap(),
+        user.device.device_id.clone(),
+    )
+}
+
+fn join_msg(identity: &User, channel_id: &str) -> Value {
     json!({
         "type": "voice_join",
         "channel_id": channel_id,
@@ -159,8 +138,8 @@ async fn next_msg_of_type(rx: &mut WsStream, msg_type: &str) -> Value {
 async fn key_offer_routed_to_recipient() {
     let (base, _state, _guard) = start_hub().await;
 
-    let id_a = Identity::generate();
-    let id_b = Identity::generate();
+    let id_a = User::generate();
+    let id_b = User::generate();
 
     let token_a = authenticate_http(&base, &id_a).await;
     let token_b = authenticate_http(&base, &id_b).await;
@@ -221,8 +200,8 @@ async fn key_offer_routed_to_recipient() {
 async fn voice_join_sends_key_request_to_existing_participants() {
     let (base, _state, _guard) = start_hub().await;
 
-    let id_a = Identity::generate();
-    let id_b = Identity::generate();
+    let id_a = User::generate();
+    let id_b = User::generate();
 
     let token_a = authenticate_http(&base, &id_a).await;
     let token_b = authenticate_http(&base, &id_b).await;
@@ -256,7 +235,7 @@ async fn voice_join_sends_key_request_to_existing_participants() {
 async fn key_offer_unknown_recipient_is_silently_dropped() {
     let (base, _state, _guard) = start_hub().await;
 
-    let id_a = Identity::generate();
+    let id_a = User::generate();
     let token_a = authenticate_http(&base, &id_a).await;
     let ch = create_channel(&base, &token_a, "enc-ch3").await;
 
@@ -316,8 +295,8 @@ async fn key_offer_unknown_recipient_is_silently_dropped() {
 async fn sender_id_present_in_key_received() {
     let (base, state, _guard) = start_hub().await;
 
-    let id_a = Identity::generate();
-    let id_b = Identity::generate();
+    let id_a = User::generate();
+    let id_b = User::generate();
 
     let token_a = authenticate_http(&base, &id_a).await;
     let token_b = authenticate_http(&base, &id_b).await;
@@ -396,8 +375,8 @@ async fn sender_id_present_in_key_received() {
 async fn a_closed_second_session_does_not_unregister_the_first() {
     let (base, state, _guard) = start_hub().await;
 
-    let id_a = Identity::generate();
-    let id_b = Identity::generate();
+    let id_a = User::generate();
+    let id_b = User::generate();
     let token_a = authenticate_http(&base, &id_a).await;
     let token_b = authenticate_http(&base, &id_b).await;
     let ch = create_channel(&base, &token_a, "enc-two-sessions").await;
@@ -458,8 +437,8 @@ async fn a_closed_second_session_does_not_unregister_the_first() {
 async fn a_key_offer_reaches_every_live_session_of_the_recipient() {
     let (base, _state, _guard) = start_hub().await;
 
-    let id_a = Identity::generate();
-    let id_b = Identity::generate();
+    let id_a = User::generate();
+    let id_b = User::generate();
     let token_a = authenticate_http(&base, &id_a).await;
     let token_b = authenticate_http(&base, &id_b).await;
     let ch = create_channel(&base, &token_a, "enc-fanout").await;
@@ -498,9 +477,9 @@ async fn a_key_offer_reaches_every_live_session_of_the_recipient() {
 #[tokio::test]
 async fn a_key_offer_from_outside_the_call_is_dropped() {
     let (base, _state, _guard) = start_hub().await;
-    let id_a = Identity::generate();
+    let id_a = User::generate();
     let token_a = authenticate_http(&base, &id_a).await;
-    let id_b = Identity::generate();
+    let id_b = User::generate();
     let token_b = authenticate_http(&base, &id_b).await;
     let ch = create_channel(&base, &token_a, "enc-gate").await;
 

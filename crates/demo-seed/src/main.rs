@@ -71,7 +71,6 @@ struct PersistedIdentity {
     /// reconstruct via ed25519_dalek::SigningKey::from_bytes.
     secret_key_hex: String,
     session_token: String,
-    recovery_phrase: String,
 }
 
 #[derive(Serialize)]
@@ -476,13 +475,11 @@ fn persisted(identity: &Identity, display_name: &str, token: &str) -> PersistedI
     PersistedIdentity {
         display_name: display_name.to_string(),
         public_key: identity.public_key_hex(),
-        // Recovery phrase (24 BIP39 words) is the durable backup; secret_key_hex
-        // is the raw key for tooling that wants to reconstruct the Identity
-        // directly; session token is ephemeral and only useful for the
-        // current hub run.
+        // secret_key_hex is the raw key for tooling that wants to reconstruct
+        // the Identity directly; session token is ephemeral and only useful for
+        // the current hub run.
         secret_key_hex: identity.secret_key_hex().to_string(),
         session_token: token.to_string(),
-        recovery_phrase: identity.recovery_phrase().to_string(),
     }
 }
 

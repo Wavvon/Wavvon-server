@@ -35,11 +35,12 @@ async fn member_who_exits(how: How) -> (common::TestHarness, String, String) {
 
     for sql in [
         "INSERT INTO push_subscriptions (user_pubkey, endpoint, p256dh, auth, created_at) VALUES ($1, 'https://push.example/1', 'k', 'a', 0)",
-        "INSERT INTO device_keys (master_pubkey, device_id, signer_pubkey, dh_pubkey_hex, record_json, issued_at, published_at, last_seen_at) VALUES ($1, 'd', 's', 'dh', '{}', 0, 0, 0)",
-        "INSERT INTO device_retirements (master_pubkey, device_id, retired_at, retirement_json, registered_at) VALUES ($1, 'd', 0, '{}', 0)",
-        "INSERT INTO prefs_blobs (master_pubkey, blob_version, ciphertext_hex, signature, updated_at) VALUES ($1, 1, 'c', 's', 0)",
-        "INSERT INTO home_hub_designations (master_pubkey, hubs_json, issued_at, sequence, signature, updated_at) VALUES ($1, '[]', 0, 1, 's', 0)",
-        "INSERT INTO recovery_settings (owner_pubkey, threshold, created_at) VALUES ($1, 1, 0)",
+        "INSERT INTO device_keys (identity_id, device_id, signer_pubkey, dh_pubkey_hex, record_json, issued_at, published_at, last_seen_at) VALUES ($1, 'd', 's', 'dh', '{}', 0, 0, 0)",
+        "INSERT INTO device_retirements (identity_id, device_id, retired_at, retirement_json, registered_at) VALUES ($1, 'd', 0, '{}', 0)",
+        "INSERT INTO prefs_blobs (identity_id, blob_version, ciphertext_hex, signature, updated_at) VALUES ($1, 1, 'c', 's', 0)",
+        "INSERT INTO home_hub_designations (identity_id, hubs_json, issued_at, sequence, signature, updated_at) VALUES ($1, '[]', 0, 1, 's', 0)",
+        "INSERT INTO identity_control (identity_id, sequence, kind, record_json, record_hash, received_at) VALUES ($1, 0, 'genesis', '{}', 'h', 0)",
+        "INSERT INTO controller_candidates (identity_id, candidate_pubkey, candidate_json, expires_at) VALUES ($1, 'c', '{}', 0)",
     ] {
         sqlx::query(sql).bind(&pk).execute(&db).await.unwrap();
     }
@@ -115,11 +116,12 @@ async fn assert_only_the_record_stays(how: How) {
 
     for table in [
         "push_subscriptions WHERE user_pubkey",
-        "device_keys WHERE master_pubkey",
-        "device_retirements WHERE master_pubkey",
-        "prefs_blobs WHERE master_pubkey",
-        "home_hub_designations WHERE master_pubkey",
-        "recovery_settings WHERE owner_pubkey",
+        "device_keys WHERE identity_id",
+        "device_retirements WHERE identity_id",
+        "prefs_blobs WHERE identity_id",
+        "home_hub_designations WHERE identity_id",
+        "identity_control WHERE identity_id",
+        "controller_candidates WHERE identity_id",
         "sessions WHERE public_key",
         "user_roles WHERE user_public_key",
     ] {

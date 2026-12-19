@@ -6,44 +6,40 @@ use axum::http::StatusCode;
 use axum::Json;
 use rand::RngCore;
 use sqlx::PgPool;
-use wavvon_identity::{SubkeyCert, AUTH_CHALLENGE_LEN};
+use wavvon_identity::{ControlChain, ControlRecord, SubkeyCert, AUTH_CHALLENGE_LEN};
 
 use crate::auth::models::{ChallengeRequest, ChallengeResponse, VerifyRequest, VerifyResponse};
 use crate::state::{AppState, PendingChallenge};
 
 /// Map an authenticating (subkey, optional cert) pair to a stable
-/// canonical user identity. Returns (canonical_pubkey, master_pubkey).
+/// canonical user identity. Returns (canonical_pubkey, identity_id, chain).
 ///
-/// - No cert: legacy single-key auth. Canonical = the auth pubkey.
-///   No master is recorded.
-/// - Cert + matching master already in users.master_pubkey: resolves
-///   to that user's canonical pubkey. This is the "second paired
-///   device finds existing user" case.
-/// - Cert + the auth pubkey already exists as a legacy user
-///   (master_pubkey IS NULL): treated as the legacy-user upgrade
-///   path — canonical stays the legacy pubkey so existing roles and
-///   memberships carry over, but the cert's master will be recorded.
-/// - Cert + neither: brand-new paired device. Canonical = the
-///   master pubkey.
+/// - No cert: single-key auth (hubs, peers, bots). Canonical = the auth
+///   pubkey, no identity recorded.
+/// - Cert: the identity id *is* the canonical pubkey (identity-control.md).
+///   The cert must be live under the control chain: the one presented, or the
+///   one this hub holds when that is higher — a stale chain never revives a
+///   cert a newer head killed. The chain is returned so the caller can store
+///   it once every admission gate has passed; a rejected sign-in leaves
+///   nothing behind.
 pub async fn resolve_canonical_identity(
     db: &PgPool,
     auth_pubkey: &str,
     cert: Option<&SubkeyCert>,
-) -> Result<(String, Option<String>), (StatusCode, String)> {
+    presented: Option<&[ControlRecord]>,
+) -> Result<(String, Option<String>, Option<ControlChain>), (StatusCode, String)> {
     // Checked here, against the key that signed the challenge: the session is
     // written under the canonical key, which for a paired device is the
-    // master, so a revocation (which names the device) can't be found from it.
+    // identity, so a revocation (which names the device) can't be found from it.
     if is_revoked(db, auth_pubkey).await? {
         return Err((StatusCode::UNAUTHORIZED, "Key has been revoked".to_string()));
     }
 
     let cert = match cert {
-        None => return Ok((auth_pubkey.to_string(), None)),
+        None => return Ok((auth_pubkey.to_string(), None, None)),
         Some(c) => c,
     };
-
-    cert.verify()
-        .map_err(|e| (StatusCode::UNAUTHORIZED, format!("Invalid cert: {e}")))?;
+    let identity_id = cert.identity_id.clone();
     if cert.subkey_pubkey != auth_pubkey {
         return Err((
             StatusCode::UNAUTHORIZED,
@@ -56,39 +52,36 @@ pub async fn resolve_canonical_identity(
     {
         return Err((StatusCode::UNAUTHORIZED, "Cert expired".to_string()));
     }
-    let master = cert.master_pubkey.clone();
-    if is_detached_paired_device(db, &master, auth_pubkey).await {
+
+    let submitted = match presented {
+        Some(records) if !records.is_empty() => Some(
+            crate::identity_chain::verify_submitted(&identity_id, records)
+                .map_err(|(_, m)| (StatusCode::UNAUTHORIZED, m))?,
+        ),
+        _ => None,
+    };
+    let stored = crate::identity_chain::load_chain(db, &identity_id).await?;
+    let chain = match (stored, submitted) {
+        (Some(s), Some(n)) if n.sequence() > s.sequence() => n,
+        (Some(s), _) => s,
+        (None, Some(n)) => n,
+        (None, None) => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "A cert needs the control chain it was issued under".to_string(),
+            ))
+        }
+    };
+    chain
+        .verify_cert(cert)
+        .map_err(|e| (StatusCode::UNAUTHORIZED, format!("Invalid cert: {e}")))?;
+    if is_detached_paired_device(db, &identity_id, auth_pubkey).await {
         return Err((
             StatusCode::UNAUTHORIZED,
             "Device was detached after being unused".to_string(),
         ));
     }
-
-    // Existing multi-device user?
-    if let Some(canonical) =
-        sqlx::query_scalar::<_, String>("SELECT public_key FROM users WHERE master_pubkey = $1")
-            .bind(&master)
-            .fetch_optional(db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
-    {
-        return Ok((canonical, Some(master)));
-    }
-
-    // Legacy user upgrading? (the auth subkey is the legacy pubkey)
-    let legacy_exists: Option<String> = sqlx::query_scalar(
-        "SELECT public_key FROM users WHERE public_key = $1 AND master_pubkey IS NULL",
-    )
-    .bind(auth_pubkey)
-    .fetch_optional(db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    if let Some(canonical) = legacy_exists {
-        return Ok((canonical, Some(master)));
-    }
-
-    // Brand-new paired device.
-    Ok((master.clone(), Some(master)))
+    Ok((identity_id.clone(), Some(identity_id), Some(chain)))
 }
 
 /// Whether `key` is a revoked device key. Fails closed: a lookup error refuses
@@ -107,9 +100,9 @@ pub async fn is_revoked(db: &PgPool, key: &str) -> Result<bool, (StatusCode, Str
 /// of its own hub, and a detached install is simply left out of fan-out.
 pub async fn is_detached_paired_device(db: &PgPool, master: &str, signer: &str) -> bool {
     let all_detached: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM device_keys WHERE master_pubkey = $1 AND signer_pubkey = $2)
+        "SELECT EXISTS (SELECT 1 FROM device_keys WHERE identity_id = $1 AND signer_pubkey = $2)
             AND NOT EXISTS (SELECT 1 FROM device_keys
-                             WHERE master_pubkey = $1 AND signer_pubkey = $2
+                             WHERE identity_id = $1 AND signer_pubkey = $2
                                AND detached_at IS NULL)",
     )
     .bind(master)
@@ -121,7 +114,7 @@ pub async fn is_detached_paired_device(db: &PgPool, master: &str, signer: &str) 
         return false;
     }
     let canonical: Option<String> =
-        sqlx::query_scalar("SELECT public_key FROM users WHERE master_pubkey = $1")
+        sqlx::query_scalar("SELECT public_key FROM users WHERE identity_id = $1")
             .bind(master)
             .fetch_optional(db)
             .await
@@ -239,8 +232,13 @@ pub async fn verify(
     // Multi-device: if a cert is presented, resolve to the canonical
     // user identity (master or, for legacy upgrades, the existing
     // legacy pubkey). Without a cert, the auth pubkey IS the canonical.
-    let (canonical_pubkey, master_pubkey) =
-        resolve_canonical_identity(&state.db, &req.public_key, req.subkey_cert.as_ref()).await?;
+    let (canonical_pubkey, identity_id, verified_chain) = resolve_canonical_identity(
+        &state.db,
+        &req.public_key,
+        req.subkey_cert.as_ref(),
+        req.control_chain.as_deref(),
+    )
+    .await?;
 
     // Voice in alliance channels (alliances.md): a member of an allied hub
     // redeeming a grant to join one of our shared voice rooms.
@@ -296,7 +294,7 @@ pub async fn verify(
     // see moderation::is_denied_by_federated_policy for the rules. A DB error
     // here fails closed (500) rather than silently admitting.
     {
-        let check_pubkey = master_pubkey.as_deref().unwrap_or(&canonical_pubkey);
+        let check_pubkey = identity_id.as_deref().unwrap_or(&canonical_pubkey);
         let denied =
             crate::routes::moderation::is_denied_by_federated_policy(&state.db, check_pubkey)
                 .await
@@ -367,7 +365,7 @@ pub async fn verify(
         let master_pk = req
             .subkey_cert
             .as_ref()
-            .map(|c| c.master_pubkey.clone())
+            .map(|c| c.identity_id.clone())
             .unwrap_or_else(|| req.public_key.clone());
         crate::routes::certs::holds_trusted_certificate(
             &state,
@@ -501,7 +499,7 @@ pub async fn verify(
     };
 
     // Record the device alongside the user row, now that every gate above has
-    // passed. `users.master_pubkey` is the link a home-hub lookup follows, but
+    // passed. `users.identity_id` is the link a home-hub lookup follows, but
     // the Devices screen lists `subkey_certs`, so writing one without the other
     // left a device linked to its master and absent from its owner's own list.
     //
@@ -509,27 +507,30 @@ pub async fn verify(
     // ban, invite and PoW gates: a rejected sign-in must not leave a row
     // behind. Best-effort — a registry write must not fail a sign-in that has
     // otherwise succeeded.
+    if let Some(chain) = verified_chain.as_ref() {
+        crate::identity_chain::accept_chain(&state.db, chain).await?;
+    }
     if let Some(cert) = req.subkey_cert.as_ref() {
         if let Err(e) = crate::routes::identity::upsert_subkey_cert(&state.db, cert).await {
             tracing::warn!("could not record device cert at auth: {e}");
         }
     }
 
-    // Upsert the canonical user row. COALESCE on master_pubkey means a
+    // Upsert the canonical user row. COALESCE on identity_id means a
     // row that already has a master keeps it — no second device with
     // a different cert can hijack an existing identity.
     sqlx::query(
-        "INSERT INTO users (public_key, first_seen_at, last_seen_at, approval_status, master_pubkey)
+        "INSERT INTO users (public_key, first_seen_at, last_seen_at, approval_status, identity_id)
          VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT(public_key) DO UPDATE SET
             last_seen_at = $6,
-            master_pubkey = COALESCE(users.master_pubkey, excluded.master_pubkey)",
+            identity_id = COALESCE(users.identity_id, excluded.identity_id)",
     )
     .bind(&canonical_pubkey)
     .bind(now)
     .bind(now)
     .bind(initial_status)
-    .bind(&master_pubkey)
+    .bind(&identity_id)
     .bind(now)
     .execute(&state.db)
     .await
@@ -616,7 +617,7 @@ pub async fn verify(
                     .await
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
             let mut candidates = vec![req.public_key.as_str(), canonical_pubkey.as_str()];
-            if let Some(master) = master_pubkey.as_deref() {
+            if let Some(master) = identity_id.as_deref() {
                 candidates.push(master);
             }
             matches!(bound, Some(Some(ref b)) if crate::routes::invites::redeemable_by(Some(b), &candidates))
@@ -777,7 +778,7 @@ pub async fn verify(
         match &req.invite_code {
             Some(code) => {
                 let mut candidates = vec![req.public_key.as_str(), canonical_pubkey.as_str()];
-                if let Some(master) = master_pubkey.as_deref() {
+                if let Some(master) = identity_id.as_deref() {
                     candidates.push(master);
                 }
                 let redemption =
@@ -904,7 +905,7 @@ pub async fn verify(
         tracing::info!(
             "User authenticated: canonical={} (cert={}, scope={})",
             &canonical_pubkey[..16],
-            master_pubkey.is_some(),
+            identity_id.is_some(),
             scope,
         );
     }

@@ -554,7 +554,7 @@ pub async fn user_history(
     perms.require(permissions::MODERATION_BAN_PERMANENT)?;
 
     let master: Option<String> =
-        sqlx::query_scalar("SELECT master_pubkey FROM users WHERE public_key = $1")
+        sqlx::query_scalar("SELECT identity_id FROM users WHERE public_key = $1")
             .bind(&pubkey)
             .fetch_optional(&state.db)
             .await
@@ -611,7 +611,7 @@ pub async fn raise_soft_flags(db: &sqlx::PgPool, only: Option<&str>) {
          JOIN federated_ban_sources fbs
            ON fbs.issuer_pubkey = fb.source_hub_pubkey AND fbs.policy = 'soft-flag'
          JOIN users u
-           ON COALESCE(u.master_pubkey, u.public_key) = fb.target_master_pubkey AND u.is_member
+           ON COALESCE(u.identity_id, u.public_key) = fb.target_master_pubkey AND u.is_member
          WHERE ($1::text IS NULL OR u.public_key = $1)
            AND NOT EXISTS (SELECT 1 FROM federated_ban_overrides o
                            WHERE o.target_pubkey = fb.target_master_pubkey

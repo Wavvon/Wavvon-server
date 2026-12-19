@@ -693,7 +693,7 @@ pub async fn join_with_invite(
     // one. This session already resolved to a canonical identity, and
     // `AuthUser` carries the master alongside it when one is known.
     let mut candidates = vec![user.public_key.as_str()];
-    if let Some(master) = user.master_pubkey.as_deref() {
+    if let Some(master) = user.identity_id.as_deref() {
         candidates.push(master);
     }
     if !redeemable_by(invite.bound_pubkey.as_deref(), &candidates) {

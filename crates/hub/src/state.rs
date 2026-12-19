@@ -257,7 +257,7 @@ impl Default for RateLimiters {
     }
 }
 
-/// `(issuer_pubkey, master_pubkey)` → `(fetched_at, portfolio)`.
+/// `(issuer_pubkey, identity_id)` → `(fetched_at, portfolio)`.
 pub type CertPortfolioCache =
     HashMap<(String, String), (i64, Vec<crate::routes::certs::Certification>)>;
 
@@ -273,7 +273,7 @@ pub struct AppState {
     /// `POST /ws/ticket` tickets: ticket -> (session token, expiry). Taken,
     /// never read twice, by the WebSocket handshake.
     pub ws_tickets: Mutex<HashMap<String, (String, Instant)>>,
-    /// `(issuer_pubkey, master_pubkey)` → `(fetched_at, portfolio)` for certs
+    /// `(issuer_pubkey, identity_id)` → `(fetched_at, portfolio)` for certs
     /// this hub pulled from a trusted issuer during admission
     /// (hub-certifications.md §11). Short-lived on purpose: a sibling that
     /// revokes is honoured within one TTL, and within a farm the fetch it
@@ -316,12 +316,6 @@ pub struct AppState {
     /// Multiple concurrent sharers per channel are allowed (multi-stream overlay).
     /// In-memory only — cleared on process restart.
     pub screen_shares: RwLock<HashMap<(String, String), ActiveShare>>,
-    /// Sender pubkey to master, as proven by a remote hub's device registry
-    /// (`dms::messages::resolve_master_binding`). Kept apart from
-    /// `users.master_pubkey` on purpose: sign-in maps a master-signed cert to
-    /// the row holding that column, so a binding a federation peer could
-    /// supply must never land there.
-    pub federated_masters: RwLock<HashMap<String, String>>,
     /// Device records fetched from a remote master's home hubs, reused for ten
     /// minutes (`routes::device_keys::REMOTE_CACHE_TTL`).
     pub remote_device_keys: RwLock<
@@ -406,6 +400,9 @@ pub struct AppState {
     /// (a pubkey is in at most one room). Verified at join; removed in
     /// `leave_voice`.
     pub voice_device_records: RwLock<HashMap<String, wavvon_identity::DeviceKeyRecord>>,
+    /// The control chain a joiner presented beside its record, for peers that
+    /// cannot fetch it (an alliance visitor's identity lives on another hub).
+    pub voice_device_chains: RwLock<HashMap<String, Vec<wavvon_identity::ControlRecord>>>,
     pub whisper_optouts: RwLock<HashSet<String>>,
 
     /// Pubkeys that currently own a live voice relay slot.
@@ -617,12 +614,16 @@ impl AppState {
     /// revocation lists a hub learns from home hubs; without this the revoked
     /// device keeps signing in there. Best effort: the farm verifies the
     /// signature itself, and the next revocation sync forwards it again.
-    pub fn forward_revocation_to_farm(&self, entry: &wavvon_identity::RevocationEntry) {
+    pub fn forward_revocation_to_farm(
+        &self,
+        entry: &wavvon_identity::RevocationEntry,
+        control: &[wavvon_identity::ControlRecord],
+    ) {
         let Some(farm_url) = self.farm_url.clone() else {
             return;
         };
         let client = self.http_client.clone();
-        let body = serde_json::to_value(entry).unwrap_or_default();
+        let body = serde_json::json!({ "entry": entry, "control": control });
         tokio::spawn(async move {
             if let Err(e) = client
                 .post(format!(
@@ -645,7 +646,7 @@ impl AppState {
     /// owner's other devices drop too and reconnect on their own.
     pub async fn close_sessions_of_revoked(&self, master: &str, subkey: &str) {
         match sqlx::query_scalar::<_, String>(
-            "SELECT public_key FROM users WHERE master_pubkey = $1 OR public_key = $2",
+            "SELECT public_key FROM users WHERE identity_id = $1 OR public_key = $2",
         )
         .bind(master)
         .bind(subkey)

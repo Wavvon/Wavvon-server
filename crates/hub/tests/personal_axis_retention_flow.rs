@@ -23,7 +23,7 @@ async fn seed(db: &PgPool, master: &str, designated: &[&str], at: i64) {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO subkey_certs (master_pubkey, subkey_pubkey, device_label, issued_at,
+        "INSERT INTO subkey_certs (identity_id, subkey_pubkey, device_label, issued_at,
             fallback_hubs_json, signature, registered_at)
          VALUES ($1, $2, 'd', 1, '[]', 'sig', $3)",
     )
@@ -60,20 +60,18 @@ async fn left(db: &PgPool, master: &str) -> [i64; 4] {
     .iter()
     .enumerate()
     {
-        out[i] = sqlx::query_scalar(&format!(
-            "SELECT COUNT(*) FROM {t} WHERE master_pubkey = $1"
-        ))
-        .bind(master)
-        .fetch_one(db)
-        .await
-        .unwrap();
+        out[i] = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {t} WHERE identity_id = $1"))
+            .bind(master)
+            .fetch_one(db)
+            .await
+            .unwrap();
     }
     out
 }
 
 async fn add_user(db: &PgPool, pk: &str, master: Option<&str>, member: bool) {
     sqlx::query(
-        "INSERT INTO users (public_key, first_seen_at, master_pubkey, is_member)
+        "INSERT INTO users (public_key, first_seen_at, identity_id, is_member)
          VALUES ($1, 1, $2, $3)",
     )
     .bind(pk)
@@ -209,7 +207,7 @@ async fn young_rows_survive_and_one_fresh_row_keeps_the_set() {
     let db = &h.state().db;
     seed(db, "young", &[], CUTOFF + 1).await;
     seed(db, "mixed", &[], OLD).await;
-    sqlx::query("UPDATE prefs_blobs SET updated_at = $1 WHERE master_pubkey = 'mixed'")
+    sqlx::query("UPDATE prefs_blobs SET updated_at = $1 WHERE identity_id = 'mixed'")
         .bind(CUTOFF + 1)
         .execute(db)
         .await

@@ -229,6 +229,10 @@ pub const CAPABILITIES: &[&str] = &[
     // `note`, and no longer `lang`: the field set changed, and the input
     // refuses unknown fields, so a client sends the new ones only here.
     "hub.widgets.layout",
+    // The identity is a stable id under a control chain held by one master
+    // device (identity-control.md): `GET`/`POST /identity/{id}/control`,
+    // controller candidates, and `control_chain` on `/auth/verify`.
+    "identity.control",
     // `GET /invite-clients` (public) lists the clients an invite offers, and
     // `/admin/invite-clients` lets `hub.settings` list, add, edit, reorder and
     // remove them. A client shows the editor only where this is present.
@@ -315,11 +319,6 @@ pub const CAPABILITIES: &[&str] = &[
     // Each `GET /permissions` entry carries `category`, the section a roles
     // screen shows it under. Without it a client shows one flat section.
     "permissions.categories",
-    // `GET /recovery/requests/to-attest` lists the open rotation requests
-    // that name the caller as a recovery contact, and a
-    // `recovery_attestation_requested` WebSocket event says when one opens.
-    // A client that does not see this string has only the request id the
-    // person recovering sends by other means, so it must keep that field.
     // Web Push for a closed web client (push.rs): `GET /push/vapid-key`,
     // `PUT`/`DELETE /push/subscriptions` with the client's notify modes. A
     // mention, a reply or a DM to a member with no socket open is pushed with
@@ -330,7 +329,6 @@ pub const CAPABILITIES: &[&str] = &[
     // mode counts as unset. An older hub ignores them and keeps a timed mute
     // silent until the client next re-sends its modes.
     "push.web.muteuntil",
-    "recovery.attest.requests",
     // `PUT /roles/order` reorders every role below the caller in one call.
     // Without it a client renumbers roles with one PATCH each, which can
     // half-apply, so it offers drag reordering only where this is present.
@@ -351,7 +349,7 @@ pub const CAPABILITIES: &[&str] = &[
     // no caps to show and ignores the declared values.
     "screenshare.limits",
     // `GET /hub/settings` carries `lobby_enabled` and `challenge_difficulty`,
-    // and each `GET /admin/recovery/pending` entry its `threshold`. Gated so a
+    // Gated so a
     // settings page shows the stored value only where the hub serves it; on an
     // older hub an absent field would read as the default, not as unknown.
     "settings.readback",

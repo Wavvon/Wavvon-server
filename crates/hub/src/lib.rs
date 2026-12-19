@@ -12,6 +12,7 @@ pub mod dm_worker;
 pub mod embedded_pg;
 pub mod farm_siblings;
 pub mod federation;
+pub mod identity_chain;
 pub mod lan;
 pub mod listen;
 pub mod outgoing_webhooks;

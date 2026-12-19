@@ -523,6 +523,10 @@ pub enum WsClientMessage {
         /// peers wrap nothing for it.
         #[serde(default)]
         device_record: Option<wavvon_identity::DeviceKeyRecord>,
+        /// The control chain the record verifies under, for a joiner this hub
+        /// holds no chain for (an alliance visitor). Relayed to peers.
+        #[serde(default)]
+        device_chain: Option<Vec<wavvon_identity::ControlRecord>>,
     },
     #[serde(rename = "voice_watch")]
     VoiceWatch { channel_id: String },
@@ -1082,10 +1086,10 @@ pub enum WsServerMessage {
     #[serde(rename = "roles_updated")]
     RolesUpdated,
 
-    /// To a recovery contact: a rotation request naming them as a contact
-    /// just opened. Clients refetch `GET /recovery/requests/to-attest`.
-    #[serde(rename = "recovery_attestation_requested")]
-    RecoveryAttestationRequested { request_id: String },
+    /// The identity's control chain moved (a transfer, a recovery or a new
+    /// controller). Sent to every open session of the identity.
+    #[serde(rename = "identity_control_changed")]
+    IdentityControlChanged { identity_id: String, sequence: u64 },
 
     /// Soundboard clip-played attribution (soundboard.md §1). Purely
     /// informational -- the server does not verify the clip was actually
@@ -1246,6 +1250,9 @@ pub struct VoiceParticipantInfo {
     /// voice key to. Absent for a keyless join.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_record: Option<wavvon_identity::DeviceKeyRecord>,
+    /// The chain the joiner presented with the record, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_chain: Option<Vec<wavvon_identity::ControlRecord>>,
 }
 
 #[derive(Serialize, Clone)]
