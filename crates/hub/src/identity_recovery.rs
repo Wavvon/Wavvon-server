@@ -254,7 +254,7 @@ pub enum Origin {
 
 /// What a request was made against must still be what the hub holds. A request
 /// that is not is voided on the spot.
-async fn ensure_current(
+pub(crate) async fn ensure_current(
     db: &PgPool,
     stored: &StoredRequest,
     chain: &ControlChain,

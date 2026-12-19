@@ -30,3 +30,35 @@ pub async fn peer_token(state: &AppState, url: &str) -> Option<String> {
 pub async fn forget_peer_token(state: &AppState, url: &str) {
     state.peer_tokens.write().await.remove(url);
 }
+
+/// POSTs `body` as JSON to `path` on the hub at `url`, authenticated as this
+/// hub (peer session), retrying once with a fresh session when the cached one
+/// was refused.
+pub async fn post_authed<T: serde::Serialize>(
+    state: &AppState,
+    url: &str,
+    path: &str,
+    body: &T,
+) -> anyhow::Result<()> {
+    let base = url.trim_end_matches('/');
+    for attempt in 0..2 {
+        let token = peer_token(state, base)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("cannot authenticate to {base}"))?;
+        let resp = state
+            .http_client
+            .post(format!("{base}{path}"))
+            .bearer_auth(token)
+            .json(body)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+            forget_peer_token(state, base).await;
+            continue;
+        }
+        resp.error_for_status()?;
+        return Ok(());
+    }
+    anyhow::bail!("{base} kept refusing this hub's session")
+}

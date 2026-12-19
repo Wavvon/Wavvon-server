@@ -329,12 +329,22 @@ pub const CAPABILITIES: &[&str] = &[
     // mode counts as unset. An older hub ignores them and keeps a timed mute
     // silent until the client next re-sends its modes.
     "push.web.muteuntil",
+    // The hub's admin can be a recovery guardian: the permission
+    // `identity.recovery.approve` decides at `/admin/identity-recovery`, and
+    // the hub signs an attestation for the approval.
+    "recovery.admin.guardian",
     // Recovery by guardians (identity-recovery-guardians.md): the signed
     // policy at `/identity/{id}/recovery-policy`, recovery requests opened at
     // any home hub and forwarded between them, factor proofs, the master's
     // cancel (refused once every guardian is proven), the vouch the running
     // hub signs when the wait ends, and the phrase lookup.
     "recovery.guardians",
+    // A passkey guardian is registered at this hub on the page it serves at
+    // `/recovery/passkey`, and proved there for a request.
+    "recovery.passkey",
+    // An authenticator-app guardian: enrolled here, the secret copied to every
+    // home hub, checked at the hub running the recovery.
+    "recovery.totp",
     // `PUT /roles/order` reorders every role below the caller in one call.
     // Without it a client renumbers roles with one PATCH each, which can
     // half-apply, so it offers drag reordering only where this is present.

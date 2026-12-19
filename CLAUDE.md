@@ -356,6 +356,15 @@ is *locked*: that hub refuses its cancel, a transfer and a new policy. A new hea
 other open request, and a recovery also deletes the identity's certs and sessions. The
 worker's `tick` takes `now`, so tests do not wait a day.
 
+**Guardian factors are set up by the master device only** (`require_master` in
+`routes/recovery_guardians.rs`: the session's device must be the head's controller subkey),
+and a policy is refused unless this hub already holds what it must check itself: the
+authenticator secret (`recovery_totp`, copied to every home hub by
+`POST /federation/recovery-totp/{id}`), the passkey credential registered on the page at
+`/recovery/passkey`, the friend's signed acceptance (`recovery_friend_guardians`). A code is
+checked only at the hub running the request. The hub admin is a guardian through the permission
+`identity.recovery.approve`.
+
 **Two-axis state model.** Community-axis state (channels, messages, roles) lives
 on community hubs. Personal-axis state (prefs, DM history, block/mute/ignore,
 home hub list, custom themes, drafts) lives on the user's home hub(s). Don't mix
