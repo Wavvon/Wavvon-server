@@ -1,0 +1,150 @@
+//! The recovery clock (`docs/docs/identity-recovery-flow.md` §1, steps 3 and 5):
+//! announces the requests this hub runs, signs the vouch once K factors are
+//! proven and the wait has elapsed, and expires what nobody completed.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use wavvon_identity::{RecoveryVouch, REQUEST_EXPIRY_SECONDS};
+
+use crate::auth::handlers::unix_timestamp;
+use crate::identity_chain;
+use crate::identity_recovery as recovery;
+use crate::state::AppState;
+
+const INTERVAL: Duration = Duration::from_secs(30);
+
+pub fn spawn(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(INTERVAL).await;
+            tick(&state, unix_timestamp()).await;
+        }
+    });
+}
+
+/// One pass at time `now` (unix seconds). Public for tests, which cannot wait
+/// out a day.
+pub async fn tick(state: &Arc<AppState>, now: i64) {
+    let own = state.hub_identity.public_key_hex();
+
+    let pending: Vec<String> = sqlx::query_scalar(
+        "SELECT request_hash FROM recovery_requests
+          WHERE state = 'open' AND running_hub = $1 AND clock_started_at IS NULL",
+    )
+    .bind(&own)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    for hash in pending {
+        recovery::announce(state, &hash).await;
+    }
+
+    if let Err(e) = sqlx::query(
+        "UPDATE recovery_requests SET state = 'expired'
+          WHERE state = 'open' AND clock_started_at IS NOT NULL
+            AND GREATEST(clock_started_at, opened_at) + wait_seconds + $1 < $2",
+    )
+    .bind(REQUEST_EXPIRY_SECONDS as i64)
+    .bind(now)
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!("recovery_worker: could not expire requests: {e}");
+    }
+
+    let due: Vec<String> = sqlx::query_scalar(
+        "SELECT r.request_hash FROM recovery_requests r
+          WHERE r.state = 'open' AND r.running_hub = $1 AND r.clock_started_at IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM recovery_vouches v WHERE v.request_hash = r.request_hash)",
+    )
+    .bind(&own)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    for hash in due {
+        if let Err((_, e)) = vouch_if_ready(state, &hash, now).await {
+            tracing::warn!("recovery_worker: {e}");
+        }
+    }
+}
+
+/// Signs the vouch of a request when K distinct factors are proven, the wait
+/// has elapsed on this hub's clock, no cancel has arrived and the head and the
+/// policy are still the ones the request was made against.
+async fn vouch_if_ready(
+    state: &Arc<AppState>,
+    request_hash: &str,
+    now: i64,
+) -> Result<(), recovery::ApiErr> {
+    let Some(stored) = recovery::load_request_by_hash(&state.db, request_hash).await? else {
+        return Ok(());
+    };
+    let identity_id = stored.request.identity_id.clone();
+    let Some(chain) = identity_chain::load_chain(&state.db, &identity_id).await? else {
+        return Ok(());
+    };
+    let Some(policy) = recovery::load_policy(&state.db, &identity_id).await? else {
+        return Ok(());
+    };
+    let current = stored.request.based_on_seq == chain.sequence()
+        && policy
+            .record_hash()
+            .is_ok_and(|h| h == stored.request.policy_hash);
+    if !current {
+        recovery::void_open(&state.db, &identity_id, None).await?;
+        return Ok(());
+    }
+    if stored.wait_ends_at().is_none_or(|end| now < end) {
+        return Ok(());
+    }
+    let proofs = recovery::load_proofs(&state.db, request_hash).await?;
+    if proofs.len() < policy.threshold as usize {
+        return Ok(());
+    }
+    let mut factor_ids: Vec<String> = proofs.iter().map(|p| p.factor_id().to_string()).collect();
+    factor_ids.sort();
+    factor_ids.dedup();
+
+    let own = state.hub_identity.public_key_hex();
+    let opened_at = stored.request.opened_at;
+    let vouched_at = now as u64;
+    let signature = hex::encode(
+        state
+            .hub_identity
+            .sign(&RecoveryVouch::signing_bytes(
+                &own,
+                request_hash,
+                &factor_ids,
+                opened_at,
+                vouched_at,
+            ))
+            .to_bytes(),
+    );
+    let vouch = RecoveryVouch {
+        hub_pubkey: own,
+        request_hash: request_hash.to_string(),
+        factor_ids,
+        opened_at,
+        vouched_at,
+        signature,
+    };
+    let json = serde_json::to_string(&vouch)
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    sqlx::query(
+        "INSERT INTO recovery_vouches (request_hash, vouch_json, vouched_at)
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+    )
+    .bind(request_hash)
+    .bind(&json)
+    .bind(now)
+    .execute(&state.db)
+    .await
+    .map_err(|e| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!("DB error: {e}"),
+        )
+    })?;
+    Ok(())
+}

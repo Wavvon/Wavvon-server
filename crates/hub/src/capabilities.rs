@@ -329,6 +329,12 @@ pub const CAPABILITIES: &[&str] = &[
     // mode counts as unset. An older hub ignores them and keeps a timed mute
     // silent until the client next re-sends its modes.
     "push.web.muteuntil",
+    // Recovery by guardians (identity-recovery-guardians.md): the signed
+    // policy at `/identity/{id}/recovery-policy`, recovery requests opened at
+    // any home hub and forwarded between them, factor proofs, the master's
+    // cancel (refused once every guardian is proven), the vouch the running
+    // hub signs when the wait ends, and the phrase lookup.
+    "recovery.guardians",
     // `PUT /roles/order` reorders every role below the caller in one call.
     // Without it a client renumbers roles with one PATCH each, which can
     // half-apply, so it offers drag reordering only where this is present.

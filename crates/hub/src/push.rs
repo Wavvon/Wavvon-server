@@ -341,6 +341,20 @@ pub fn notify_dm(
     });
 }
 
+/// A push about the identity itself (a recovery request), to every device
+/// that subscribed here.
+pub fn notify_identity(state: Arc<AppState>, identity_id: String, kind: &'static str) {
+    tokio::spawn(async move {
+        let payload = PushPayload {
+            hub: state.hub_identity.public_key_hex(),
+            kind,
+            channel_id: None,
+            conversation_id: None,
+        };
+        push_to(&state, &identity_id, None, &payload).await;
+    });
+}
+
 /// Public keys written out in full.
 fn mentioned_keys(content: &str) -> Vec<String> {
     let keys: HashSet<String> = content
