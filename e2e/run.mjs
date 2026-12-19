@@ -2924,53 +2924,77 @@ try {
     const u64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; };
     const str = (s) => Buffer.concat([u32(Buffer.byteLength(s)), Buffer.from(s)]);
 
-    // A member of `h`, optionally findable, optionally reachable (a master with
-    // a designation on this hub). Everything through routes.
+    const strVec = (v) => Buffer.concat([u32(v.length), ...v.map(str)]);
+
+    // The v1 control chain of a new identity (identity-control.md): the
+    // identity id is a one-time genesis key that signs record 0 and is then
+    // dropped; one controller key signs certs and the home hub list afterwards.
+    const newIdentity = (deviceKey) => {
+      const genesisKey = identity();
+      const controller = identity();
+      const issuedAt = Math.floor(Date.now() / 1000);
+      const genesisBytes = Buffer.concat([
+        Buffer.from("wavvon/identity-control/v1\0"), str(genesisKey.pubkey), u64(0), str(""),
+        str("genesis"), str(controller.pubkey), str(deviceKey.pubkey),
+        strVec([]), strVec([]), u64(issuedAt), str(""),
+      ]);
+      const record = {
+        identity_id: genesisKey.pubkey, sequence: 0, prev_hash: "", kind: "genesis",
+        controller_pubkey: controller.pubkey, controller_subkey: deviceKey.pubkey,
+        carried_subkeys: [], carried_records: [], issued_at: issuedAt, evidence_hash: "",
+        signature: genesisKey.sign(genesisBytes),
+      };
+      const certBytes = Buffer.concat([
+        Buffer.from("wavvon/subkey-cert/v2\0"), str(genesisKey.pubkey), u64(0),
+        str(deviceKey.pubkey), str("e2e"), u64(issuedAt), Buffer.from([0]), strVec([]),
+      ]);
+      const cert = {
+        identity_id: genesisKey.pubkey, control_seq: 0, subkey_pubkey: deviceKey.pubkey,
+        device_label: "e2e", issued_at: issuedAt, not_after: null, fallback_hubs: [],
+        signature: controller.sign(certBytes),
+      };
+      return { identityId: genesisKey.pubkey, controller, chain: [record], cert, issuedAt };
+    };
+
+    // A member of `h`, optionally findable, optionally reachable (an identity
+    // with a designation on this hub). Everything through routes. A reachable
+    // person joins with a cert and its control chain, so their roster key is
+    // the identity id; the others are bare keys.
     const person = async (h, ownerToken, name, { findable, designated }) => {
       const inv = await json(`${h.url}/invites`, {
         method: "POST", headers: auth(ownerToken), body: JSON.stringify({}),
       });
       check(inv.status === 200 || inv.status === 201, `invite on ${h.name}: ${JSON.stringify(inv.body)}`);
-      const id = identity();
-      const joined = await authenticate(h.url, id, { invite_code: inv.body.code });
+      const device = identity();
+      const made = designated ? newIdentity(device) : null;
+      const joined = await authenticate(h.url, device, {
+        invite_code: inv.body.code,
+        ...(made ? { subkey_cert: made.cert, control_chain: made.chain } : {}),
+      });
       checkEq(joined.status, 200, `${name} joins ${h.name}: ${JSON.stringify(joined.body)}`);
-      let token = joined.body.token;
+      const token = joined.body.token;
+      const rosterKey = made ? made.identityId : device.pubkey;
       const patch = await json(`${h.url}/me`, {
         method: "PATCH", headers: auth(token),
         body: JSON.stringify({ display_name: name, findable_by_allies: findable }),
       });
       checkEq(patch.status, 200, `${name} profile: ${JSON.stringify(patch.body)}`);
-      let master = null;
-      if (designated) {
-        master = identity();
-        const issuedAt = Math.floor(Date.now() / 1000);
-        const certBytes = Buffer.concat([
-          Buffer.from("wavvon/subkey-cert/v1\0"), str(master.pubkey), str(id.pubkey),
-          str("e2e"), u64(issuedAt), Buffer.from([0]), u32(0),
-        ]);
-        const cert = {
-          master_pubkey: master.pubkey, subkey_pubkey: id.pubkey, device_label: "e2e",
-          issued_at: issuedAt, not_after: null, fallback_hubs: [],
-          signature: master.sign(certBytes),
-        };
-        // Re-authenticating with the cert is what records the master here.
-        const again = await authenticate(h.url, id, { subkey_cert: cert });
-        checkEq(again.status, 200, `${name} presents a cert: ${JSON.stringify(again.body)}`);
-        token = again.body.token;
+      if (made) {
+        const hubs = [h.url];
         const listBytes = Buffer.concat([
-          Buffer.from("wavvon/home-hub-list/v1\0"), str(master.pubkey),
-          u32(1), str(h.url), u64(issuedAt), u64(1),
+          Buffer.from("wavvon/home-hub-list/v2\0"), str(made.identityId), u64(0),
+          strVec(hubs), u64(made.issuedAt), u64(1),
         ]);
-        const put = await json(`${h.url}/identity/${master.pubkey}/designation`, {
+        const put = await json(`${h.url}/identity/${made.identityId}/designation`, {
           method: "POST",
           body: JSON.stringify({
-            master_pubkey: master.pubkey, hubs: [h.url], issued_at: issuedAt,
-            sequence: 1, signature: master.sign(listBytes),
+            identity_id: made.identityId, control_seq: 0, hubs, issued_at: made.issuedAt,
+            sequence: 1, signature: made.controller.sign(listBytes),
           }),
         });
         checkEq(put.status, 200, `${name} designates ${h.name}: ${JSON.stringify(put.body)}`);
       }
-      return { id, token, master };
+      return { rosterKey, token, identityId: made ? made.identityId : null };
     };
 
     const world = {};
@@ -3025,10 +3049,10 @@ try {
         const r = await people(viaHub.url, viewer.token, world.key1);
         checkEq(r.status, 200, `browse via ${viaHub.name}: ${JSON.stringify(r.body)}`);
         checkEq(r.body.length, 1, `only Alice may appear (not Bob, not Carol): ${JSON.stringify(r.body)}`);
-        checkEq(r.body[0].public_key, world.alice.id.pubkey, "Alice's roster key");
-        checkEq(r.body[0].master_pubkey, world.alice.master.pubkey, "Alice's master, for DM routing");
+        checkEq(r.body[0].public_key, world.alice.rosterKey, "Alice's roster key (her identity id)");
+        checkEq(r.body[0].identity_id, world.alice.identityId, "Alice's identity, for DM routing");
         checkEq(r.body[0].display_name, "Alice", "name");
-        checkEq(Object.keys(r.body[0]).sort().join(), "avatar,display_name,master_pubkey,public_key", "nothing else leaves hub 1");
+        checkEq(Object.keys(r.body[0]).sort().join(), "avatar,display_name,identity_id,public_key", "nothing else leaves hub 1");
       }
       const search = await people(hub2.url, world.dana.token, world.key1, "&q=bob");
       checkEq(search.body.length, 0, `search must not surface a member who did not opt in: ${JSON.stringify(search.body)}`);
