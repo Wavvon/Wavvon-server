@@ -1786,6 +1786,48 @@ mod factors {
             .json();
         assert_eq!(listed[0]["datum"], datum.as_str());
 
+        // The recover screen finds the identity by the same passkey, with no
+        // session: only an assertion that verifies under the registered key
+        // names it. A wrong passkey leaves the lookup open for the right one;
+        // a result is given once.
+        let start: Value = t.server.post("/recovery/passkey/lookups").await.json();
+        assert_eq!(start["rp_id"], RP);
+        let token = start["lookup_id"].as_str().unwrap().to_string();
+        assert!(start["page_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/recovery/passkey?lookup={token}")));
+        let path = format!("/recovery/passkey/lookups/{token}");
+        let opts: Value = t.server.get(&path).await.json();
+        assert!(opts["identity_ids"].is_null());
+        let challenge = URL_SAFE_NO_PAD
+            .decode(opts["challenge"].as_str().unwrap())
+            .unwrap();
+        let impostor = Passkey {
+            key: p256::ecdsa::SigningKey::from_bytes(&[9u8; 32].into()).unwrap(),
+            credential_id: pk.credential_id.clone(),
+        };
+        let wrong: Value = t
+            .server
+            .post(&path)
+            .json(&json!({ "assertion": impostor.assertion(&challenge) }))
+            .await
+            .json();
+        assert_eq!(wrong["identity_ids"], json!([]));
+        assert!(t.server.get(&path).await.json::<Value>()["identity_ids"].is_null());
+        let body = json!({ "assertion": pk.assertion(&challenge) });
+        let found: Value = t.server.post(&path).json(&body).await.json();
+        assert_eq!(found["identity_ids"], json!([t.owner.id]));
+        t.server
+            .post(&path)
+            .json(&body)
+            .await
+            .assert_status(StatusCode::CONFLICT);
+        assert_eq!(
+            t.server.get(&path).await.json::<Value>()["identity_ids"],
+            json!([t.owner.id])
+        );
+
         t.phrases = vec![("phrase-1".to_string(), RecoveryPhrase::generate())];
         let passkey_factor = Factor {
             factor_id: "passkey-1".into(),
