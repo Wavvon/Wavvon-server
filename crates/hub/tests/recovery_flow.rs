@@ -997,6 +997,55 @@ mod two_hubs {
     }
 
     #[tokio::test]
+    async fn a_hub_dropped_from_the_home_hubs_forgets_the_recovery() {
+        let p = pair(2).await;
+        let claimant = Claimant::new();
+        let req = claimant.request(&p.owner, &p.policy, &p.list, &p.b.key, "req-1");
+        let r = send(
+            "POST",
+            format!("{}/identity/{}/recovery/requests", p.b.url, p.owner.id),
+            &req,
+        )
+        .await;
+        assert!(r.status().is_success());
+
+        // The owner keeps hub A only and tells hub A: hub A hands the list on.
+        let smaller = designation(&p.owner, &[&p.a.url], 2);
+        let r = send(
+            "POST",
+            format!("{}/identity/{}/designation", p.a.url, p.owner.id),
+            &smaller,
+        )
+        .await;
+        assert!(r.status().is_success());
+        let policy_at = |hub: &str| format!("{hub}/identity/{}/recovery-policy", p.owner.id);
+        common::eventually("hub B forgets the policy", || async {
+            reqwest::get(policy_at(&p.b.url)).await.unwrap().status() == 404
+        })
+        .await;
+        assert!(view(&p.b, &p.owner, "req-1").await.is_none());
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT (SELECT COUNT(*) FROM recovery_phrase_keys WHERE identity_id = $1)
+                  + (SELECT COUNT(*) FROM recovery_requests WHERE identity_id = $1)",
+        )
+        .bind(&p.owner.id)
+        .fetch_one(&p.b._state.db)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0);
+
+        // The old policy, which still names hub B, is refused there now.
+        let r = send("PUT", policy_at(&p.b.url), &p.policy).await;
+        assert!(!r.status().is_success());
+        // Hub A, still a home hub, keeps what it holds.
+        assert!(reqwest::get(policy_at(&p.a.url))
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+    }
+
+    #[tokio::test]
     async fn an_authenticator_secret_is_copied_to_the_other_home_hub() {
         let (a, b) = (start_hub().await, start_hub().await);
         for h in [&a, &b] {

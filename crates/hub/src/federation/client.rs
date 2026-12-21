@@ -686,6 +686,19 @@ impl FederationClient {
         Ok(())
     }
 
+    /// Hands a hub dropped from an identity's home hubs the list that drops
+    /// it: the signature is the master's, so any hub may carry it.
+    pub async fn post_designation(
+        &self,
+        base_url: &str,
+        identity_id: &str,
+        list: &wavvon_identity::HomeHubList,
+    ) -> Result<()> {
+        let base = base_url.trim_end_matches('/');
+        self.post_recovery_json(format!("{base}/identity/{identity_id}/designation"), list)
+            .await
+    }
+
     async fn post_recovery_json<T: serde::Serialize>(&self, url: String, body: &T) -> Result<()> {
         self.http
             .post(url)

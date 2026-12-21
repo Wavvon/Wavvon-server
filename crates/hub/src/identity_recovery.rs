@@ -808,6 +808,63 @@ pub fn forward_cancel(
 
 const OUTBOX_PROOF: &str = "proof";
 const OUTBOX_CANCEL: &str = "cancel";
+const OUTBOX_DESIGNATION: &str = "designation";
+
+/// Owes each hub dropped from the home hubs the list that drops it, so that it
+/// forgets the identity's recovery even if it is down now.
+pub fn forward_designation(state: &Arc<AppState>, dropped: Vec<String>, list: &HomeHubList) {
+    if dropped.is_empty() {
+        return;
+    }
+    let body = serde_json::to_string(list).unwrap_or_default();
+    enqueue(
+        state,
+        dropped,
+        list.identity_id.clone(),
+        OUTBOX_DESIGNATION,
+        None,
+        body,
+    );
+}
+
+/// Everything this hub holds to recover an identity: what a hub dropped from
+/// its home hubs must not keep. Its requests go too, so none can finish here.
+pub async fn forget_recovery(db: &PgPool, identity_id: &str) -> Result<(), ApiErr> {
+    let mut tx = db.begin().await.map_err(db_err)?;
+    for table in [
+        "recovery_proofs",
+        "recovery_vouches",
+        "recovery_totp_attempts",
+        "recovery_admin_decisions",
+    ] {
+        sqlx::query(&format!(
+            "DELETE FROM {table} WHERE request_hash IN
+               (SELECT request_hash FROM recovery_requests WHERE identity_id = $1)"
+        ))
+        .bind(identity_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    }
+    for table in [
+        "recovery_requests",
+        "recovery_cancels",
+        "recovery_policies",
+        "recovery_phrase_keys",
+        "recovery_passkeys",
+        "recovery_passkey_registrations",
+        "recovery_friend_guardians",
+        "recovery_totp",
+        "recovery_outbox",
+    ] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE identity_id = $1"))
+            .bind(identity_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+    }
+    tx.commit().await.map_err(db_err)
+}
 /// The longest a request can stay open: the longest wait (30 days) plus the
 /// expiry after it. Past that nothing owed is worth sending.
 const OUTBOX_MAX_AGE_SECS: i64 = 30 * 86_400 + REQUEST_EXPIRY_SECONDS as i64;
@@ -954,6 +1011,15 @@ async fn send_row(state: &Arc<AppState>, row: &OutboxRow) -> anyhow::Result<()> 
                     .await
             }
             Err(e) => Err(anyhow::anyhow!("unreadable cancel: {e}")),
+        },
+        (OUTBOX_DESIGNATION, _) => match serde_json::from_str::<HomeHubList>(body) {
+            Ok(list) => {
+                state
+                    .federation_client
+                    .post_designation(url, identity_id, &list)
+                    .await
+            }
+            Err(e) => Err(anyhow::anyhow!("unreadable home hub list: {e}")),
         },
         _ => Err(anyhow::anyhow!("unknown outbox row {kind}")),
     }
