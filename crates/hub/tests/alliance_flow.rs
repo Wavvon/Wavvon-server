@@ -928,6 +928,124 @@ async fn alliance_channel_messages_page_locally_and_through_federation() {
 }
 
 #[tokio::test]
+async fn alliance_channel_messages_carry_the_quote_and_the_sticker() {
+    let (hub_a_url, hub_a_state, _hub_a_guard) = start_hub("hub-a-quote").await;
+    let (hub_b_url, _hub_b_state, _hub_b_guard) = start_hub("hub-b-quote").await;
+    let client = reqwest::Client::new();
+
+    let user_a = Identity::generate();
+    let token_a = authenticate_user(&hub_a_url, &user_a).await;
+    let user_b = Identity::generate();
+    let token_b = authenticate_user(&hub_b_url, &user_b).await;
+
+    let alliance = create_alliance_named(&client, &hub_a_url, &token_a, "Quote Pact").await;
+    let channel = create_channel(&client, &hub_a_url, &token_a, json!({ "name": "chat" })).await;
+    let resp = client
+        .post(format!("{hub_a_url}/alliances/{}/channels", alliance.id))
+        .bearer_auth(&token_a)
+        .json(&json!({ "channel_id": channel.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let invite: AllianceInviteResponse = client
+        .post(format!("{hub_a_url}/alliances/{}/invite", alliance.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{hub_b_url}/alliances/join"))
+        .bearer_auth(&token_b)
+        .json(&json!({
+            "inviter_hub_url": hub_a_url,
+            "alliance_id": alliance.id,
+            "invite_token": invite.token,
+            "own_hub_url": hub_b_url,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let post = |body: serde_json::Value| {
+        let client = client.clone();
+        let url = format!("{hub_a_url}/channels/{}/messages", channel.id);
+        let token = token_a.clone();
+        async move {
+            let resp = client
+                .post(url)
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 201);
+            resp.json::<MessageResponse>().await.unwrap()
+        }
+    };
+    let parent = post(json!({ "content": "the question" })).await;
+    post(json!({ "content": "the answer", "reply_to": parent.id })).await;
+    let sticky = post(json!({ "content": "" })).await;
+    // A sticker message, written the way a send leaves it: the bytes are
+    // not needed to read the reference back.
+    let now = 1_700_000_000_i64;
+    sqlx::query(
+        "INSERT INTO stickers (id, sha256, name, mime, size_bytes, width, height, uploader, created_at, last_used_at)
+         VALUES ('stk1', $1, 'wave', 'image/webp', 10, 64, 64, $2, $3, $3)",
+    )
+    .bind("ab".repeat(32))
+    .bind(user_a.public_key_hex())
+    .bind(now)
+    .execute(&hub_a_state.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE messages SET sticker_id = 'stk1' WHERE id = $1")
+        .bind(&sticky.id)
+        .execute(&hub_a_state.db)
+        .await
+        .unwrap();
+
+    for (hub_url, token) in [(&hub_a_url, &token_a), (&hub_b_url, &token_b)] {
+        let page: Vec<MessageResponse> = client
+            .get(format!(
+                "{hub_url}/alliances/{}/channels/{}/messages",
+                alliance.id, channel.id
+            ))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let answer = page.iter().find(|m| m.content == "the answer").unwrap();
+        let quote = answer
+            .reply_to
+            .as_ref()
+            .unwrap_or_else(|| panic!("the quote, read from {hub_url}"));
+        assert_eq!(quote.message_id, parent.id);
+        assert_eq!(quote.content_preview, "the question");
+        let sticker = page
+            .iter()
+            .find(|m| m.id == sticky.id)
+            .and_then(|m| m.sticker.as_ref())
+            .unwrap_or_else(|| panic!("the sticker, read from {hub_url}"));
+        assert_eq!(sticker.name, "wave");
+        // Read through the alliance, the bytes stay on the hub that holds them.
+        let expected = if hub_url == &hub_a_url {
+            format!("/stickers/{}", "ab".repeat(32))
+        } else {
+            format!("{hub_a_url}/stickers/{}", "ab".repeat(32))
+        };
+        assert_eq!(sticker.url, expected);
+    }
+}
+
+#[tokio::test]
 async fn share_banner_channel_lists_type_but_rejects_messages() {
     let (hub_url, _hub_state, _hub_guard) = start_hub("hub-a").await;
     let client = reqwest::Client::new();
