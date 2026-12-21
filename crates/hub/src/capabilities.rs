@@ -333,6 +333,10 @@ pub const CAPABILITIES: &[&str] = &[
     // `identity.recovery.approve` decides at `/admin/identity-recovery`, and
     // the hub signs an attestation for the approval.
     "recovery.admin.guardian",
+    // The admins' own text on how they decide as a guardian: `recovery_admin_text`
+    // in `PATCH /hub` and `GET /hub/settings`, `admin_guardian_text` in
+    // `GET /identity/{id}/recovery/guardians`.
+    "recovery.admin.guardian_text",
     // Recovery by guardians (identity-recovery-guardians.md): the signed
     // policy at `/identity/{id}/recovery-policy`, recovery requests opened at
     // any home hub and forwarded between them, factor proofs, the master's
