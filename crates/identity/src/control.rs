@@ -486,6 +486,16 @@ impl ControlChain {
         if entry.control_seq != self.sequence() {
             bail!("revocation is from an older era");
         }
+        // Only the shape: a cert a hub never saw is still revoked there, so
+        // that a device unlinked everywhere is refused by every home hub.
+        let is_key = entry.subkey_pubkey.len() == 64
+            && entry
+                .subkey_pubkey
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !is_key {
+            bail!("subkey_pubkey must be a public key: 64 lowercase hex");
+        }
         self.verify_controller_signature(
             entry.control_seq,
             &entry.to_signing_bytes(),
