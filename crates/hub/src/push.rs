@@ -355,6 +355,21 @@ pub fn notify_identity(state: Arc<AppState>, identity_id: String, kind: &'static
     });
 }
 
+/// A push to each member who decides admin recovery approvals here.
+pub fn notify_members(state: Arc<AppState>, members: Vec<String>, kind: &'static str) {
+    tokio::spawn(async move {
+        let payload = PushPayload {
+            hub: state.hub_identity.public_key_hex(),
+            kind,
+            channel_id: None,
+            conversation_id: None,
+        };
+        for pk in members {
+            push_to(&state, &pk, None, &payload).await;
+        }
+    });
+}
+
 /// Public keys written out in full.
 fn mentioned_keys(content: &str) -> Vec<String> {
     let keys: HashSet<String> = content
