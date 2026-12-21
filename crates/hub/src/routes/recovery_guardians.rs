@@ -226,6 +226,9 @@ pub struct Guardians {
     pub friends: Vec<FriendRow>,
     /// This hub offers the admin guardian (capability `recovery.admin.guardian`).
     pub offers_admin_guardian: bool,
+    /// How this hub's admins decide, in their words; `None` when they wrote
+    /// nothing. Capability `recovery.admin.guardiantext`.
+    pub admin_guardian_text: Option<String>,
     pub hub_pubkey: String,
 }
 
@@ -258,6 +261,7 @@ pub async fn get_guardians(
         passkeys: passkeys_here(&state, &identity_id).await?,
         friends: friend_rows(&state, &identity_id).await?,
         offers_admin_guardian: true,
+        admin_guardian_text: crate::routes::hub::read_recovery_admin_text(&state.db).await,
         hub_pubkey: state.hub_identity.public_key_hex(),
     }))
 }
