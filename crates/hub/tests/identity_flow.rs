@@ -533,6 +533,31 @@ async fn revocation_post_and_list() {
 }
 
 #[tokio::test]
+async fn revocation_refuses_a_subkey_that_is_not_a_key() {
+    let server = common::setup().await;
+    let (owner, _) = joined(&server).await;
+    for subkey in ["zz", &"AB".repeat(32), &"ab".repeat(33)] {
+        let entry = RevocationEntry::issue(
+            &owner.controller,
+            &owner.id,
+            owner.chain.sequence(),
+            subkey,
+            42,
+        );
+        server
+            .post(&format!("/identity/{}/revocations", owner.id))
+            .json(&entry)
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+    }
+    let entries: Vec<RevocationEntry> = server
+        .get(&format!("/identity/{}/revocations", owner.id))
+        .await
+        .json();
+    assert!(entries.is_empty());
+}
+
+#[tokio::test]
 async fn revocation_refuses_a_non_controller_and_an_older_era() {
     let server = common::setup().await;
     let (owner, _) = joined(&server).await;

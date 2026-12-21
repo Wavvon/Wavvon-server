@@ -98,10 +98,15 @@ async fn sync_one(state: &AppState, identity_id: &str, home_hub_url: &str) {
     };
 
     for entry in &entries {
-        // Verify signature before trusting the data.
-        if entry.identity_id != identity_id || chain.verify_revocation(entry).is_err() {
+        // Verify the shape and the signature before trusting the data.
+        let verdict = if entry.identity_id != identity_id {
+            Err(anyhow::anyhow!("revocation is for another identity"))
+        } else {
+            chain.verify_revocation(entry)
+        };
+        if let Err(e) = verdict {
             tracing::warn!(
-                "subkey_revocation_worker: invalid signature in revocation from {home_hub_url}, skipping"
+                "subkey_revocation_worker: bad revocation from {home_hub_url} ({e}), skipping"
             );
             continue;
         }
