@@ -913,7 +913,7 @@ fn enqueue(
                 Err(e) => tracing::warn!("could not keep a recovery {kind} for {url}: {e}"),
             }
         }
-        deliver_rows(&state, rows, now).await;
+        deliver_rows(&state, rows, now, now + OUTBOX_LEASE_SECS).await;
     });
 }
 
@@ -960,13 +960,13 @@ pub async fn deliver_outbox(state: &Arc<AppState>, now: i64) {
             return;
         }
     };
-    deliver_rows(state, rows, now).await;
+    deliver_rows(state, rows, now, now + OUTBOX_LEASE_SECS).await;
 }
 
 /// Sends rows already taken: a few hubs at once, one row at a time per hub. A
 /// hub that does not answer at all costs one timeout per pass: its other rows
 /// wait for the next one without being tried.
-async fn deliver_rows(state: &Arc<AppState>, rows: Vec<OutboxRow>, now: i64) {
+async fn deliver_rows(state: &Arc<AppState>, rows: Vec<OutboxRow>, now: i64, held: i64) {
     let mut by_hub: std::collections::BTreeMap<String, Vec<OutboxRow>> = Default::default();
     for row in rows {
         by_hub.entry(row.1.clone()).or_default().push(row);
@@ -976,19 +976,50 @@ async fn deliver_rows(state: &Arc<AppState>, rows: Vec<OutboxRow>, now: i64) {
             let mut unreachable = false;
             for row in rows {
                 if unreachable {
-                    settle(state, &row, now, None).await;
+                    settle(state, &row, now, held, None).await;
                     continue;
                 }
+                // A pass can outlast its lease (one slow hub, many rows): the
+                // row is taken again just before it goes, and one another
+                // pass took meanwhile is left to it.
+                let Some(held) = renew(state, row.0, held, now).await else {
+                    continue;
+                };
                 let sent = send_row(state, &row).await;
                 unreachable = sent.as_ref().is_err_and(|e| {
                     refusal_status(e).is_none()
                         && e.chain()
                             .any(|c| c.downcast_ref::<reqwest::Error>().is_some())
                 });
-                settle(state, &row, now, Some(sent)).await;
+                settle(state, &row, now, held, Some(sent)).await;
             }
         })
         .await;
+}
+
+/// The clock a pass reads: the wall clock, or the time a test hands it.
+fn pass_clock(now: i64) -> i64 {
+    unix_timestamp().max(now)
+}
+
+/// Holds a row for another lease if this pass still holds it; None when
+/// another pass took it once this pass's lease ran out.
+async fn renew(state: &Arc<AppState>, id: i64, held: i64, now: i64) -> Option<i64> {
+    let lease = pass_clock(now) + OUTBOX_LEASE_SECS;
+    match sqlx::query("UPDATE recovery_outbox SET next_at = $3 WHERE id = $1 AND next_at = $2")
+        .bind(id)
+        .bind(held)
+        .bind(lease)
+        .execute(&state.db)
+        .await
+    {
+        Ok(r) if r.rows_affected() == 1 => Some(lease),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!("recovery outbox: {e}");
+            None
+        }
+    }
 }
 
 async fn send_row(state: &Arc<AppState>, row: &OutboxRow) -> anyhow::Result<()> {
@@ -1031,6 +1062,7 @@ async fn settle(
     state: &Arc<AppState>,
     row: &OutboxRow,
     now: i64,
+    held: i64,
     sent: Option<anyhow::Result<()>>,
 ) {
     let (id, url, _, kind, _, _, attempts, created_at) = row;
@@ -1054,8 +1086,9 @@ async fn settle(
         None => now - created_at > OUTBOX_MAX_AGE_SECS,
     };
     let result = if done {
-        sqlx::query("DELETE FROM recovery_outbox WHERE id = $1")
+        sqlx::query("DELETE FROM recovery_outbox WHERE id = $1 AND next_at = $2")
             .bind(id)
+            .bind(held)
             .execute(&state.db)
             .await
     } else {
@@ -1063,11 +1096,14 @@ async fn settle(
         if let Some(Err(e)) = &sent {
             tracing::debug!("could not send a recovery {kind} to {url} yet: {e}");
         }
+        // From when it was tried, not from when the pass began.
         sqlx::query(
-            "UPDATE recovery_outbox SET attempts = attempts + 1, next_at = $2 WHERE id = $1",
+            "UPDATE recovery_outbox SET attempts = attempts + 1, next_at = $2
+              WHERE id = $1 AND next_at = $3",
         )
         .bind(id)
-        .bind(now + wait)
+        .bind(pass_clock(now) + wait)
+        .bind(held)
         .execute(&state.db)
         .await
     };
