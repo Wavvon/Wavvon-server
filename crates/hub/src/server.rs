@@ -119,6 +119,12 @@ pub fn create_router_full(
 ) -> Router {
     let auth_limiter = RateLimiter::new(Config::auth(), trusted_proxy);
     let write_limiter = RateLimiter::new(Config::WRITE, trusted_proxy);
+    // Anyone may open a recovery request, and each one is a row and a notice
+    // to the owner's devices: it costs what a sign-in costs.
+    let recovery_open_limiter = RateLimiter::new(Config::auth(), trusted_proxy);
+    // A running hub forwards every request opened there; its outbox retries
+    // a 429, so a burst only delays it.
+    let recovery_forward_limiter = RateLimiter::new(Config::INBOX, trusted_proxy);
 
     // `GET /join/{code}` answers a browser with the web client and a program
     // with JSON, so it needs the index bytes. Cloned out before the builder
@@ -859,8 +865,12 @@ pub fn create_router_full(
         )
         .route(
             "/identity/{pubkey}/recovery/requests",
-            get(routes::recovery_requests::list_requests)
-                .post(routes::recovery_requests::post_open),
+            get(routes::recovery_requests::list_requests).merge(
+                post(routes::recovery_requests::post_open).layer(from_fn(move |req, next| {
+                    let l = recovery_open_limiter.clone();
+                    async move { rate_limit::enforce(l, req, next).await }
+                })),
+            ),
         )
         .route(
             "/identity/{pubkey}/recovery/requests/{request_id}",
@@ -876,7 +886,14 @@ pub fn create_router_full(
         )
         .route(
             "/federation/recovery/{pubkey}/request",
-            post(routes::recovery_requests::post_federated_request),
+            // Anyone can post here too, naming another home hub as the running
+            // hub: the same cost per IP as opening one directly.
+            post(routes::recovery_requests::post_federated_request).layer(from_fn(
+                move |req, next| {
+                    let l = recovery_forward_limiter.clone();
+                    async move { rate_limit::enforce(l, req, next).await }
+                },
+            )),
         )
         .route(
             "/federation/recovery/{pubkey}/request/{request_id}/proof",
