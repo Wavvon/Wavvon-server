@@ -29,6 +29,7 @@ async fn open(
     let (stored, created) = recovery::accept_request(state, identity_id, req, origin).await?;
     if created && stored.is_open() {
         recovery::notify_request(state, &stored).await;
+        crate::routes::recovery_guardians::notify_admins(state, &stored).await;
         if origin == Origin::Direct {
             let state = state.clone();
             let hash = stored.request_hash.clone();

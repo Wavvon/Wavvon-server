@@ -1032,6 +1032,7 @@ mod factors {
     use p256::pkcs8::EncodePublicKey;
     use sha2::{Digest, Sha256};
     use totp_rs::{Algorithm, Secret, TOTP};
+    use wavvon_hub::routes::chat_models::WsServerMessage;
     use wavvon_identity::{friend_commitment, GuardianAcceptance, GuardianApproval, Identity};
 
     const RP: &str = "hub-a.test";
@@ -1523,14 +1524,56 @@ mod factors {
             2,
         )
         .await;
+        // Whoever decides here is told when a request names this hub's admin;
+        // a member without the permission is not.
+        let member = Identity::generate();
+        let member_token = common::authenticate(&t.server, &member).await;
+        let socket = |key: String| {
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            let state = t.server.state();
+            async move {
+                state
+                    .ws_key_senders
+                    .write()
+                    .await
+                    .entry(key)
+                    .or_default()
+                    .insert("s".into(), tx);
+                rx
+            }
+        };
+        let mut decider = socket(t.owner.id.clone()).await;
+        let mut bystander = socket(member.public_key_hex()).await;
+
         let claimant = Claimant::new();
         let (req, _) = t.open(&claimant, "req-1").await;
         let hash = req.request_hash().unwrap();
         t.prove(&req, 0).await;
 
+        let mut told = false;
+        while let Ok(msg) = decider.try_recv() {
+            if let WsServerMessage::RecoveryAdminDecisionNeeded {
+                request_hash,
+                factor_id,
+                ..
+            } = msg
+            {
+                assert_eq!(
+                    (request_hash.as_str(), factor_id.as_str()),
+                    (hash.as_str(), "admin-1")
+                );
+                told = true;
+            }
+        }
+        assert!(told, "the deciding member was not told");
+        while let Ok(msg) = bystander.try_recv() {
+            assert!(
+                !matches!(msg, WsServerMessage::RecoveryAdminDecisionNeeded { .. }),
+                "a member without the permission was told"
+            );
+        }
+
         // A member without the permission sees nothing and decides nothing.
-        let member = Identity::generate();
-        let member_token = common::authenticate(&t.server, &member).await;
         t.server
             .get("/admin/identity-recovery")
             .authorization_bearer(&member_token)
