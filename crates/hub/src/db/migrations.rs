@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 57;
+pub const SCHEMA_VERSION: i32 = 58;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1325,6 +1325,22 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             }
         }
         57 => {
+            // Finding an identity by a discoverable passkey on the recover
+            // screen (identity-recovery-flow.md §1): one row per ceremony,
+            // the identity ids it found once the page has reported.
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS recovery_passkey_lookups (
+                    token         TEXT PRIMARY KEY,
+                    challenge_hex TEXT NOT NULL,
+                    rp_id         TEXT NOT NULL,
+                    expires_at    BIGINT NOT NULL,
+                    found_json    TEXT
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        58 => {
             // Proofs and cancels this hub owes the other home hubs, kept until
             // each one has taken them (identity-recovery-flow.md §1).
             sqlx::query(

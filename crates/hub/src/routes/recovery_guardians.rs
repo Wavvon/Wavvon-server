@@ -224,7 +224,7 @@ pub struct Guardians {
     /// The passkey credentials registered at this hub.
     pub passkeys: Vec<PasskeyHere>,
     pub friends: Vec<FriendRow>,
-    /// This hub offers the admin guardian (capability `recovery.admin_guardian`).
+    /// This hub offers the admin guardian (capability `recovery.admin.guardian`).
     pub offers_admin_guardian: bool,
     pub hub_pubkey: String,
 }
@@ -643,6 +643,60 @@ async fn friend_hubs(state: &AppState, friend_id: &str, hints: &[String]) -> Vec
 /// Asks every friend guardian of the policy to approve a request this hub
 /// runs. Best effort: a friend who cannot be reached is simply not asked, and
 /// the master sees which factors were proven.
+/// Tells the members who decide admin approvals here (`identity.recovery.approve`,
+/// the owner included) that a request names this hub's admin as a guardian.
+/// A socket event and a push; nothing when the policy names no admin here.
+pub async fn notify_admins(state: &Arc<AppState>, stored: &StoredRequest) {
+    let identity_id = &stored.request.identity_id;
+    let Ok(Some(policy)) = recovery::load_policy(&state.db, identity_id).await else {
+        return;
+    };
+    let own = state.hub_identity.public_key_hex();
+    let factors: Vec<&str> = policy
+        .factors
+        .iter()
+        .filter(|f| f.kind == FactorKind::Admin && f.admin_hub.as_deref() == Some(own.as_str()))
+        .map(|f| f.factor_id.as_str())
+        .collect();
+    if factors.is_empty() {
+        return;
+    }
+    let deciders: Vec<String> = match sqlx::query_scalar(
+        "SELECT DISTINCT user_public_key FROM member_roles
+          WHERE role_id = $1
+             OR role_id IN (SELECT role_id FROM role_permissions WHERE permission = $2)",
+    )
+    .bind(permissions::BUILTIN_OWNER_ROLE_ID)
+    .bind(IDENTITY_RECOVERY_APPROVE)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("could not list the recovery deciders: {e}");
+            return;
+        }
+    };
+    for pk in &deciders {
+        for factor_id in &factors {
+            let _ = state
+                .send_to_user(
+                    pk,
+                    crate::routes::chat_models::WsServerMessage::RecoveryAdminDecisionNeeded {
+                        identity_id: identity_id.clone(),
+                        request_id: stored.request.request_id.clone(),
+                        request_hash: stored.request_hash.clone(),
+                        factor_id: (*factor_id).to_string(),
+                        device_label: stored.request.device_label.clone(),
+                        opened_at: stored.request.opened_at,
+                    },
+                )
+                .await;
+        }
+    }
+    crate::push::notify_members(state.clone(), deciders, "identity_recovery_admin");
+}
+
 pub async fn notify_friends(state: &Arc<AppState>, stored: &StoredRequest) {
     let identity_id = &stored.request.identity_id;
     let Ok(Some(policy)) = recovery::load_policy(&state.db, identity_id).await else {

@@ -1090,6 +1090,7 @@ mod factors {
     use p256::pkcs8::EncodePublicKey;
     use sha2::{Digest, Sha256};
     use totp_rs::{Algorithm, Secret, TOTP};
+    use wavvon_hub::routes::chat_models::WsServerMessage;
     use wavvon_identity::{friend_commitment, GuardianAcceptance, GuardianApproval, Identity};
 
     const RP: &str = "hub-a.test";
@@ -1581,14 +1582,56 @@ mod factors {
             2,
         )
         .await;
+        // Whoever decides here is told when a request names this hub's admin;
+        // a member without the permission is not.
+        let member = Identity::generate();
+        let member_token = common::authenticate(&t.server, &member).await;
+        let socket = |key: String| {
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            let state = t.server.state();
+            async move {
+                state
+                    .ws_key_senders
+                    .write()
+                    .await
+                    .entry(key)
+                    .or_default()
+                    .insert("s".into(), tx);
+                rx
+            }
+        };
+        let mut decider = socket(t.owner.id.clone()).await;
+        let mut bystander = socket(member.public_key_hex()).await;
+
         let claimant = Claimant::new();
         let (req, _) = t.open(&claimant, "req-1").await;
         let hash = req.request_hash().unwrap();
         t.prove(&req, 0).await;
 
+        let mut told = false;
+        while let Ok(msg) = decider.try_recv() {
+            if let WsServerMessage::RecoveryAdminDecisionNeeded {
+                request_hash,
+                factor_id,
+                ..
+            } = msg
+            {
+                assert_eq!(
+                    (request_hash.as_str(), factor_id.as_str()),
+                    (hash.as_str(), "admin-1")
+                );
+                told = true;
+            }
+        }
+        assert!(told, "the deciding member was not told");
+        while let Ok(msg) = bystander.try_recv() {
+            assert!(
+                !matches!(msg, WsServerMessage::RecoveryAdminDecisionNeeded { .. }),
+                "a member without the permission was told"
+            );
+        }
+
         // A member without the permission sees nothing and decides nothing.
-        let member = Identity::generate();
-        let member_token = common::authenticate(&t.server, &member).await;
         t.server
             .get("/admin/identity-recovery")
             .authorization_bearer(&member_token)
@@ -1800,6 +1843,48 @@ mod factors {
             .await
             .json();
         assert_eq!(listed[0]["datum"], datum.as_str());
+
+        // The recover screen finds the identity by the same passkey, with no
+        // session: only an assertion that verifies under the registered key
+        // names it. A wrong passkey leaves the lookup open for the right one;
+        // a result is given once.
+        let start: Value = t.server.post("/recovery/passkey/lookups").await.json();
+        assert_eq!(start["rp_id"], RP);
+        let token = start["lookup_id"].as_str().unwrap().to_string();
+        assert!(start["page_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/recovery/passkey?lookup={token}")));
+        let path = format!("/recovery/passkey/lookups/{token}");
+        let opts: Value = t.server.get(&path).await.json();
+        assert!(opts["identity_ids"].is_null());
+        let challenge = URL_SAFE_NO_PAD
+            .decode(opts["challenge"].as_str().unwrap())
+            .unwrap();
+        let impostor = Passkey {
+            key: p256::ecdsa::SigningKey::from_bytes(&[9u8; 32].into()).unwrap(),
+            credential_id: pk.credential_id.clone(),
+        };
+        let wrong: Value = t
+            .server
+            .post(&path)
+            .json(&json!({ "assertion": impostor.assertion(&challenge) }))
+            .await
+            .json();
+        assert_eq!(wrong["identity_ids"], json!([]));
+        assert!(t.server.get(&path).await.json::<Value>()["identity_ids"].is_null());
+        let body = json!({ "assertion": pk.assertion(&challenge) });
+        let found: Value = t.server.post(&path).json(&body).await.json();
+        assert_eq!(found["identity_ids"], json!([t.owner.id]));
+        t.server
+            .post(&path)
+            .json(&body)
+            .await
+            .assert_status(StatusCode::CONFLICT);
+        assert_eq!(
+            t.server.get(&path).await.json::<Value>()["identity_ids"],
+            json!([t.owner.id])
+        );
 
         t.phrases = vec![("phrase-1".to_string(), RecoveryPhrase::generate())];
         let passkey_factor = Factor {
