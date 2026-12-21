@@ -227,7 +227,7 @@ pub struct Guardians {
     /// This hub offers the admin guardian (capability `recovery.admin.guardian`).
     pub offers_admin_guardian: bool,
     /// How this hub's admins decide, in their words; `None` when they wrote
-    /// nothing. Capability `recovery.admin.guardian_text`.
+    /// nothing. Capability `recovery.admin.guardiantext`.
     pub admin_guardian_text: Option<String>,
     pub hub_pubkey: String,
 }
