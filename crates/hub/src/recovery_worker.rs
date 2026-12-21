@@ -40,6 +40,8 @@ pub async fn tick(state: &Arc<AppState>, now: i64) {
         recovery::announce(state, &hash).await;
     }
 
+    recovery::deliver_outbox(state, now).await;
+
     if let Err(e) = sqlx::query(
         "UPDATE recovery_requests SET state = 'expired'
           WHERE state = 'open' AND clock_started_at IS NOT NULL

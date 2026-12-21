@@ -1108,6 +1108,20 @@ pub enum WsServerMessage {
         opened_at: u64,
     },
 
+    /// A recovery request names this hub's admin as a guardian and waits for
+    /// a decision (identity-recovery-guardians.md, "Admin"). Sent to every
+    /// open session of each member holding `identity.recovery.approve`; a
+    /// hint only, the decision is made at `/admin/identity-recovery`.
+    #[serde(rename = "recovery_admin_decision_needed")]
+    RecoveryAdminDecisionNeeded {
+        identity_id: String,
+        request_id: String,
+        request_hash: String,
+        factor_id: String,
+        device_label: String,
+        opened_at: u64,
+    },
+
     /// A recovery request exists for this identity (identity-recovery-flow.md
     /// §1, step 3). Sent to every open session of the identity at every home
     /// hub that holds the request; the master shows Cancel, a slave shows the
@@ -1162,6 +1176,9 @@ pub enum WsServerMessage {
         avatar: Option<String>,
         #[serde(default)]
         name_color: Option<String>,
+        /// The crest worn now, null when none: always sent, so a client can
+        /// tell "took it off" from an older hub that never sends it.
+        crest: Option<crate::routes::crest::WornCrest>,
     },
     /// A user changed their presence status. `status` is None for plain
     /// online (away/dnd otherwise); `custom` is optional short status text.

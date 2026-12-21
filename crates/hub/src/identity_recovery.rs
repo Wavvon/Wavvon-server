@@ -772,7 +772,8 @@ pub async fn announce(state: &Arc<AppState>, request_hash: &str) {
     .await;
 }
 
-/// Sends a proof to the other home hubs, once, in the background.
+/// Owes a proof to the other home hubs: kept in the outbox and sent until
+/// each one has taken it.
 pub fn forward_proof(
     state: &Arc<AppState>,
     policy_hubs: Vec<String>,
@@ -780,37 +781,170 @@ pub fn forward_proof(
     request_id: String,
     proof: FactorProof,
 ) {
-    let state = state.clone();
-    tokio::spawn(async move {
-        for url in policy_hubs {
-            if let Err(e) = state
-                .federation_client
-                .post_recovery_proof(&url, &identity_id, &request_id, &proof)
-                .await
-            {
-                tracing::debug!("could not forward a recovery proof to {url}: {e}");
-            }
-        }
-    });
+    let body = serde_json::to_string(&proof).unwrap_or_default();
+    enqueue(
+        state,
+        policy_hubs,
+        identity_id,
+        OUTBOX_PROOF,
+        Some(request_id),
+        body,
+    );
 }
 
-/// Sends a cancel to the other home hubs, once, in the background.
+/// Owes a cancel to the other home hubs: kept in the outbox and sent until
+/// each one has taken it, so a hub that was down cannot complete a recovery
+/// the master stopped.
 pub fn forward_cancel(
     state: &Arc<AppState>,
     policy_hubs: Vec<String>,
     identity_id: String,
     cancel: RecoveryCancel,
 ) {
+    let body = serde_json::to_string(&cancel).unwrap_or_default();
+    enqueue(state, policy_hubs, identity_id, OUTBOX_CANCEL, None, body);
+}
+
+const OUTBOX_PROOF: &str = "proof";
+const OUTBOX_CANCEL: &str = "cancel";
+/// The longest a request can stay open: the longest wait (30 days) plus the
+/// expiry after it. Past that nothing owed is worth sending.
+const OUTBOX_MAX_AGE_SECS: i64 = 30 * 86_400 + REQUEST_EXPIRY_SECONDS as i64;
+const OUTBOX_MAX_BACKOFF_SECS: i64 = 6 * 3600;
+
+fn enqueue(
+    state: &Arc<AppState>,
+    targets: Vec<String>,
+    identity_id: String,
+    kind: &'static str,
+    request_id: Option<String>,
+    body: String,
+) {
     let state = state.clone();
     tokio::spawn(async move {
-        for url in policy_hubs {
-            if let Err(e) = state
-                .federation_client
-                .post_recovery_cancel(&url, &identity_id, &cancel)
-                .await
+        let now = unix_timestamp();
+        for url in targets {
+            if let Err(e) = sqlx::query(
+                "INSERT INTO recovery_outbox
+                    (target_url, identity_id, kind, request_id, body_json, next_at, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $6)",
+            )
+            .bind(&url)
+            .bind(&identity_id)
+            .bind(kind)
+            .bind(&request_id)
+            .bind(&body)
+            .bind(now)
+            .execute(&state.db)
+            .await
             {
-                tracing::debug!("could not forward a recovery cancel to {url}: {e}");
+                tracing::warn!("could not keep a recovery {kind} for {url}: {e}");
             }
         }
+        deliver_outbox(&state, now).await;
     });
+}
+
+/// The status a home hub refused with, when it answered at all.
+fn refusal_status(e: &anyhow::Error) -> Option<u16> {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<reqwest::Error>())
+        .and_then(|r| r.status())
+        .map(|s| s.as_u16())
+}
+
+/// id, target_url, identity_id, kind, request_id, body_json, attempts, created_at
+type OutboxRow = (
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    i32,
+    i64,
+);
+
+/// One delivery pass over what is due at `now`. A row goes when its hub takes
+/// it (or already had it: 409), or refuses it for good (any other 4xx but
+/// 404, 408 and 429, which may change), or once it is too old to matter; the
+/// rest waits longer each time. Public for tests.
+pub async fn deliver_outbox(state: &Arc<AppState>, now: i64) {
+    let rows: Vec<OutboxRow> = match sqlx::query_as(
+        "SELECT id, target_url, identity_id, kind, request_id, body_json, attempts, created_at
+               FROM recovery_outbox WHERE next_at <= $1 ORDER BY id LIMIT 200",
+    )
+    .bind(now)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("recovery outbox: {e}");
+            return;
+        }
+    };
+    for (id, url, identity_id, kind, request_id, body, attempts, created_at) in rows {
+        let sent = match (kind.as_str(), request_id.as_deref()) {
+            (OUTBOX_PROOF, Some(request_id)) => match serde_json::from_str::<FactorProof>(&body) {
+                Ok(proof) => {
+                    state
+                        .federation_client
+                        .post_recovery_proof(&url, &identity_id, request_id, &proof)
+                        .await
+                }
+                Err(e) => Err(anyhow::anyhow!("unreadable proof: {e}")),
+            },
+            (OUTBOX_CANCEL, _) => match serde_json::from_str::<RecoveryCancel>(&body) {
+                Ok(cancel) => {
+                    state
+                        .federation_client
+                        .post_recovery_cancel(&url, &identity_id, &cancel)
+                        .await
+                }
+                Err(e) => Err(anyhow::anyhow!("unreadable cancel: {e}")),
+            },
+            _ => Err(anyhow::anyhow!("unknown outbox row {kind}")),
+        };
+        let done = match &sent {
+            Ok(()) => true,
+            Err(e) => match refusal_status(e) {
+                Some(409) => true,
+                Some(s) if (400..500).contains(&s) && !matches!(s, 404 | 408 | 429) => {
+                    tracing::info!("{url} refused a recovery {kind} for good ({s})");
+                    true
+                }
+                None if e
+                    .chain()
+                    .all(|c| c.downcast_ref::<reqwest::Error>().is_none()) =>
+                {
+                    tracing::warn!("recovery outbox row {id}: {e}");
+                    true
+                }
+                _ => now - created_at > OUTBOX_MAX_AGE_SECS,
+            },
+        };
+        let result = if done {
+            sqlx::query("DELETE FROM recovery_outbox WHERE id = $1")
+                .bind(id)
+                .execute(&state.db)
+                .await
+        } else {
+            let wait = (30i64 << attempts.clamp(0, 20)).min(OUTBOX_MAX_BACKOFF_SECS);
+            tracing::debug!(
+                "could not send a recovery {kind} to {url} yet: {:?}",
+                sent.err()
+            );
+            sqlx::query(
+                "UPDATE recovery_outbox SET attempts = attempts + 1, next_at = $2 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(now + wait)
+            .execute(&state.db)
+            .await
+        };
+        if let Err(e) = result {
+            tracing::warn!("recovery outbox: {e}");
+        }
+    }
 }

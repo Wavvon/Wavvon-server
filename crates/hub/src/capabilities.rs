@@ -333,6 +333,10 @@ pub const CAPABILITIES: &[&str] = &[
     // `identity.recovery.approve` decides at `/admin/identity-recovery`, and
     // the hub signs an attestation for the approval.
     "recovery.admin.guardian",
+    // The admins' own text on how they decide as a guardian: `recovery_admin_text`
+    // in `PATCH /hub` and `GET /hub/settings`, `admin_guardian_text` in
+    // `GET /identity/{id}/recovery/guardians`.
+    "recovery.admin.guardiantext",
     // Recovery by guardians (identity-recovery-guardians.md): the signed
     // policy at `/identity/{id}/recovery-policy`, recovery requests opened at
     // any home hub and forwarded between them, factor proofs, the master's
@@ -342,6 +346,9 @@ pub const CAPABILITIES: &[&str] = &[
     // A passkey guardian is registered at this hub on the page it serves at
     // `/recovery/passkey`, and proved there for a request.
     "recovery.passkey",
+    // `POST /recovery/passkey/lookups` and the page's `?lookup=` mode: the
+    // recover screen finds an identity by a discoverable passkey.
+    "recovery.passkey.lookup",
     // An authenticator-app guardian: enrolled here, the secret copied to every
     // home hub, checked at the hub running the recovery.
     "recovery.totp",
