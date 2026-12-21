@@ -405,3 +405,173 @@ pub async fn get_prove_options(
         allow_credentials: allow,
     }))
 }
+
+// ---- finding an identity by its passkey (the recover screen) ----
+
+#[derive(Serialize)]
+pub struct LookupStart {
+    pub lookup_id: String,
+    /// The page to open in a browser to run the ceremony.
+    pub page_url: String,
+    pub rp_id: String,
+    pub expires_at: i64,
+}
+
+/// `POST /recovery/passkey/lookups`: a device that wants to recover an
+/// identity asks to find it by a passkey. No session: whoever recovers has
+/// none. The page then runs a discoverable-credential ceremony.
+pub async fn post_lookup_start(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<LookupStart>, ApiErr> {
+    let rp = rp_id(&state, &headers).await?;
+    let now = unix_timestamp();
+    sqlx::query("DELETE FROM recovery_passkey_lookups WHERE expires_at < $1")
+        .bind(now)
+        .execute(&state.db)
+        .await
+        .map_err(db_err)?;
+    let mut token = [0u8; 16];
+    let mut challenge = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut token);
+    rand::rngs::OsRng.fill_bytes(&mut challenge);
+    let token = hex::encode(token);
+    let expires_at = now + REGISTRATION_TTL_SECS;
+    sqlx::query(
+        "INSERT INTO recovery_passkey_lookups (token, challenge_hex, rp_id, expires_at)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(&token)
+    .bind(hex::encode(challenge))
+    .bind(&rp)
+    .bind(expires_at)
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?;
+    let base = state.public_url().await;
+    Ok(Json(LookupStart {
+        page_url: format!("{base}/recovery/passkey?lookup={token}"),
+        lookup_id: token,
+        rp_id: rp,
+        expires_at,
+    }))
+}
+
+#[derive(Serialize)]
+pub struct Lookup {
+    pub rp_id: String,
+    /// base64url, what `get()` takes as `challenge`.
+    pub challenge: String,
+    pub expires_at: i64,
+    /// Null until the page has reported; then the identity ids whose passkey
+    /// guardian at this hub is the credential used (usually one, possibly none).
+    pub identity_ids: Option<Vec<String>>,
+}
+
+struct LookupRow {
+    challenge: Vec<u8>,
+    rp_id: String,
+    expires_at: i64,
+    found: Option<Vec<String>>,
+}
+
+async fn load_lookup(state: &AppState, token: &str) -> Result<LookupRow, ApiErr> {
+    let row: Option<(String, String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT challenge_hex, rp_id, expires_at, found_json FROM recovery_passkey_lookups
+          WHERE token = $1 AND expires_at >= $2",
+    )
+    .bind(token)
+    .bind(unix_timestamp())
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_err)?;
+    let (challenge_hex, rp_id, expires_at, found) = row.ok_or((
+        StatusCode::NOT_FOUND,
+        "No such lookup, or it expired".to_string(),
+    ))?;
+    Ok(LookupRow {
+        challenge: hex::decode(challenge_hex).map_err(|e| db_err(e.to_string()))?,
+        rp_id,
+        expires_at,
+        found: found.and_then(|f| serde_json::from_str(&f).ok()),
+    })
+}
+
+/// `GET /recovery/passkey/lookups/{token}`: what the page needs for
+/// `navigator.credentials.get()`, and, once it has reported, what it found.
+/// The token is the credential, known only to the device that started it.
+pub async fn get_lookup(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+) -> Result<Json<Lookup>, ApiErr> {
+    let l = load_lookup(&state, &token).await?;
+    Ok(Json(Lookup {
+        rp_id: l.rp_id,
+        challenge: URL_SAFE_NO_PAD.encode(&l.challenge),
+        expires_at: l.expires_at,
+        identity_ids: l.found,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct LookupFinish {
+    pub assertion: WebAuthnAssertion,
+}
+
+/// `POST /recovery/passkey/lookups/{token}`: the page reports the assertion.
+/// Every identity that registered this credential here is a candidate; one
+/// counts only when the assertion verifies under the public key it
+/// registered, so a page cannot name an identity without its passkey. Once.
+pub async fn post_lookup(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+    Json(body): Json<LookupFinish>,
+) -> Result<Json<Lookup>, ApiErr> {
+    let l = load_lookup(&state, &token).await?;
+    if l.found.is_some() {
+        return Err((StatusCode::CONFLICT, "This lookup already ran".to_string()));
+    }
+    let expected: [u8; 32] = l
+        .challenge
+        .as_slice()
+        .try_into()
+        .map_err(|_| db_err("stored challenge is not 32 bytes"))?;
+    let rows: Vec<(String, String, i32, String)> = sqlx::query_as(
+        "SELECT identity_id, rp_id, alg, public_key_hex FROM recovery_passkeys
+          WHERE credential_id_hex = $1",
+    )
+    .bind(&body.assertion.credential_id_hex)
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err)?;
+    let own = state.hub_identity.public_key_hex();
+    let mut found = Vec::new();
+    for (identity_id, rp_id, alg, public_key_hex) in rows {
+        if rp_id != l.rp_id {
+            continue;
+        }
+        let credential = PasskeyCredential {
+            hub_pubkey: own.clone(),
+            rp_id,
+            credential_id_hex: body.assertion.credential_id_hex.clone(),
+            alg,
+            public_key_hex,
+        };
+        if verify_webauthn_assertion(&credential, &expected, &body.assertion).is_ok() {
+            found.push(identity_id);
+        }
+    }
+    let json = serde_json::to_string(&found).map_err(|e| db_err(e.to_string()))?;
+    sqlx::query("UPDATE recovery_passkey_lookups SET found_json = $2 WHERE token = $1")
+        .bind(&token)
+        .bind(json)
+        .execute(&state.db)
+        .await
+        .map_err(db_err)?;
+    Ok(Json(Lookup {
+        rp_id: l.rp_id,
+        challenge: URL_SAFE_NO_PAD.encode(&l.challenge),
+        expires_at: l.expires_at,
+        identity_ids: Some(found),
+    }))
+}

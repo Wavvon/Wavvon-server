@@ -928,6 +928,15 @@ pub fn create_router_full(
             get(routes::recovery_passkey::get_script),
         )
         .route(
+            "/recovery/passkey/lookups",
+            post(routes::recovery_passkey::post_lookup_start),
+        )
+        .route(
+            "/recovery/passkey/lookups/{token}",
+            get(routes::recovery_passkey::get_lookup)
+                .post(routes::recovery_passkey::post_lookup),
+        )
+        .route(
             "/recovery/passkey/registrations/{token}",
             get(routes::recovery_passkey::get_registration)
                 .post(routes::recovery_passkey::post_registration),
