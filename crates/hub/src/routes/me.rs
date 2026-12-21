@@ -511,8 +511,8 @@ pub async fn update_me(
 
     // Push the change hub-wide so other clients refresh this user's name/avatar
     // in the member list and on message authors without reconnecting. Only
-    // name/avatar (+ the resolved name_color, cheap to compute here) are
-    // mirrored elsewhere; the richer profile fields are fetched live when a
+    // name/avatar, the worn crest (+ the resolved name_color, cheap to
+    // compute here) are mirrored elsewhere; the richer profile fields are fetched live when a
     // card opens, so they are deliberately not broadcast.
     let json: std::sync::Arc<str> = std::sync::Arc::from(
         serde_json::to_string(
@@ -521,6 +521,12 @@ pub async fn update_me(
                 display_name: display_name.clone(),
                 avatar: avatar.clone(),
                 name_color: resolved_name_color,
+                crest: crate::routes::crest::worn_crests(
+                    &state,
+                    std::slice::from_ref(&user.public_key),
+                )
+                .await
+                .remove(&user.public_key),
             },
         )
         .unwrap_or_default()
