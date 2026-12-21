@@ -346,6 +346,9 @@ pub const CAPABILITIES: &[&str] = &[
     // A passkey guardian is registered at this hub on the page it serves at
     // `/recovery/passkey`, and proved there for a request.
     "recovery.passkey",
+    // `POST /recovery/passkey/lookups` and the page's `?lookup=` mode: the
+    // recover screen finds an identity by a discoverable passkey.
+    "recovery.passkey.lookup",
     // An authenticator-app guardian: enrolled here, the secret copied to every
     // home hub, checked at the hub running the recovery.
     "recovery.totp",
