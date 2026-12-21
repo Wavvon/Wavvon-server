@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 57;
+pub const SCHEMA_VERSION: i32 = 58;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1339,6 +1339,28 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             )
             .execute(&mut *conn)
             .await?;
+        }
+        58 => {
+            // Proofs and cancels this hub owes the other home hubs, kept until
+            // each one has taken them (identity-recovery-flow.md §1).
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS recovery_outbox (
+                    id          BIGSERIAL PRIMARY KEY,
+                    target_url  TEXT NOT NULL,
+                    identity_id TEXT NOT NULL,
+                    kind        TEXT NOT NULL,
+                    request_id  TEXT,
+                    body_json   TEXT NOT NULL,
+                    attempts    INTEGER NOT NULL DEFAULT 0,
+                    next_at     BIGINT NOT NULL,
+                    created_at  BIGINT NOT NULL
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query("CREATE INDEX IF NOT EXISTS recovery_outbox_next ON recovery_outbox (next_at)")
+                .execute(&mut *conn)
+                .await?;
         }
         _ => unreachable!("no schema step {version}"),
     }
