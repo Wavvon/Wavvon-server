@@ -604,6 +604,16 @@ pub async fn post_revocation(
     if entry.identity_id != identity_id {
         return Err(bad("identity_id mismatch between URL and body"));
     }
+    // Only the shape: a cert this hub never saw is still revoked here, so that
+    // a device unlinked everywhere is refused by every home hub.
+    let is_key = entry.subkey_pubkey.len() == 64
+        && entry
+            .subkey_pubkey
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !is_key {
+        return Err(bad("subkey_pubkey must be a public key: 64 lowercase hex"));
+    }
     if !identity_is_known_here(&state.db, &identity_id).await? {
         return Err(unknown_identity());
     }
