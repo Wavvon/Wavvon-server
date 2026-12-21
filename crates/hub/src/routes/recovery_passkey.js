@@ -107,8 +107,28 @@
     say("Passkey proven. You can close this page and go back to Wavvon.");
   }
 
+  async function lookup(token) {
+    var base = "/recovery/passkey/lookups/" + encodeURIComponent(token);
+    var o = await json(base);
+    var got = await navigator.credentials.get({
+      publicKey: {
+        challenge: b64uToBytes(o.challenge),
+        rpId: o.rp_id,
+        userVerification: "preferred",
+      },
+    });
+    var r = await post(base, { assertion: assertionOf(got) });
+    if (!r.identity_ids || !r.identity_ids.length) {
+      throw new Error("That passkey is not a recovery guardian of any identity at this hub");
+    }
+    say("Identity found. You can close this page and go back to Wavvon.");
+  }
+
   var action;
-  if (params.get("registration")) {
+  if (params.get("lookup")) {
+    what.textContent = "Use your passkey to find the Wavvon identity it guards.";
+    action = function () { return lookup(params.get("lookup")); };
+  } else if (params.get("registration")) {
     what.textContent = "Register a passkey as a recovery guardian of your Wavvon identity.";
     action = function () { return register(params.get("registration")); };
   } else if (params.get("identity") && params.get("request")) {

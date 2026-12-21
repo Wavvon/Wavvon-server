@@ -927,6 +927,64 @@ mod two_hubs {
         assert_eq!(r.status(), 409);
     }
     #[tokio::test]
+    async fn a_cancel_owed_to_a_hub_that_was_down_is_sent_when_it_answers_again() {
+        let p = pair(3).await;
+        let claimant = Claimant::new();
+        let req = claimant.request(&p.owner, &p.policy, &p.list, &p.b.key, "req-1");
+        let hash = req.request_hash().unwrap();
+        send(
+            "POST",
+            format!("{}/identity/{}/recovery/requests", p.b.url, p.owner.id),
+            &req,
+        )
+        .await;
+        let a = p.a._state.clone();
+        // What a cancel at hub A leaves when hub B does not answer: one row,
+        // addressed to a port nothing listens on.
+        let body = serde_json::to_string(&cancel(&p.owner, &hash)).unwrap();
+        sqlx::query(
+            "INSERT INTO recovery_outbox (target_url, identity_id, kind, body_json, next_at, created_at)
+             VALUES ('http://127.0.0.1:9', $1, 'cancel', $2, 0, $3)",
+        )
+        .bind(&p.owner.id)
+        .bind(&body)
+        .bind(unix_timestamp())
+        .execute(&a.db)
+        .await
+        .unwrap();
+        let now = unix_timestamp();
+        wavvon_hub::identity_recovery::deliver_outbox(&a, now).await;
+        let (attempts, next_at): (i32, i64) =
+            sqlx::query_as("SELECT attempts, next_at FROM recovery_outbox")
+                .fetch_one(&a.db)
+                .await
+                .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(next_at > now);
+        assert_eq!(
+            view(&p.b, &p.owner, "req-1").await.unwrap()["state"],
+            "open"
+        );
+
+        // Hub B answers again: the next due pass sends it, and the row goes.
+        sqlx::query("UPDATE recovery_outbox SET target_url = $1")
+            .bind(&p.b.url)
+            .execute(&a.db)
+            .await
+            .unwrap();
+        wavvon_hub::identity_recovery::deliver_outbox(&a, next_at).await;
+        assert_eq!(
+            view(&p.b, &p.owner, "req-1").await.unwrap()["state"],
+            "cancelled"
+        );
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recovery_outbox")
+            .fetch_one(&a.db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
     async fn an_authenticator_secret_is_copied_to_the_other_home_hub() {
         let (a, b) = (start_hub().await, start_hub().await);
         for h in [&a, &b] {
@@ -1032,6 +1090,7 @@ mod factors {
     use p256::pkcs8::EncodePublicKey;
     use sha2::{Digest, Sha256};
     use totp_rs::{Algorithm, Secret, TOTP};
+    use wavvon_hub::routes::chat_models::WsServerMessage;
     use wavvon_identity::{friend_commitment, GuardianAcceptance, GuardianApproval, Identity};
 
     const RP: &str = "hub-a.test";
@@ -1523,14 +1582,56 @@ mod factors {
             2,
         )
         .await;
+        // Whoever decides here is told when a request names this hub's admin;
+        // a member without the permission is not.
+        let member = Identity::generate();
+        let member_token = common::authenticate(&t.server, &member).await;
+        let socket = |key: String| {
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            let state = t.server.state();
+            async move {
+                state
+                    .ws_key_senders
+                    .write()
+                    .await
+                    .entry(key)
+                    .or_default()
+                    .insert("s".into(), tx);
+                rx
+            }
+        };
+        let mut decider = socket(t.owner.id.clone()).await;
+        let mut bystander = socket(member.public_key_hex()).await;
+
         let claimant = Claimant::new();
         let (req, _) = t.open(&claimant, "req-1").await;
         let hash = req.request_hash().unwrap();
         t.prove(&req, 0).await;
 
+        let mut told = false;
+        while let Ok(msg) = decider.try_recv() {
+            if let WsServerMessage::RecoveryAdminDecisionNeeded {
+                request_hash,
+                factor_id,
+                ..
+            } = msg
+            {
+                assert_eq!(
+                    (request_hash.as_str(), factor_id.as_str()),
+                    (hash.as_str(), "admin-1")
+                );
+                told = true;
+            }
+        }
+        assert!(told, "the deciding member was not told");
+        while let Ok(msg) = bystander.try_recv() {
+            assert!(
+                !matches!(msg, WsServerMessage::RecoveryAdminDecisionNeeded { .. }),
+                "a member without the permission was told"
+            );
+        }
+
         // A member without the permission sees nothing and decides nothing.
-        let member = Identity::generate();
-        let member_token = common::authenticate(&t.server, &member).await;
         t.server
             .get("/admin/identity-recovery")
             .authorization_bearer(&member_token)
@@ -1742,6 +1843,48 @@ mod factors {
             .await
             .json();
         assert_eq!(listed[0]["datum"], datum.as_str());
+
+        // The recover screen finds the identity by the same passkey, with no
+        // session: only an assertion that verifies under the registered key
+        // names it. A wrong passkey leaves the lookup open for the right one;
+        // a result is given once.
+        let start: Value = t.server.post("/recovery/passkey/lookups").await.json();
+        assert_eq!(start["rp_id"], RP);
+        let token = start["lookup_id"].as_str().unwrap().to_string();
+        assert!(start["page_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/recovery/passkey?lookup={token}")));
+        let path = format!("/recovery/passkey/lookups/{token}");
+        let opts: Value = t.server.get(&path).await.json();
+        assert!(opts["identity_ids"].is_null());
+        let challenge = URL_SAFE_NO_PAD
+            .decode(opts["challenge"].as_str().unwrap())
+            .unwrap();
+        let impostor = Passkey {
+            key: p256::ecdsa::SigningKey::from_bytes(&[9u8; 32].into()).unwrap(),
+            credential_id: pk.credential_id.clone(),
+        };
+        let wrong: Value = t
+            .server
+            .post(&path)
+            .json(&json!({ "assertion": impostor.assertion(&challenge) }))
+            .await
+            .json();
+        assert_eq!(wrong["identity_ids"], json!([]));
+        assert!(t.server.get(&path).await.json::<Value>()["identity_ids"].is_null());
+        let body = json!({ "assertion": pk.assertion(&challenge) });
+        let found: Value = t.server.post(&path).json(&body).await.json();
+        assert_eq!(found["identity_ids"], json!([t.owner.id]));
+        t.server
+            .post(&path)
+            .json(&body)
+            .await
+            .assert_status(StatusCode::CONFLICT);
+        assert_eq!(
+            t.server.get(&path).await.json::<Value>()["identity_ids"],
+            json!([t.owner.id])
+        );
 
         t.phrases = vec![("phrase-1".to_string(), RecoveryPhrase::generate())];
         let passkey_factor = Factor {
