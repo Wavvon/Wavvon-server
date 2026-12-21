@@ -1341,6 +1341,60 @@ mod factors {
     }
 
     #[tokio::test]
+    async fn the_admins_write_how_they_decide_and_a_user_reads_it_with_the_guardians() {
+        let t = bare_hub().await;
+        let guardians = format!("/identity/{}/recovery/guardians", t.owner.id);
+        let read = || async {
+            t.server
+                .get(&guardians)
+                .authorization_bearer(&t.token)
+                .await
+                .json::<Value>()
+        };
+        assert_eq!(read().await["admin_guardian_text"], Value::Null);
+
+        let text = "We call you on the number you gave us at the front desk.";
+        t.server
+            .patch("/hub")
+            .authorization_bearer(&t.token)
+            .json(&json!({ "recovery_admin_text": format!("  {text}  ") }))
+            .await
+            .assert_status_ok();
+        assert_eq!(read().await["admin_guardian_text"], text);
+        let settings: Value = t
+            .server
+            .get("/hub/settings")
+            .authorization_bearer(&t.token)
+            .await
+            .json();
+        assert_eq!(settings["recovery_admin_text"], text);
+
+        t.server
+            .patch("/hub")
+            .authorization_bearer(&t.token)
+            .json(&json!({ "recovery_admin_text": "x".repeat(1001) }))
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+
+        let stranger = Owner::new();
+        let stranger_token = common::join(&t.server, &stranger).await;
+        t.server
+            .patch("/hub")
+            .authorization_bearer(&stranger_token)
+            .json(&json!({ "recovery_admin_text": "anything" }))
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+
+        t.server
+            .patch("/hub")
+            .authorization_bearer(&t.token)
+            .json(&json!({ "recovery_admin_text": "" }))
+            .await
+            .assert_status_ok();
+        assert_eq!(read().await["admin_guardian_text"], Value::Null);
+    }
+
+    #[tokio::test]
     async fn a_policy_is_refused_when_a_factor_is_not_set_up_here() {
         let mut t = bare_hub().await;
         let url = t.put_policy_url();
