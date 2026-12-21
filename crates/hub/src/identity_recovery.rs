@@ -425,7 +425,9 @@ async fn ensure_room_for_a_proven_request(
     .map_err(db_err)?;
     if proven as usize >= MAX_OPEN_REQUESTS {
         return Err((
-            StatusCode::TOO_MANY_REQUESTS,
+            // A definitive answer, not "not now": it stays so until a proven
+            // request ends, so a client must not retry it as a 429.
+            StatusCode::CONFLICT,
             format!("At most {MAX_OPEN_REQUESTS} proven recovery requests may be open"),
         ));
     }

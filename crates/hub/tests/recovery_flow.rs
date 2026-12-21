@@ -474,7 +474,7 @@ async fn at_most_three_proven_requests_are_open_at_once() {
         ))
         .json(&proof)
         .await
-        .assert_status(StatusCode::TOO_MANY_REQUESTS);
+        .assert_status(StatusCode::CONFLICT);
     // A proven request takes a second proof as usual.
     t.prove(&reqs[0], 1).await;
     // And no new request opens while the cap is full.
@@ -483,7 +483,7 @@ async fn at_most_three_proven_requests_are_open_at_once() {
         .post(&format!("/identity/{}/recovery/requests", t.owner.id))
         .json(&sixth)
         .await
-        .assert_status(StatusCode::TOO_MANY_REQUESTS);
+        .assert_status(StatusCode::CONFLICT);
     let open: Value = t
         .server
         .get(&format!("/identity/{}/recovery/requests", t.owner.id))
