@@ -40,7 +40,11 @@ pub async fn tick(state: &Arc<AppState>, now: i64) {
         recovery::announce(state, &hash).await;
     }
 
-    recovery::deliver_outbox(state, now).await;
+    // On its own task: a hub that does not answer must not hold up the
+    // expiries and the vouches below. Rows are taken before they are sent, so
+    // a pass still running from the last tick does not send them twice.
+    let outbox = state.clone();
+    tokio::spawn(async move { recovery::deliver_outbox(&outbox, now).await });
 
     if let Err(e) = sqlx::query(
         "UPDATE recovery_requests SET state = 'expired'
