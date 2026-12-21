@@ -927,6 +927,64 @@ mod two_hubs {
         assert_eq!(r.status(), 409);
     }
     #[tokio::test]
+    async fn a_cancel_owed_to_a_hub_that_was_down_is_sent_when_it_answers_again() {
+        let p = pair(3).await;
+        let claimant = Claimant::new();
+        let req = claimant.request(&p.owner, &p.policy, &p.list, &p.b.key, "req-1");
+        let hash = req.request_hash().unwrap();
+        send(
+            "POST",
+            format!("{}/identity/{}/recovery/requests", p.b.url, p.owner.id),
+            &req,
+        )
+        .await;
+        let a = p.a._state.clone();
+        // What a cancel at hub A leaves when hub B does not answer: one row,
+        // addressed to a port nothing listens on.
+        let body = serde_json::to_string(&cancel(&p.owner, &hash)).unwrap();
+        sqlx::query(
+            "INSERT INTO recovery_outbox (target_url, identity_id, kind, body_json, next_at, created_at)
+             VALUES ('http://127.0.0.1:9', $1, 'cancel', $2, 0, $3)",
+        )
+        .bind(&p.owner.id)
+        .bind(&body)
+        .bind(unix_timestamp())
+        .execute(&a.db)
+        .await
+        .unwrap();
+        let now = unix_timestamp();
+        wavvon_hub::identity_recovery::deliver_outbox(&a, now).await;
+        let (attempts, next_at): (i32, i64) =
+            sqlx::query_as("SELECT attempts, next_at FROM recovery_outbox")
+                .fetch_one(&a.db)
+                .await
+                .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(next_at > now);
+        assert_eq!(
+            view(&p.b, &p.owner, "req-1").await.unwrap()["state"],
+            "open"
+        );
+
+        // Hub B answers again: the next due pass sends it, and the row goes.
+        sqlx::query("UPDATE recovery_outbox SET target_url = $1")
+            .bind(&p.b.url)
+            .execute(&a.db)
+            .await
+            .unwrap();
+        wavvon_hub::identity_recovery::deliver_outbox(&a, next_at).await;
+        assert_eq!(
+            view(&p.b, &p.owner, "req-1").await.unwrap()["state"],
+            "cancelled"
+        );
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recovery_outbox")
+            .fetch_one(&a.db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
     async fn an_authenticator_secret_is_copied_to_the_other_home_hub() {
         let (a, b) = (start_hub().await, start_hub().await);
         for h in [&a, &b] {
