@@ -348,14 +348,9 @@ pub async fn put_designation(
         .verify_home_hub_list(&body)
         .map_err(|e| bad(format!("Bad home hub list: {e}")))?;
 
-    let current: Option<i64> =
-        sqlx::query_scalar("SELECT sequence FROM home_hub_designations WHERE identity_id = $1")
-            .bind(&identity_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(db_err)?;
+    let previous = crate::identity_recovery::load_designation(&state.db, &identity_id).await?;
 
-    if let Some(seq) = current {
+    if let Some(seq) = previous.as_ref().map(|p| p.sequence as i64) {
         if (body.sequence as i64) <= seq {
             return Err((
                 StatusCode::CONFLICT,
@@ -390,12 +385,52 @@ pub async fn put_designation(
     .await
     .map_err(db_err)?;
 
+    // A hub the new list drops forgets the identity's recovery; one it keeps
+    // owes the list to each hub dropped, which may be down right now.
+    let own = own_home_hub_url(&state, &identity_id).await?;
+    let listed = |url: &str| {
+        body.hubs
+            .iter()
+            .any(|h| h.trim_end_matches('/') == url.trim_end_matches('/'))
+    };
+    let was_listed = previous
+        .as_ref()
+        .is_some_and(|p| p.hubs.iter().any(|h| h.trim_end_matches('/') == own));
+    if was_listed && !listed(&own) {
+        crate::identity_recovery::forget_recovery(&state.db, &identity_id).await?;
+        return Ok(StatusCode::OK);
+    }
+    let dropped: Vec<String> = previous
+        .map(|p| p.hubs)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|h| !listed(h) && h.trim_end_matches('/') != own)
+        .collect();
+    crate::identity_recovery::forward_designation(&state, dropped, &body);
+
     let replicate = state.clone();
     let id = identity_id.clone();
     tokio::spawn(async move {
         crate::routes::recovery_totp::replicate_all(&replicate, &id).await;
     });
     Ok(StatusCode::OK)
+}
+
+/// This hub's URL as the identity knows it: the one its recovery policy names
+/// beside this hub's key, else the URL this hub advertises.
+async fn own_home_hub_url(
+    state: &Arc<AppState>,
+    identity_id: &str,
+) -> Result<String, (StatusCode, String)> {
+    let key = state.hub_identity.public_key_hex();
+    let named = crate::identity_recovery::load_policy(&state.db, identity_id)
+        .await?
+        .and_then(|p| p.home_hubs.into_iter().find(|h| h.hub_pubkey == key))
+        .map(|h| h.url.trim_end_matches('/').to_string());
+    Ok(match named {
+        Some(url) => url,
+        None => state.public_url().await,
+    })
 }
 
 // --- Device registry (subkey certs) ---
