@@ -939,28 +939,36 @@ mod two_hubs {
         )
         .await;
         let a = p.a._state.clone();
-        // What a cancel at hub A leaves when hub B does not answer: one row,
+        // What two cancels at hub A leave when hub B does not answer: two rows,
         // addressed to a port nothing listens on.
         let body = serde_json::to_string(&cancel(&p.owner, &hash)).unwrap();
-        sqlx::query(
-            "INSERT INTO recovery_outbox (target_url, identity_id, kind, body_json, next_at, created_at)
-             VALUES ('http://127.0.0.1:9', $1, 'cancel', $2, 0, $3)",
-        )
-        .bind(&p.owner.id)
-        .bind(&body)
-        .bind(unix_timestamp())
-        .execute(&a.db)
-        .await
-        .unwrap();
+        for _ in 0..2 {
+            sqlx::query(
+                "INSERT INTO recovery_outbox (target_url, identity_id, kind, body_json, next_at, created_at)
+                 VALUES ('http://127.0.0.1:9', $1, 'cancel', $2, 0, $3)",
+            )
+            .bind(&p.owner.id)
+            .bind(&body)
+            .bind(unix_timestamp())
+            .execute(&a.db)
+            .await
+            .unwrap();
+        }
         let now = unix_timestamp();
-        wavvon_hub::identity_recovery::deliver_outbox(&a, now).await;
-        let (attempts, next_at): (i32, i64) =
-            sqlx::query_as("SELECT attempts, next_at FROM recovery_outbox")
-                .fetch_one(&a.db)
+        // Two passes at once (the worker's and one a fresh row started): each
+        // row is taken by one of them, and both wait for a later pass.
+        tokio::join!(
+            wavvon_hub::identity_recovery::deliver_outbox(&a, now),
+            wavvon_hub::identity_recovery::deliver_outbox(&a, now),
+        );
+        let rows: Vec<(i32, i64)> =
+            sqlx::query_as("SELECT attempts, next_at FROM recovery_outbox ORDER BY id")
+                .fetch_all(&a.db)
                 .await
                 .unwrap();
-        assert_eq!(attempts, 1);
-        assert!(next_at > now);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|&(attempts, at)| attempts == 1 && at > now));
+        let next_at = rows.iter().map(|r| r.1).max().unwrap();
         assert_eq!(
             view(&p.b, &p.owner, "req-1").await.unwrap()["state"],
             "open"
@@ -977,11 +985,15 @@ mod two_hubs {
             view(&p.b, &p.owner, "req-1").await.unwrap()["state"],
             "cancelled"
         );
-        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recovery_outbox")
-            .fetch_one(&a.db)
-            .await
-            .unwrap();
-        assert_eq!(left, 0);
+        // Hub B, cancelled, tells hub A in turn: a row A sends on its own.
+        common::eventually("hub A owes nothing", || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM recovery_outbox")
+                .fetch_one(&a.db)
+                .await
+                .unwrap()
+                == 0
+        })
+        .await;
     }
 
     #[tokio::test]

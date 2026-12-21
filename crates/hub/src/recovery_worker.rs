@@ -3,6 +3,8 @@
 //! proven and the wait has elapsed, and expires what nobody completed.
 
 use std::sync::Arc;
+
+use futures_util::StreamExt;
 use std::time::Duration;
 
 use wavvon_identity::{RecoveryVouch, REQUEST_EXPIRY_SECONDS};
@@ -13,6 +15,7 @@ use crate::identity_recovery as recovery;
 use crate::state::AppState;
 
 const INTERVAL: Duration = Duration::from_secs(30);
+const ANNOUNCE_PARALLEL: usize = 8;
 
 pub fn spawn(state: Arc<AppState>) {
     tokio::spawn(async move {
@@ -28,19 +31,11 @@ pub fn spawn(state: Arc<AppState>) {
 pub async fn tick(state: &Arc<AppState>, now: i64) {
     let own = state.hub_identity.public_key_hex();
 
-    let pending: Vec<String> = sqlx::query_scalar(
-        "SELECT request_hash FROM recovery_requests
-          WHERE state = 'open' AND running_hub = $1 AND clock_started_at IS NULL",
-    )
-    .bind(&own)
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
-    for hash in pending {
-        recovery::announce(state, &hash).await;
-    }
-
-    recovery::deliver_outbox(state, now).await;
+    // On its own task: a hub that does not answer must not hold up the
+    // expiries and the vouches below. Rows are taken before they are sent, so
+    // a pass still running from the last tick does not send them twice.
+    let outbox = state.clone();
+    tokio::spawn(async move { recovery::deliver_outbox(&outbox, now).await });
 
     if let Err(e) = sqlx::query(
         "UPDATE recovery_requests SET state = 'expired'
@@ -69,6 +64,23 @@ pub async fn tick(state: &Arc<AppState>, now: i64) {
             tracing::warn!("recovery_worker: {e}");
         }
     }
+
+    // Last, and side by side: an announcement waits on the other home hubs,
+    // and one that does not answer must not hold up the expiries and vouches
+    // above, nor the other announcements.
+    let pending: Vec<String> = sqlx::query_scalar(
+        "SELECT request_hash FROM recovery_requests
+          WHERE state = 'open' AND running_hub = $1 AND clock_started_at IS NULL",
+    )
+    .bind(&own)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    futures_util::stream::iter(pending)
+        .for_each_concurrent(ANNOUNCE_PARALLEL, |hash| async move {
+            recovery::announce(state, &hash).await;
+        })
+        .await;
 }
 
 /// Signs the vouch of a request when K distinct factors are proven, the wait
