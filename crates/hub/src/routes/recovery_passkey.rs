@@ -521,7 +521,9 @@ pub struct LookupFinish {
 /// `POST /recovery/passkey/lookups/{token}`: the page reports the assertion.
 /// Every identity that registered this credential here is a candidate; one
 /// counts only when the assertion verifies under the public key it
-/// registered, so a page cannot name an identity without its passkey. Once.
+/// registered, so a page cannot name an identity without its passkey. A
+/// result is kept once: an assertion that names nobody (the browser offered
+/// the wrong passkey first) leaves the lookup open for another try.
 pub async fn post_lookup(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
@@ -560,6 +562,14 @@ pub async fn post_lookup(
         if verify_webauthn_assertion(&credential, &expected, &body.assertion).is_ok() {
             found.push(identity_id);
         }
+    }
+    if found.is_empty() {
+        return Ok(Json(Lookup {
+            rp_id: l.rp_id,
+            challenge: URL_SAFE_NO_PAD.encode(&l.challenge),
+            expires_at: l.expires_at,
+            identity_ids: Some(found),
+        }));
     }
     let json = serde_json::to_string(&found).map_err(|e| db_err(e.to_string()))?;
     sqlx::query("UPDATE recovery_passkey_lookups SET found_json = $2 WHERE token = $1")

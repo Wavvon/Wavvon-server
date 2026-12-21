@@ -130,6 +130,11 @@ pub fn create_router_full(
     // can choose a short code, so a guess costs what a sign-in costs (#471).
     let auth_routes = Router::new()
         .route("/auth/challenge", post(auth::handlers::challenge))
+        // Anyone may start a passkey lookup, and each one is a row.
+        .route(
+            "/recovery/passkey/lookups",
+            post(routes::recovery_passkey::post_lookup_start),
+        )
         .route("/auth/verify", post(auth::handlers::verify))
         .route(
             "/join/{code}",
@@ -926,10 +931,6 @@ pub fn create_router_full(
         .route(
             "/recovery/passkey.js",
             get(routes::recovery_passkey::get_script),
-        )
-        .route(
-            "/recovery/passkey/lookups",
-            post(routes::recovery_passkey::post_lookup_start),
         )
         .route(
             "/recovery/passkey/lookups/{token}",
