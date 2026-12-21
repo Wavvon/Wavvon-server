@@ -186,12 +186,22 @@ async fn a_worn_crest_shows_with_the_member_as_policy_allows() {
         .json(&json!({ "enabled": true, "levels": [editor(0, "ORB9")] }))
         .await
         .assert_status_ok();
+    // Every member's list learns of the change from the socket, not a reload.
+    let mut events = server.state().chat_tx.subscribe();
+    let mut member_updated = move || loop {
+        let (_, json) = events.try_recv().expect("a member_updated frame");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        if v["type"] == "member_updated" {
+            return v;
+        }
+    };
     server
         .patch("/me")
         .authorization_bearer(&token)
         .json(&json!({ "crest_hub_url": HUB_URL }))
         .await
         .assert_status_ok();
+    assert_eq!(member_updated()["crest"]["text"], "ORB9");
 
     let crest_of = |list: serde_json::Value| {
         list.as_array()
@@ -248,6 +258,9 @@ async fn a_worn_crest_shows_with_the_member_as_policy_allows() {
         .json(&json!({ "crest_hub_url": "" }))
         .await
         .assert_status_ok();
+    let cleared = member_updated();
+    assert!(cleared.as_object().unwrap().contains_key("crest"));
+    assert!(cleared["crest"].is_null());
     let users: serde_json::Value = server
         .get("/users")
         .authorization_bearer(&owner)

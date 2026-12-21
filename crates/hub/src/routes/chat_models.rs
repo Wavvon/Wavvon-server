@@ -1176,6 +1176,9 @@ pub enum WsServerMessage {
         avatar: Option<String>,
         #[serde(default)]
         name_color: Option<String>,
+        /// The crest worn now, null when none: always sent, so a client can
+        /// tell "took it off" from an older hub that never sends it.
+        crest: Option<crate::routes::crest::WornCrest>,
     },
     /// A user changed their presence status. `status` is None for plain
     /// online (away/dnd otherwise); `custom` is optional short status text.
