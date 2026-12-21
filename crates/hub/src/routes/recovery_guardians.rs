@@ -224,7 +224,7 @@ pub struct Guardians {
     /// The passkey credentials registered at this hub.
     pub passkeys: Vec<PasskeyHere>,
     pub friends: Vec<FriendRow>,
-    /// This hub offers the admin guardian (capability `recovery.admin_guardian`).
+    /// This hub offers the admin guardian (capability `recovery.admin.guardian`).
     pub offers_admin_guardian: bool,
     pub hub_pubkey: String,
 }
