@@ -361,19 +361,7 @@ pub async fn accept_request(
     if let Some(existing) = load_request_by_hash(&state.db, &hash).await? {
         return Ok((existing, false));
     }
-    let open: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM recovery_requests WHERE identity_id = $1 AND state = 'open'",
-    )
-    .bind(identity_id)
-    .fetch_one(&state.db)
-    .await
-    .map_err(db_err)?;
-    if open as usize >= MAX_OPEN_REQUESTS {
-        return Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            format!("At most {MAX_OPEN_REQUESTS} recovery requests may be open"),
-        ));
-    }
+    ensure_room_for_a_proven_request(&state.db, identity_id).await?;
 
     let cancelled: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM recovery_cancels WHERE request_hash = $1)",
@@ -417,6 +405,33 @@ pub async fn accept_request(
     Ok((stored, true))
 }
 
+/// Refuses when the identity already has `MAX_OPEN_REQUESTS` open requests
+/// that passed a proof. A request with no proof yet holds no place: anyone can
+/// open one, and nobody but the owner can prove one, so junk cannot fill the
+/// cap (decisions.md, "A recovery request counts toward the cap after its
+/// first proof").
+async fn ensure_room_for_a_proven_request(
+    db: &sqlx::PgPool,
+    identity_id: &str,
+) -> Result<(), ApiErr> {
+    let proven: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM recovery_requests r
+          WHERE r.identity_id = $1 AND r.state = 'open'
+            AND EXISTS (SELECT 1 FROM recovery_proofs p WHERE p.request_hash = r.request_hash)",
+    )
+    .bind(identity_id)
+    .fetch_one(db)
+    .await
+    .map_err(db_err)?;
+    if proven as usize >= MAX_OPEN_REQUESTS {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("At most {MAX_OPEN_REQUESTS} proven recovery requests may be open"),
+        ));
+    }
+    Ok(())
+}
+
 /// What storing a proof did.
 pub struct ProofOutcome {
     pub stored: bool,
@@ -453,6 +468,18 @@ pub async fn accept_proof(
             &stored.request.running_hub,
         )
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Bad proof: {e}")))?;
+
+    // Its first proof is what makes a request count toward the cap.
+    let first: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM recovery_proofs WHERE request_hash = $1)",
+    )
+    .bind(&stored.request_hash)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err)?;
+    if first {
+        ensure_room_for_a_proven_request(&state.db, identity_id).await?;
+    }
 
     let json = serde_json::to_string(&proof).map_err(|e| db_err(e.to_string()))?;
     let inserted = sqlx::query(

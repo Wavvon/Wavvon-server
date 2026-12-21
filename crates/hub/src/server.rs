@@ -119,6 +119,9 @@ pub fn create_router_full(
 ) -> Router {
     let auth_limiter = RateLimiter::new(Config::auth(), trusted_proxy);
     let write_limiter = RateLimiter::new(Config::WRITE, trusted_proxy);
+    // Anyone may open a recovery request, and each one is a row and a notice
+    // to the owner's devices: it costs what a sign-in costs.
+    let recovery_open_limiter = RateLimiter::new(Config::auth(), trusted_proxy);
 
     // `GET /join/{code}` answers a browser with the web client and a program
     // with JSON, so it needs the index bytes. Cloned out before the builder
@@ -859,8 +862,12 @@ pub fn create_router_full(
         )
         .route(
             "/identity/{pubkey}/recovery/requests",
-            get(routes::recovery_requests::list_requests)
-                .post(routes::recovery_requests::post_open),
+            get(routes::recovery_requests::list_requests).merge(
+                post(routes::recovery_requests::post_open).layer(from_fn(move |req, next| {
+                    let l = recovery_open_limiter.clone();
+                    async move { rate_limit::enforce(l, req, next).await }
+                })),
+            ),
         )
         .route(
             "/identity/{pubkey}/recovery/requests/{request_id}",

@@ -454,15 +454,34 @@ async fn a_request_is_refused_against_the_wrong_hub_head_or_policy() {
 }
 
 #[tokio::test]
-async fn at_most_three_requests_are_open_at_once() {
+async fn at_most_three_proven_requests_are_open_at_once() {
     let t = one_hub(3, 2).await;
-    for i in 0..3 {
-        t.open(&Claimant::new(), &format!("req-{i}")).await;
+    // Unproven requests hold no place: a stranger opening five fills nothing.
+    let mut reqs = Vec::new();
+    for i in 0..5 {
+        reqs.push(t.open(&Claimant::new(), &format!("req-{i}")).await.0);
     }
-    let fourth = Claimant::new().request(&t.owner, &t.policy, &t.list, &t.hub_key, "req-3");
+    for req in &reqs[..3] {
+        t.prove(req, 0).await;
+    }
+    // A fourth request cannot take its first proof while three proven are open.
+    let (id, phrase) = &t.phrases[0];
+    let proof = phrase.prove(&reqs[3].request_hash().unwrap(), id);
+    t.server
+        .post(&format!(
+            "/identity/{}/recovery/requests/{}/proofs",
+            t.owner.id, reqs[3].request_id
+        ))
+        .json(&proof)
+        .await
+        .assert_status(StatusCode::TOO_MANY_REQUESTS);
+    // A proven request takes a second proof as usual.
+    t.prove(&reqs[0], 1).await;
+    // And no new request opens while the cap is full.
+    let sixth = Claimant::new().request(&t.owner, &t.policy, &t.list, &t.hub_key, "req-5");
     t.server
         .post(&format!("/identity/{}/recovery/requests", t.owner.id))
-        .json(&fourth)
+        .json(&sixth)
         .await
         .assert_status(StatusCode::TOO_MANY_REQUESTS);
     let open: Value = t
@@ -470,7 +489,7 @@ async fn at_most_three_requests_are_open_at_once() {
         .get(&format!("/identity/{}/recovery/requests", t.owner.id))
         .await
         .json();
-    assert_eq!(open.as_array().unwrap().len(), 3);
+    assert_eq!(open.as_array().unwrap().len(), 5);
 }
 
 #[tokio::test]
