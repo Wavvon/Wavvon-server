@@ -1366,7 +1366,7 @@ pub async fn get_alliance_channel_messages(
         let rows = sqlx::query_as::<_, LocalMessageRow>(
             "SELECT m.id, m.channel_id, m.sender, u.display_name as sender_name,
                     m.content, m.created_at, m.edited_at, m.embeds, m.game,
-                    m.masquerade
+                    m.masquerade, m.reply_to, m.sticker_id
              FROM messages m LEFT JOIN users u ON m.sender = u.public_key
              WHERE m.channel_id = $1
                AND m.visible_to_pubkey IS NULL
@@ -1386,6 +1386,11 @@ pub async fn get_alliance_channel_messages(
         let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
         let mut attachments =
             crate::attachments::load(&state.db, crate::attachments::Owner::Message, &ids).await?;
+        let reply_ids: Vec<String> = rows.iter().filter_map(|r| r.reply_to.clone()).collect();
+        let replies =
+            crate::routes::messages::batch_load_reply_contexts(&state.db, &reply_ids).await?;
+        let sticker_ids: Vec<String> = rows.iter().filter_map(|r| r.sticker_id.clone()).collect();
+        let stickers = crate::routes::stickers::load_refs(&state.db, &sticker_ids).await?;
         for r in rows {
             let reactions =
                 crate::routes::messages::load_reactions(&state.db, &r.id, &user.public_key).await?;
@@ -1400,9 +1405,10 @@ pub async fn get_alliance_channel_messages(
                 edited_at: r.edited_at,
                 attachments,
                 reactions,
-                // Reply context not federated yet -- shows fine on the owning
-                // hub, just no preview here.
-                reply_to: None,
+                reply_to: r
+                    .reply_to
+                    .as_deref()
+                    .and_then(|id| replies.get(id).cloned()),
                 visible_to_pubkey: None,
                 reply_count: 0,
                 embeds: r
@@ -1416,7 +1422,10 @@ pub async fn get_alliance_channel_messages(
                     .filter(|s| !s.is_empty())
                     .and_then(|s| serde_json::from_str(s).ok()),
                 masquerade: crate::routes::messages::parse_json(r.masquerade),
-                sticker: None,
+                sticker: r
+                    .sticker_id
+                    .as_deref()
+                    .and_then(|id| stickers.get(id).cloned()),
                 // Like reply context: shown on the owning hub, where a click
                 // has an app to reach.
                 components: None,
@@ -1463,6 +1472,13 @@ pub async fn get_alliance_channel_messages(
         .map(|mut messages| {
             for a in messages.iter_mut().flat_map(|m| m.attachments.iter_mut()) {
                 a.via_alliance(&alliance_id);
+            }
+            // Sticker bytes are public on the hub that holds them; a path
+            // would be read against this hub, which does not.
+            for s in messages.iter_mut().filter_map(|m| m.sticker.as_mut()) {
+                if s.url.starts_with('/') {
+                    s.url = format!("{}{}", member.hub_url.trim_end_matches('/'), s.url);
+                }
             }
             Json(messages)
         })

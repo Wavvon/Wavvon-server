@@ -935,7 +935,7 @@ async fn batch_load_reactions(
 
 /// Bulk variant of load_reply_context: one query for all parent IDs in a page,
 /// returns a map keyed by parent message_id.
-async fn batch_load_reply_contexts(
+pub(crate) async fn batch_load_reply_contexts(
     db: &sqlx::PgPool,
     parent_ids: &[String],
 ) -> Result<HashMap<String, ReplyContext>, (StatusCode, String)> {
