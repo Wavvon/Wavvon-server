@@ -20,6 +20,8 @@ async fn attach_request_id(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     if resp.status() == axum::http::StatusCode::INTERNAL_SERVER_ERROR {
         resp = scrub_internal_error(resp, &id).await;
+    } else if resp.status().is_client_error() || resp.status().is_server_error() {
+        resp = attach_refusal_code(resp).await;
     }
     if let Ok(v) = id.parse::<axum::http::HeaderValue>() {
         resp.headers_mut().insert("x-request-id", v);
@@ -50,11 +52,51 @@ async fn scrub_internal_error(resp: Response, id: &str) -> Response {
     resp
 }
 
+/// Names a refusal by its fixed code (`refusal_codes`), leaving the body as
+/// it was. Only small text and JSON bodies are read.
+async fn attach_refusal_code(resp: Response) -> Response {
+    let readable = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|ct| ct.starts_with("text/plain") || ct.starts_with("application/json"));
+    if !readable {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024).await else {
+        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+        return Response::from_parts(parts, axum::body::Body::empty());
+    };
+    if let Some((code, args)) = crate::refusal_codes::classify(&String::from_utf8_lossy(&bytes)) {
+        if let Ok(v) = code.parse::<axum::http::HeaderValue>() {
+            parts.headers.insert(crate::refusal_codes::CODE_HEADER, v);
+        }
+        if !args.is_empty() {
+            if let Ok(v) =
+                crate::refusal_codes::args_header(&args).parse::<axum::http::HeaderValue>()
+            {
+                parts.headers.insert(crate::refusal_codes::ARGS_HEADER, v);
+            }
+        }
+    }
+    Response::from_parts(parts, axum::body::Body::from(bytes))
+}
+
 /// Build the CORS layer from the `cors_origins` setting string.
 ///
 /// `"*"` → permissive any-origin.
 /// Anything else is treated as a comma-separated list of exact origin strings
 /// (e.g. `"https://app.example.com,https://other.io"`).
+/// What a browser client may read off a response: the refusal code and its
+/// values, so it can translate a refusal.
+fn exposed() -> [axum::http::HeaderName; 2] {
+    [
+        axum::http::HeaderName::from_static(crate::refusal_codes::CODE_HEADER),
+        axum::http::HeaderName::from_static(crate::refusal_codes::ARGS_HEADER),
+    ]
+}
+
 pub fn build_cors_layer(cors_origins: &str) -> CorsLayer {
     let allow_methods = AllowMethods::list([
         axum::http::Method::GET,
@@ -74,6 +116,7 @@ pub fn build_cors_layer(cors_origins: &str) -> CorsLayer {
             .allow_origin(AllowOrigin::any())
             .allow_methods(allow_methods)
             .allow_headers(allow_headers)
+            .expose_headers(exposed())
             .max_age(std::time::Duration::from_secs(86400))
     } else {
         let mut origins: Vec<axum::http::HeaderValue> = Vec::new();
@@ -97,6 +140,7 @@ pub fn build_cors_layer(cors_origins: &str) -> CorsLayer {
             .allow_origin(AllowOrigin::list(origins))
             .allow_methods(allow_methods)
             .allow_headers(allow_headers)
+            .expose_headers(exposed())
             .max_age(std::time::Duration::from_secs(86400))
     };
     cors

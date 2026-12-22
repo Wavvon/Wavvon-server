@@ -426,8 +426,9 @@ pub async fn send_dm(
 
     // The sender's own other home hubs keep the message too, or a device of
     // theirs that reads from one of them never sees what its sibling sent.
-    // Encrypted messages only: the plaintext path is unchanged.
-    if is_encrypted {
+    // A signed plaintext message as well (#703): it verifies there like any
+    // other; only an unsigned one could not be accepted by another hub.
+    if is_encrypted || signs_plaintext {
         queue_sender_mirrors(&state, &user.public_key, &message_id, now).await;
     }
 
@@ -632,40 +633,6 @@ pub async fn receive_federated_dm(
         }
     }
 
-    if conv_exists.is_none() {
-        // Federated delivery is at-least-once (the sender retries on failure),
-        // so creation must be idempotent — a concurrent or repeated delivery
-        // of the same conversation is a no-op, not an error.
-        sqlx::query(
-            "INSERT INTO conversations (id, conv_type, created_at) VALUES ($1, $2, $3)
-             ON CONFLICT (id) DO NOTHING",
-        )
-        .bind(&req.conversation_id)
-        .bind(&req.conv_type)
-        .bind(req.created_at)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-        for member in &req.members {
-            ensure_user_stub(&state.db, member, req.created_at).await?;
-            sqlx::query(
-                "INSERT INTO conversation_members
-                 (conversation_id, public_key, joined_at, hub_url) VALUES ($1, $2, $3, NULL)
-                 ON CONFLICT (conversation_id, public_key) DO NOTHING",
-            )
-            .bind(&req.conversation_id)
-            .bind(member)
-            .bind(req.created_at)
-            .execute(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-        }
-    }
-
-    ensure_user_stub(&state.db, &req.sender, req.created_at).await?;
-    record_sender_hub(&state, &req).await?;
-
     let is_encrypted = req.encrypted_envelope.is_some();
 
     // Cleartext attachments beside an envelope are dropped, not refused: a
@@ -677,6 +644,8 @@ pub async fn receive_federated_dm(
         serde_json::to_string(&req.attachments).ok()
     };
 
+    // Every check runs before anything is stored: a refused request leaves no
+    // conversation or member rows behind (#702).
     if is_encrypted {
         let env = req.encrypted_envelope.as_ref().ok_or((
             StatusCode::BAD_REQUEST,
@@ -689,24 +658,6 @@ pub async fn receive_federated_dm(
         // directly — today's behavior, unchanged.
         check_envelope_shape(env, &req.conversation_id, &req.message_id)?;
         verify_envelope_sender(&state, env, &req.sender, req.sender_hub_url.as_deref()).await?;
-
-        let ciphertext_json = serde_json::to_string(env)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Encode: {e}")))?;
-        sqlx::query(
-            "INSERT INTO dm_messages (id, conversation_id, sender, content, attachments, signature, created_at, is_encrypted, ciphertext_json)
-             VALUES ($1, $2, $3, NULL, $4, $5, $6, TRUE, $7)
-             ON CONFLICT (id) DO NOTHING",
-        )
-        .bind(&req.message_id)
-        .bind(&req.conversation_id)
-        .bind(&req.sender)
-        .bind(&attachments_json)
-        .bind(&req.signature)
-        .bind(req.created_at)
-        .bind(&ciphertext_json)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     } else {
         let content = req.content.as_deref().unwrap_or("");
 
@@ -752,7 +703,66 @@ pub async fn receive_federated_dm(
         )
         .await
         .map_err(|(_, e)| (StatusCode::UNAUTHORIZED, e))?;
+    }
 
+    if conv_exists.is_none() {
+        // Federated delivery is at-least-once (the sender retries on failure),
+        // so creation must be idempotent — a concurrent or repeated delivery
+        // of the same conversation is a no-op, not an error.
+        sqlx::query(
+            "INSERT INTO conversations (id, conv_type, created_at) VALUES ($1, $2, $3)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(&req.conversation_id)
+        .bind(&req.conv_type)
+        .bind(req.created_at)
+        .execute(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+        for member in &req.members {
+            ensure_user_stub(&state.db, member, req.created_at).await?;
+            sqlx::query(
+                "INSERT INTO conversation_members
+                 (conversation_id, public_key, joined_at, hub_url) VALUES ($1, $2, $3, NULL)
+                 ON CONFLICT (conversation_id, public_key) DO NOTHING",
+            )
+            .bind(&req.conversation_id)
+            .bind(member)
+            .bind(req.created_at)
+            .execute(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        }
+    }
+
+    ensure_user_stub(&state.db, &req.sender, req.created_at).await?;
+    record_sender_hub(&state, &req).await?;
+
+    if is_encrypted {
+        let env = req.encrypted_envelope.as_ref().ok_or((
+            StatusCode::BAD_REQUEST,
+            "encrypted_envelope missing".to_string(),
+        ))?;
+        let ciphertext_json = serde_json::to_string(env)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Encode: {e}")))?;
+        sqlx::query(
+            "INSERT INTO dm_messages (id, conversation_id, sender, content, attachments, signature, created_at, is_encrypted, ciphertext_json)
+             VALUES ($1, $2, $3, NULL, $4, $5, $6, TRUE, $7)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(&req.message_id)
+        .bind(&req.conversation_id)
+        .bind(&req.sender)
+        .bind(&attachments_json)
+        .bind(&req.signature)
+        .bind(req.created_at)
+        .bind(&ciphertext_json)
+        .execute(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    } else {
+        let content = req.content.as_deref().unwrap_or("");
         sqlx::query(
             "INSERT INTO dm_messages (id, conversation_id, sender, content, attachments, signature, created_at, is_encrypted, ciphertext_json)
              VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, NULL)

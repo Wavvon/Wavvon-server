@@ -6,6 +6,7 @@
 //! delivery with exponential backoff. After the final attempt we mark the
 //! row bounced instead of deleting it, so the UI can surface failures later.
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,9 +31,66 @@ pub fn spawn(state: Arc<AppState>) {
     });
 }
 
+/// How often hubs that are waiting out a backoff are checked for being back.
+const PROBE_EVERY_SECS: i64 = 60;
+static LAST_PROBE: AtomicI64 = AtomicI64::new(0);
+
+/// A hub that was down may wait hours for its next attempt under the backoff;
+/// once it answers again, everything queued for it is due now, so a home hub
+/// that comes back catches up in seconds (#703).
+async fn wake_hubs_that_are_back(state: &AppState, now: i64) -> Result<(), sqlx::Error> {
+    let last = LAST_PROBE.load(Ordering::Relaxed);
+    if now - last < PROBE_EVERY_SECS
+        || LAST_PROBE
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return Ok(());
+    }
+    wake_waiting_hubs(state, now).await
+}
+
+/// The probe itself, unthrottled. Public for tests.
+pub async fn wake_waiting_hubs(state: &AppState, now: i64) -> Result<(), sqlx::Error> {
+    let waiting: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT recipient_hub_url FROM dm_outbox
+          WHERE bounced_at IS NULL AND next_attempt_at > $1
+          LIMIT 50",
+    )
+    .bind(now + POLL_INTERVAL.as_secs() as i64)
+    .fetch_all(&state.db)
+    .await?;
+    let probes = waiting.into_iter().map(|hub| async move {
+        let up = state
+            .http_client
+            .get(format!("{hub}/info"))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        up.then_some(hub)
+    });
+    for hub in futures_util::future::join_all(probes)
+        .await
+        .into_iter()
+        .flatten()
+    {
+        sqlx::query(
+            "UPDATE dm_outbox SET next_attempt_at = $1
+              WHERE recipient_hub_url = $2 AND bounced_at IS NULL AND next_attempt_at > $1",
+        )
+        .bind(now)
+        .bind(&hub)
+        .execute(&state.db)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Run a single pass over the outbox. Public so tests can drive it directly.
 pub async fn tick(state: &AppState) -> Result<(), sqlx::Error> {
     let now = crate::auth::handlers::unix_timestamp();
+    wake_hubs_that_are_back(state, now).await?;
 
     let due: Vec<OutboxRow> = sqlx::query_as::<_, OutboxRow>(
         "SELECT message_id, recipient_hub_url, attempts, COALESCE(mirror, FALSE) AS mirror

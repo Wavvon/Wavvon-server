@@ -439,6 +439,27 @@ async fn the_accepting_hub_mirrors_a_message_to_the_senders_other_home_hubs() {
     .unwrap();
     assert_eq!(queued, 1, "a mirror row for the sender's other home hub");
 
+    // B was down long enough for the backoff to push the next attempt hours
+    // out. Once B answers again the row is due at once (#703).
+    let now = wavvon_hub::auth::handlers::unix_timestamp();
+    sqlx::query("UPDATE dm_outbox SET next_attempt_at = $1, attempts = 5")
+        .bind(now + 6 * 3600)
+        .execute(&state_a.db)
+        .await
+        .unwrap();
+    wavvon_hub::dm_worker::wake_waiting_hubs(&state_a, now)
+        .await
+        .unwrap();
+    let due: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM dm_outbox WHERE recipient_hub_url = $1 AND next_attempt_at <= $2",
+    )
+    .bind(&hub_b)
+    .bind(now)
+    .fetch_one(&state_a.db)
+    .await
+    .unwrap();
+    assert_eq!(due, 1, "a hub that is back is due now");
+
     let alice_token_b = http_device_token(
         &hub_b,
         &alice_laptop.signer,

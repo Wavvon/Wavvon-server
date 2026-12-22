@@ -517,7 +517,10 @@ pub async fn list_raise_hands(
     user: AuthUser,
     Path(channel_id): Path<String>,
 ) -> Result<Json<Vec<RaiseHandResponse>>, (StatusCode, String)> {
-    require_room_visible(&state, &user.public_key, &channel_id).await?;
+    // A visitor sees the room it was admitted to, as a member in it does.
+    if acting_visitor(&state, &user, &channel_id).await?.is_none() {
+        require_room_visible(&state, &user.public_key, &channel_id).await?;
+    }
     #[derive(sqlx::FromRow)]
     struct Row {
         id: String,
@@ -582,9 +585,15 @@ pub async fn list_voice_pins(
     user: AuthUser,
     Path(channel_id): Path<String>,
 ) -> Result<Json<VoicePinsResponse>, (StatusCode, String)> {
-    let can_pin = require_room_visible(&state, &user.public_key, &channel_id)
-        .await?
-        .has(permissions::VOICE_STAGE);
+    let can_pin = match acting_visitor(&state, &user, &channel_id).await? {
+        Some(ctx) => ctx
+            .permissions(&state.db)
+            .await?
+            .has(permissions::VOICE_STAGE),
+        None => require_room_visible(&state, &user.public_key, &channel_id)
+            .await?
+            .has(permissions::VOICE_STAGE),
+    };
     let public_keys = state
         .voice_pins
         .read()
