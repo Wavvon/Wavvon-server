@@ -2,6 +2,7 @@
 //! announces the requests this hub runs, signs the vouch once K factors are
 //! proven and the wait has elapsed, and expires what nobody completed.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use futures_util::StreamExt;
@@ -21,14 +22,41 @@ pub fn spawn(state: Arc<AppState>) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(INTERVAL).await;
-            tick(&state, unix_timestamp()).await;
+            clock(&state, unix_timestamp()).await;
+            // On its own task, like the outbox: announcements wait on the
+            // other home hubs, and one that does not answer must not hold up
+            // the next pass of vouches and expiries. A pass still running is
+            // not doubled.
+            if !ANNOUNCING.swap(true, Ordering::SeqCst) {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    // Cleared on drop, so a pass that panics does not stop
+                    // every later one.
+                    struct Done;
+                    impl Drop for Done {
+                        fn drop(&mut self) {
+                            ANNOUNCING.store(false, Ordering::SeqCst);
+                        }
+                    }
+                    let _done = Done;
+                    announce_pending(&state).await;
+                });
+            }
         }
     });
 }
 
-/// One pass at time `now` (unix seconds). Public for tests, which cannot wait
-/// out a day.
+static ANNOUNCING: AtomicBool = AtomicBool::new(false);
+
+/// One whole pass at time `now` (unix seconds), announcements included.
+/// Public for tests, which cannot wait out a day.
 pub async fn tick(state: &Arc<AppState>, now: i64) {
+    clock(state, now).await;
+    announce_pending(state).await;
+}
+
+/// Expiries and vouches: what must happen on time.
+async fn clock(state: &Arc<AppState>, now: i64) {
     let own = state.hub_identity.public_key_hex();
 
     // On its own task: a hub that does not answer must not hold up the
@@ -64,10 +92,12 @@ pub async fn tick(state: &Arc<AppState>, now: i64) {
             tracing::warn!("recovery_worker: {e}");
         }
     }
+}
 
-    // Last, and side by side: an announcement waits on the other home hubs,
-    // and one that does not answer must not hold up the expiries and vouches
-    // above, nor the other announcements.
+/// Announces the requests whose clock has not started, side by side: one home
+/// hub that does not answer must not hold up the other announcements.
+async fn announce_pending(state: &Arc<AppState>) {
+    let own = state.hub_identity.public_key_hex();
     let pending: Vec<String> = sqlx::query_scalar(
         "SELECT request_hash FROM recovery_requests
           WHERE state = 'open' AND running_hub = $1 AND clock_started_at IS NULL",
