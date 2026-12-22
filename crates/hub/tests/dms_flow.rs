@@ -906,7 +906,7 @@ async fn federated_dm_rejects_normal_user() {
 /// invalid signature, because only the victim can sign with the victim's key.
 #[tokio::test]
 async fn federated_dm_rejects_is_hub_attacker_with_spoofed_sender() {
-    let (hub, _state, _guard) = start_real_hub("hub-h4-bypass").await;
+    let (hub, state, _guard) = start_real_hub("hub-h4-bypass").await;
     let client = reqwest::Client::new();
 
     // Attacker generates their own keypair and authenticates with is_hub=true
@@ -1000,6 +1000,17 @@ async fn federated_dm_rejects_is_hub_attacker_with_spoofed_sender() {
         reqwest::StatusCode::UNAUTHORIZED,
         "federated DM signed by wrong key must be rejected"
     );
+
+    // Neither refusal left a conversation behind (#702).
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM conversations WHERE id = $1)
+              + (SELECT COUNT(*) FROM conversation_members WHERE conversation_id = $1)",
+    )
+    .bind(conv_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(rows, 0, "a refused federated DM stores nothing");
 
     // --- Case 3: properly signed, but the id is not a UUID ---
     // It would reach dm_outbox through the mirror queue, where the worker
