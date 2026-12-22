@@ -3,6 +3,33 @@ use axum::http::StatusCode;
 use crate::routes::chat_models::Attachment;
 use crate::state::AppState;
 
+/// Namespace of the 1:1 conversation ids, "wavvon/dm/v1" padded.
+const DM_ID_NAMESPACE: uuid::Uuid =
+    uuid::Uuid::from_u128(0x7761_7676_6f6e_2f64_6d2f_7631_0000_0000);
+
+/// The id of the 1:1 conversation between two identities: a UUID v5 of the
+/// two keys in sorted order. Every hub derives the same id, so a home hub
+/// that never saw the conversation created carries it under the id its
+/// members already hold, and a second conversation with the same person
+/// cannot be made (Wavvon-server#695).
+pub fn dm_conversation_id(a: &str, b: &str) -> String {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    uuid::Uuid::new_v5(&DM_ID_NAMESPACE, format!("{lo}\n{hi}").as_bytes()).to_string()
+}
+
+/// Whether `id` is a derived 1:1 id (v5) that does not belong to `members`.
+/// Older hubs made random (v4) ids, which stay accepted; a v5 id names its
+/// two members, so a hub cannot plant a conversation under another pair's id.
+pub fn dm_id_mismatch(id: &str, members: &[String]) -> bool {
+    let Ok(parsed) = uuid::Uuid::parse_str(id) else {
+        return false;
+    };
+    if parsed.get_version_num() != 5 {
+        return false;
+    }
+    !(members.len() == 2 && dm_conversation_id(&members[0], &members[1]) == id)
+}
+
 // ---------------------------------------------------------------------------
 // DB row types
 // ---------------------------------------------------------------------------
@@ -134,4 +161,21 @@ pub async fn find_existing_dm(
     }
 
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dm_id_is_the_same_from_either_side_and_names_its_pair() {
+        let id = dm_conversation_id("aa", "bb");
+        assert_eq!(id, dm_conversation_id("bb", "aa"));
+        assert_ne!(id, dm_conversation_id("aa", "cc"));
+        assert!(!dm_id_mismatch(&id, &["bb".into(), "aa".into()]));
+        assert!(dm_id_mismatch(&id, &["aa".into(), "cc".into()]));
+        // A random id from an older hub stays accepted.
+        let legacy = uuid::Uuid::new_v4().to_string();
+        assert!(!dm_id_mismatch(&legacy, &["aa".into(), "cc".into()]));
+    }
 }
