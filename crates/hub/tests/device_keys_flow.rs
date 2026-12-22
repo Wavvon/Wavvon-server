@@ -812,6 +812,48 @@ async fn a_remote_identitys_devices_are_read_from_its_home_hubs() {
         client.get(&url).send().await.unwrap().status(),
         reqwest::StatusCode::BAD_REQUEST
     );
+    // B has talked to the identity (a DM leaves a stub member row): that does
+    // not make B the place its devices live, and the hint is still followed
+    // (#704).
+    sqlx::query("INSERT INTO users (public_key, first_seen_at, last_seen_at) VALUES ($1, 0, 0)")
+        .bind(&owner.id)
+        .execute(&state_b.db)
+        .await
+        .unwrap();
+    let plain = format!("{hub_b}/identity/{}/device-keys", owner.id);
+    let none: DeviceKeysResponse = client
+        .get(&plain)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(none.devices.is_empty(), "nowhere to look yet");
+    // A DM from the identity's hub recorded where it lives: B looks there
+    // with no hint at all, which is how a reader asks for a sender's devices.
+    sqlx::query("INSERT INTO conversations (id, created_at) VALUES ('c', 0)")
+        .execute(&state_b.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO conversation_members (conversation_id, public_key, joined_at, hub_url)
+         VALUES ('c', $1, 0, $2)",
+    )
+    .bind(&owner.id)
+    .bind(&hub_a)
+    .execute(&state_b.db)
+    .await
+    .unwrap();
+    let found: DeviceKeysResponse = client
+        .get(&plain)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(found.devices.len(), 1);
     sqlx::query("INSERT INTO peers (public_key, name, url, added_at) VALUES ('p', 'a', $1, 0)")
         .bind(&hub_a)
         .execute(&state_b.db)
@@ -829,4 +871,35 @@ async fn a_remote_identitys_devices_are_read_from_its_home_hubs() {
         .unwrap();
     let cached: DeviceKeysResponse = client.get(&url).send().await.unwrap().json().await.unwrap();
     assert_eq!(cached.devices.len(), 1);
+}
+
+/// A member's session lets a lookup follow a hint to a hub this one does not
+/// federate with, but never to a private or loopback address: the hint is the
+/// member's choice, and the request is this hub's.
+#[tokio::test]
+async fn a_members_hint_cannot_point_the_hub_at_its_own_network() {
+    let server = common::setup().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((_s, _)) = listener.accept().await {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let member = Identity::generate();
+    let token = common::authenticate(&server, &member).await;
+    let someone = Identity::generate();
+    server
+        .get(&format!(
+            "/identity/{}/device-keys?hub={target}",
+            someone.public_key_hex()
+        ))
+        .authorization_bearer(&token)
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
