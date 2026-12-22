@@ -88,6 +88,8 @@ async fn an_operator_lowered_upload_cap_is_the_one_enforced() {
         .json(&json!({ "max_upload_bytes": 2 * MB }))
         .await
         .assert_status_ok();
+    let info: Value = server.get("/info").await.json();
+    assert_eq!(info["max_upload_bytes"], 2 * MB, "/info publishes the cap");
 
     let form = MultipartForm::new().add_part(
         "file",
