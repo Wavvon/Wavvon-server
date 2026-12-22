@@ -820,6 +820,40 @@ async fn a_remote_identitys_devices_are_read_from_its_home_hubs() {
         .execute(&state_b.db)
         .await
         .unwrap();
+    let plain = format!("{hub_b}/identity/{}/device-keys", owner.id);
+    let none: DeviceKeysResponse = client
+        .get(&plain)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(none.devices.is_empty(), "nowhere to look yet");
+    // A DM from the identity's hub recorded where it lives: B looks there
+    // with no hint at all, which is how a reader asks for a sender's devices.
+    sqlx::query("INSERT INTO conversations (id, created_at) VALUES ('c', 0)")
+        .execute(&state_b.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO conversation_members (conversation_id, public_key, joined_at, hub_url)
+         VALUES ('c', $1, 0, $2)",
+    )
+    .bind(&owner.id)
+    .bind(&hub_a)
+    .execute(&state_b.db)
+    .await
+    .unwrap();
+    let found: DeviceKeysResponse = client
+        .get(&plain)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(found.devices.len(), 1);
     sqlx::query("INSERT INTO peers (public_key, name, url, added_at) VALUES ('p', 'a', $1, 0)")
         .bind(&hub_a)
         .execute(&state_b.db)

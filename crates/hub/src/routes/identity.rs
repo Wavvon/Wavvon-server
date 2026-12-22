@@ -412,6 +412,7 @@ pub async fn put_designation(
     let id = identity_id.clone();
     tokio::spawn(async move {
         crate::routes::recovery_totp::replicate_all(&replicate, &id).await;
+        crate::device_keys_worker::replicate_one(&replicate, &id).await;
     });
     Ok(StatusCode::OK)
 }

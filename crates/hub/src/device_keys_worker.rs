@@ -69,6 +69,35 @@ async fn replicate(state: &AppState) {
     }
 }
 
+/// Pulls one master's devices from its other home hubs now: a hub that has
+/// just been named one should not wait for the next pass (hours away) to
+/// hold the keys senders will ask it for.
+pub async fn replicate_one(state: &AppState, master: &str) {
+    let hubs_json: Option<String> =
+        sqlx::query_scalar("SELECT hubs_json FROM home_hub_designations WHERE identity_id = $1")
+            .bind(master)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+    let hubs: Vec<String> = hubs_json
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default();
+    let own_url = state
+        .canonical_url
+        .read()
+        .await
+        .clone()
+        .map(|u| u.trim_end_matches('/').to_string());
+    for hub in hubs {
+        let hub = hub.trim_end_matches('/').to_string();
+        if hub.is_empty() || Some(&hub) == own_url.as_ref() {
+            continue;
+        }
+        pull_from(state, master, &hub).await;
+    }
+}
+
 async fn pull_from(state: &AppState, master: &str, hub: &str) {
     if let Some(theirs) = fetch_device_keys(state, hub, master).await {
         if !theirs.control.is_empty() {

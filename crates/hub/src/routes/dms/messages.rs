@@ -658,6 +658,7 @@ pub async fn receive_federated_dm(
     }
 
     ensure_user_stub(&state.db, &req.sender, req.created_at).await?;
+    record_sender_hub(&state, &req).await?;
 
     let is_encrypted = req.encrypted_envelope.is_some();
 
@@ -913,6 +914,32 @@ async fn queue_sender_mirrors(state: &AppState, sender: &str, message_id: &str, 
             tracing::warn!("DM mirror to the sender's hub {hub} could not be queued: {e}");
         }
     }
+}
+
+/// Where the sender lives, for looking up its devices later (#704): an
+/// original delivery comes from the sender's own hub. A mirror comes from the
+/// recipient's other home hub, which says nothing about the sender.
+async fn record_sender_hub(
+    state: &AppState,
+    req: &FederatedDmRequest,
+) -> Result<(), (StatusCode, String)> {
+    let Some(url) = req.sender_hub_url.as_deref().filter(|u| !u.is_empty()) else {
+        return Ok(());
+    };
+    if req.mirror {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE conversation_members SET hub_url = $3
+          WHERE conversation_id = $1 AND public_key = $2",
+    )
+    .bind(&req.conversation_id)
+    .bind(&req.sender)
+    .bind(url.trim_end_matches('/'))
+    .execute(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    Ok(())
 }
 
 async fn queue_home_hub_mirrors(state: &AppState, req: &FederatedDmRequest, now: i64) {
