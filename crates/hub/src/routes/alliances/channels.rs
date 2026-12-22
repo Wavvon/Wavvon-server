@@ -70,7 +70,90 @@ pub(super) async fn owning_member(
             }
         }
     }
+    // No member answered as the owner. If the one that last listed it did not
+    // answer at all, it is unreachable rather than gone (Wavvon-server#729).
+    let last_owner = last_known_owner(state, alliance_id, channel_id).await;
+    if last_owner.is_some() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "alliance_owner_unreachable: the hub that owns this channel did not answer".to_string(),
+        ));
+    }
     Ok(None)
+}
+
+/// Keeps the last list a member gave, so its channels stay visible while it
+/// is down. Best effort: a failure here only loses that memory.
+async fn remember_channels(
+    state: &AppState,
+    alliance_id: &str,
+    hub_public_key: &str,
+    channels: &[SharedChannelResponse],
+) {
+    let Ok(json) = serde_json::to_string(channels) else {
+        return;
+    };
+    let now = crate::auth::handlers::unix_timestamp();
+    if let Err(e) = sqlx::query(
+        "INSERT INTO alliance_peer_channels (alliance_id, hub_public_key, channels, fetched_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (alliance_id, hub_public_key) DO UPDATE SET channels = $3, fetched_at = $4",
+    )
+    .bind(alliance_id)
+    .bind(hub_public_key)
+    .bind(json)
+    .bind(now)
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!("could not remember an ally's channels: {e}");
+    }
+}
+
+/// The last list a member that is still in the alliance gave, marked unreachable.
+async fn last_known_channels(
+    state: &AppState,
+    alliance_id: &str,
+    hub_public_key: &str,
+) -> Vec<SharedChannelResponse> {
+    let json: Option<String> = sqlx::query_scalar(
+        "SELECT c.channels FROM alliance_peer_channels c
+           JOIN alliance_members m ON m.alliance_id = c.alliance_id AND m.hub_public_key = c.hub_public_key
+          WHERE c.alliance_id = $1 AND c.hub_public_key = $2",
+    )
+    .bind(alliance_id)
+    .bind(hub_public_key)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    let mut channels: Vec<SharedChannelResponse> = json
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default();
+    for c in &mut channels {
+        c.unreachable = true;
+    }
+    channels
+}
+
+/// The member that last listed , if it is still in the alliance.
+async fn last_known_owner(state: &AppState, alliance_id: &str, channel_id: &str) -> Option<String> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.hub_public_key, c.channels FROM alliance_peer_channels c
+           JOIN alliance_members m ON m.alliance_id = c.alliance_id AND m.hub_public_key = c.hub_public_key
+          WHERE c.alliance_id = $1",
+    )
+    .bind(alliance_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    rows.into_iter().find_map(|(key, json)| {
+        let channels: Vec<SharedChannelResponse> = serde_json::from_str(&json).ok()?;
+        channels
+            .iter()
+            .any(|c| c.channel_id == channel_id)
+            .then_some(key)
+    })
 }
 
 /// How many channels the members of `alliance_id` share into it: this hub's
@@ -328,6 +411,7 @@ pub async fn list_shared_channels(
             channel_type: r.channel_type,
             parent_id: r.parent_id,
             is_category: r.is_category,
+            unreachable: false,
         })
         .collect();
 
@@ -350,9 +434,10 @@ pub async fn list_shared_channels(
     for member in members {
         let Some(token) = crate::federation::peer_token(&state, &member.hub_url).await else {
             tracing::warn!(
-                "Skipping alliance peer {}: auth failed",
+                "Alliance peer {} unreachable: auth failed",
                 &member.hub_public_key[..16.min(member.hub_public_key.len())]
             );
+            out.extend(last_known_channels(&state, &alliance_id, &member.hub_public_key).await);
             continue;
         };
 
@@ -362,14 +447,16 @@ pub async fn list_shared_channels(
             .await
         {
             Ok(remote) => {
+                remember_channels(&state, &alliance_id, &member.hub_public_key, &remote).await;
                 // The peer fills in its own hub_public_key/hub_name; trust that.
                 out.extend(remote);
             }
             Err(e) => {
                 tracing::warn!(
-                    "Skipping alliance peer {}: fetch failed: {e}",
+                    "Alliance peer {} unreachable: fetch failed: {e}",
                     &member.hub_public_key[..16.min(member.hub_public_key.len())]
                 );
+                out.extend(last_known_channels(&state, &alliance_id, &member.hub_public_key).await);
                 // Re-authenticate on the next request rather than reuse a
                 // token the peer may have stopped honouring.
                 crate::federation::forget_peer_token(&state, &member.hub_url).await;

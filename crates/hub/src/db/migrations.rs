@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 61;
+pub const SCHEMA_VERSION: i32 = 62;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1407,6 +1407,21 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                  FROM channel_alliance_overwrites
                  WHERE permission = 'messages.send' AND allow
                  ON CONFLICT DO NOTHING",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        62 => {
+            // The last channel list each ally gave, so a down ally's channels
+            // stay listed as unreachable rather than vanish (Wavvon-server#729).
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS alliance_peer_channels (
+                     alliance_id TEXT NOT NULL,
+                     hub_public_key TEXT NOT NULL,
+                     channels TEXT NOT NULL,
+                     fetched_at BIGINT NOT NULL,
+                     PRIMARY KEY (alliance_id, hub_public_key)
+                 )",
             )
             .execute(&mut *conn)
             .await?;

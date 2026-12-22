@@ -4162,3 +4162,94 @@ async fn an_allys_rename_reaches_the_other_members() {
     wavvon_hub::alliance_names_worker::refresh_ally_names(&state_b).await;
     assert_eq!(name_on_b().await, "Hub Alpha");
 }
+
+#[tokio::test]
+async fn an_owner_hub_that_does_not_answer_is_unreachable_not_gone() {
+    let (hub_a_url, state_a, _ga) = start_hub("hub-a-down").await;
+    let (hub_b_url, state_b, _gb) = start_hub("hub-b-down").await;
+    let client = reqwest::Client::new();
+    let token_a = authenticate_user(&hub_a_url, &Identity::generate()).await;
+    let token_b = authenticate_user(&hub_b_url, &Identity::generate()).await;
+    let alliance = create_alliance_named(&client, &hub_a_url, &token_a, "Down Pact").await;
+    let channel =
+        create_channel(&client, &hub_a_url, &token_a, json!({ "name": "war-room" })).await;
+    let resp = client
+        .post(format!("{hub_a_url}/alliances/{}/channels", alliance.id))
+        .bearer_auth(&token_a)
+        .json(&json!({ "channel_id": channel.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let invite: AllianceInviteResponse = client
+        .post(format!("{hub_a_url}/alliances/{}/invite", alliance.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{hub_b_url}/alliances/join"))
+        .bearer_auth(&token_b)
+        .json(&json!({
+            "inviter_hub_url": hub_a_url,
+            "alliance_id": alliance.id,
+            "invite_token": invite.token,
+            "own_hub_url": hub_b_url,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let listed = get_shared_channels(&client, &hub_b_url, &token_b, &alliance.id).await;
+    let entry = listed.iter().find(|c| c.channel_id == channel.id).unwrap();
+    assert!(!entry.unreachable);
+
+    // Hub A stops answering: B now knows it only at an address nothing serves.
+    sqlx::query(
+        "UPDATE alliance_members SET hub_url = 'http://127.0.0.1:9' WHERE hub_public_key = $1",
+    )
+    .bind(state_a.hub_identity.public_key_hex())
+    .execute(&state_b.db)
+    .await
+    .unwrap();
+
+    let listed = get_shared_channels(&client, &hub_b_url, &token_b, &alliance.id).await;
+    let entry = listed
+        .iter()
+        .find(|c| c.channel_id == channel.id)
+        .unwrap_or_else(|| panic!("the channel must stay listed: {listed:?}"));
+    assert!(entry.unreachable);
+
+    let resp = client
+        .post(format!(
+            "{hub_b_url}/alliances/{}/channels/{}/messages",
+            alliance.id, channel.id
+        ))
+        .bearer_auth(&token_b)
+        .json(&json!({ "content": "anyone there?" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    assert!(resp
+        .text()
+        .await
+        .unwrap()
+        .starts_with("alliance_owner_unreachable"));
+
+    // A channel nobody ever listed is still simply not found.
+    let resp = client
+        .post(format!(
+            "{hub_b_url}/alliances/{}/channels/no-such-channel/messages",
+            alliance.id
+        ))
+        .bearer_auth(&token_b)
+        .json(&json!({ "content": "hello?" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+}
