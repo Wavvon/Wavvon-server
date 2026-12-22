@@ -235,6 +235,7 @@ pub async fn share_channel(
             permissions::MESSAGES_SEND.to_string(),
             permissions::VOICE_JOIN.to_string(),
             permissions::EVENTS_CREATE.to_string(),
+            permissions::STICKERS_EXTERNAL.to_string(),
         ];
         sqlx::query(
             "INSERT INTO channel_alliance_overwrites
