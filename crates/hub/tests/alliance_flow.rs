@@ -922,6 +922,271 @@ async fn two_hubs_alliance_descendant_message_via_federation() {
         .starts_with(&format!("/alliances/{}/uploads/", alliance.id)));
 }
 
+/// A sticker crosses the alliance like a file: a member of Hub B asks Hub B,
+/// which has Hub A (owning the channel) hold it; the message relayed after it
+/// carries it, and its bytes read through Hub B.
+#[tokio::test]
+async fn a_sticker_goes_to_an_allied_channel_and_reads_through_the_members_hub() {
+    // Hub A fetches a sticker from Hub B too, both on loopback.
+    let (hub_a_url, _a, _ga) = start_hub_with("hub-a-sticker", true).await;
+    let (hub_b_url, _b, _gb) = start_hub_with("hub-b-sticker", true).await;
+    let client = reqwest::Client::new();
+    let token_a = authenticate_user(&hub_a_url, &Identity::generate()).await;
+    let token_b = authenticate_user(&hub_b_url, &Identity::generate()).await;
+
+    let alliance = create_alliance_named(&client, &hub_a_url, &token_a, "Sticker Pact").await;
+    let channel = create_channel(&client, &hub_a_url, &token_a, json!({ "name": "lobby" })).await;
+    let resp = client
+        .post(format!("{hub_a_url}/alliances/{}/channels", alliance.id))
+        .bearer_auth(&token_a)
+        .json(&json!({ "channel_id": channel.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let invite: AllianceInviteResponse = client
+        .post(format!("{hub_a_url}/alliances/{}/invite", alliance.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{hub_b_url}/alliances/join"))
+        .bearer_auth(&token_b)
+        .json(&json!({
+            "inviter_hub_url": hub_a_url,
+            "alliance_id": alliance.id,
+            "invite_token": invite.token,
+            "own_hub_url": hub_b_url,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // Hub A publishes a sticker in a pack of its own.
+    let pack: serde_json::Value = client
+        .post(format!("{hub_a_url}/stickers/packs"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "name": "pact" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let img = image::RgbaImage::from_fn(32, 32, |x, y| {
+        image::Rgba([7, 9, ((x + y) % 256) as u8, 255])
+    });
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let resp = client
+        .post(format!(
+            "{hub_a_url}/stickers/packs/{}/stickers",
+            pack["id"].as_str().unwrap()
+        ))
+        .bearer_auth(&token_a)
+        .multipart(reqwest::multipart::Form::new().text("name", "wave").part(
+            "file",
+            reqwest::multipart::Part::bytes(png).file_name("wave.png"),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+    let published: serde_json::Value = resp.json().await.unwrap();
+    let sha = published["sha256"].as_str().unwrap().to_string();
+
+    // A member of Hub B has Hub A hold it, through Hub B.
+    let resp = client
+        .post(format!(
+            "{hub_b_url}/alliances/{}/channels/{}/stickers",
+            alliance.id, channel.id
+        ))
+        .bearer_auth(&token_b)
+        .json(&json!({ "sha256": sha, "origin_hub_url": hub_a_url }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    let held: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        held["url"],
+        format!("/alliances/{}/stickers/{sha}", alliance.id)
+    );
+
+    let resp = client
+        .post(format!(
+            "{hub_b_url}/alliances/{}/channels/{}/messages",
+            alliance.id, channel.id
+        ))
+        .bearer_auth(&token_b)
+        .json(&json!({ "content": "", "sticker_id": held["id"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+
+    let on_a: Vec<serde_json::Value> = client
+        .get(format!("{hub_a_url}/channels/{}/messages", channel.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(on_a.len(), 1);
+    assert_eq!(on_a[0]["sticker"]["sha256"], sha);
+
+    let via_b: Vec<serde_json::Value> = client
+        .get(format!(
+            "{hub_b_url}/alliances/{}/channels/{}/messages",
+            alliance.id, channel.id
+        ))
+        .bearer_auth(&token_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let url = via_b[0]["sticker"]["url"].as_str().unwrap().to_string();
+    assert_eq!(url, format!("/alliances/{}/stickers/{sha}", alliance.id));
+    // Hub A's own sticker names Hub A as its origin, so a reader who saves it
+    // does not take Hub B for a hub that holds it.
+    assert_eq!(via_b[0]["sticker"]["origin_hub_url"], hub_a_url.as_str());
+    let served = client
+        .get(format!("{hub_b_url}{url}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.status(), 200);
+    let direct = client
+        .get(format!("{hub_a_url}/stickers/{sha}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.bytes().await.unwrap(), direct.bytes().await.unwrap());
+
+    // A member of Hub B sends one of Hub B's own stickers: external to Hub A,
+    // and allowed by the share's defaults as it is to @everyone at home.
+    let pack_b: serde_json::Value = client
+        .post(format!("{hub_b_url}/stickers/packs"))
+        .bearer_auth(&token_b)
+        .json(&json!({ "name": "home" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let img = image::RgbaImage::from_fn(32, 32, |x, y| {
+        image::Rgba([200, ((x * y) % 256) as u8, 40, 255])
+    });
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let resp = client
+        .post(format!(
+            "{hub_b_url}/stickers/packs/{}/stickers",
+            pack_b["id"].as_str().unwrap()
+        ))
+        .bearer_auth(&token_b)
+        .multipart(reqwest::multipart::Form::new().text("name", "berry").part(
+            "file",
+            reqwest::multipart::Part::bytes(png).file_name("berry.png"),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+    let berry: serde_json::Value = resp.json().await.unwrap();
+    let berry_sha = berry["sha256"].as_str().unwrap().to_string();
+    assert_ne!(berry_sha, sha);
+    let resp = client
+        .post(format!(
+            "{hub_b_url}/alliances/{}/channels/{}/stickers",
+            alliance.id, channel.id
+        ))
+        .bearer_auth(&token_b)
+        .json(&json!({ "sha256": berry_sha, "origin_hub_url": hub_b_url, "name": "berry" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    let held_berry: serde_json::Value = resp.json().await.unwrap();
+    let resp = client
+        .post(format!(
+            "{hub_b_url}/alliances/{}/channels/{}/messages",
+            alliance.id, channel.id
+        ))
+        .bearer_auth(&token_b)
+        .json(&json!({ "content": "", "sticker_id": held_berry["id"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+    let on_a: Vec<serde_json::Value> = client
+        .get(format!("{hub_a_url}/channels/{}/messages", channel.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let last = on_a
+        .iter()
+        .find(|m| m["sticker"]["sha256"] == berry_sha.as_str());
+    assert_eq!(
+        last.expect("Hub B's sticker reached Hub A")["sticker"]["name"],
+        "berry"
+    );
+
+    // An id Hub A never issued is refused by Hub A; a hash nothing holds reads
+    // as missing through Hub B.
+    let resp = client
+        .post(format!(
+            "{hub_b_url}/alliances/{}/channels/{}/messages",
+            alliance.id, channel.id
+        ))
+        .bearer_auth(&token_b)
+        .json(&json!({ "content": "", "sticker_id": "no-such-sticker" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "{}", resp.status());
+    let missing = client
+        .get(format!(
+            "{hub_b_url}/alliances/{}/stickers/{}",
+            alliance.id,
+            "0".repeat(64)
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    // A sticker for a channel no member hub owns goes nowhere.
+    let resp = client
+        .post(format!(
+            "{hub_b_url}/alliances/{}/channels/no-such-channel/stickers",
+            alliance.id
+        ))
+        .bearer_auth(&token_b)
+        .json(&json!({ "sha256": sha, "origin_hub_url": hub_a_url }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "{}", resp.status());
+}
+
 /// An alliance channel pages like a local one, both on the owning hub and
 /// through the federation read-through: `limit` caps the page, newest first,
 /// and `cursor` (the last id of the previous page) continues from there.
@@ -1120,11 +1385,11 @@ async fn alliance_channel_messages_carry_the_quote_and_the_sticker() {
             .and_then(|m| m.sticker.as_ref())
             .unwrap_or_else(|| panic!("the sticker, read from {hub_url}"));
         assert_eq!(sticker.name, "wave");
-        // Read through the alliance, the bytes stay on the hub that holds them.
+        // Read through the alliance, the bytes come through the reader's own hub.
         let expected = if hub_url == &hub_a_url {
             format!("/stickers/{}", "ab".repeat(32))
         } else {
-            format!("{hub_a_url}/stickers/{}", "ab".repeat(32))
+            format!("/alliances/{}/stickers/{}", alliance.id, "ab".repeat(32))
         };
         assert_eq!(sticker.url, expected);
     }

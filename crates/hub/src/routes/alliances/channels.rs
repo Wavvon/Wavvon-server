@@ -235,6 +235,7 @@ pub async fn share_channel(
             permissions::MESSAGES_SEND.to_string(),
             permissions::VOICE_JOIN.to_string(),
             permissions::EVENTS_CREATE.to_string(),
+            permissions::STICKERS_EXTERNAL.to_string(),
         ];
         sqlx::query(
             "INSERT INTO channel_alliance_overwrites
@@ -400,14 +401,6 @@ pub async fn post_alliance_channel_message(
     (StatusCode, String),
 > {
     models::require_alliance_visibility(&state, &user.public_key, &alliance_id).await?;
-    // The image would have to be proxied to the allied hub's readers too, which
-    // v1 does not do (stickers.md §7).
-    if req.sticker_id.is_some() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "stickers cannot be sent to alliance channels yet".to_string(),
-        ));
-    }
     // A peer hub holds no role here: it posts on the strength of the alliance
     // share, capped by what `everyone` may do in that channel (below).
     let peer = models::caller_is_peer(&state, &user.public_key).await?;
@@ -503,11 +496,16 @@ pub async fn post_alliance_channel_message(
             // Uploaded through this hub to the owning hub already
             // (`upload_alliance_attachment`): these are its ids.
             &req.attachment_ids,
+            // Held by the owning hub already (`ensure_alliance_sticker`).
+            req.sticker_id.as_deref(),
         )
         .await
         .map(|mut m| {
             for a in m.attachments.iter_mut() {
                 a.via_alliance(&alliance_id);
+            }
+            if let Some(s) = m.sticker.as_mut() {
+                sticker_via_alliance(s, &alliance_id, &member);
             }
             (StatusCode::CREATED, Json(m))
         })
@@ -1217,6 +1215,119 @@ pub async fn upload_alliance_attachment(
     Ok((StatusCode::CREATED, Json(stored)))
 }
 
+/// A sticker the owning hub holds, read through this hub
+/// (`get_alliance_sticker`) like an attachment, so a reader never contacts a
+/// hub they did not choose. A sticker with no origin is the owning hub's
+/// own, so the owner is named as its origin: a reader who saves it must not
+/// take this hub for one that holds it.
+fn sticker_via_alliance(
+    s: &mut crate::routes::stickers::StickerRef,
+    alliance_id: &str,
+    owner: &MemberRow,
+) {
+    if let Some(sha) = s.url.strip_prefix("/stickers/") {
+        s.url = format!("/alliances/{alliance_id}/stickers/{sha}");
+    }
+    if s.origin_hub_url.is_none() {
+        s.origin_hub_url = Some(owner.hub_url.clone());
+        s.origin_hub_name = Some(owner.hub_name.clone());
+    }
+}
+
+/// POST /alliances/{alliance_id}/channels/{channel_id}/stickers
+///
+/// `POST /channels/{id}/stickers` for a shared channel: the hub that owns the
+/// channel holds the sticker, fetching it from its origin, and answers its id
+/// for the message that follows. A member's hub relays the call; the owning
+/// hub weighs it with the visitor's permissions there.
+pub async fn ensure_alliance_sticker(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path((alliance_id, channel_id)): Path<(String, String)>,
+    Json(req): Json<crate::routes::stickers::EnsureRequest>,
+) -> Result<(StatusCode, Json<crate::routes::stickers::StickerRef>), (StatusCode, String)> {
+    models::require_alliance_visibility(&state, &user.public_key, &alliance_id).await?;
+    let peer = models::caller_is_peer(&state, &user.public_key).await?;
+    let effective = effective_shared_channels(&state.db, &alliance_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let owned = effective
+        .iter()
+        .any(|c| c.id == channel_id && !c.is_category && c.channel_type != "banner");
+    if owned {
+        let perms = if peer {
+            crate::permissions::visitor_channel_permissions(
+                &state.db,
+                &alliance_id,
+                &super::vouched_roles(&headers),
+                &channel_id,
+            )
+            .await?
+        } else {
+            crate::permissions::channel_permissions(&state.db, &user.public_key, &channel_id)
+                .await?
+        };
+        return crate::routes::stickers::ensure_sticker_with(&state, &user.public_key, &perms, req)
+            .await;
+    }
+    // A peer must not turn this hub into a relay that walks the alliance.
+    if peer {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "Alliance channel not found".to_string(),
+        ));
+    }
+    crate::permissions::user_permissions(&state.db, &user.public_key)
+        .await?
+        .require(crate::permissions::MESSAGES_SEND)?;
+    crate::routes::messages::require_may_post(&state, &user.public_key, &channel_id).await?;
+    let Some((member, token)) = owning_member(&state, &alliance_id, &channel_id).await? else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "Alliance channel not found on any member hub".to_string(),
+        ));
+    };
+    let roles = super::vouch_roles(&state.db, &alliance_id, &user.public_key).await?;
+    let mut held = state
+        .federation_client
+        .ensure_sticker(
+            &member.hub_url,
+            &token,
+            &Vouch {
+                alliance_id: &alliance_id,
+                roles: &roles,
+                member: &user.public_key,
+            },
+            &channel_id,
+            &req,
+        )
+        .await
+        .map_err(|e| relay_error(e, "Failed to ask peer for the sticker"))?;
+    sticker_via_alliance(&mut held, &alliance_id, &member);
+    Ok((StatusCode::CREATED, Json(held)))
+}
+
+/// GET /alliances/{alliance_id}/stickers/{sha256}
+///
+/// A sticker's bytes from whichever member hub holds them, as
+/// [`get_alliance_upload`] does for files.
+pub async fn get_alliance_sticker(
+    State(state): State<Arc<AppState>>,
+    Path((alliance_id, sha)): Path<(String, String)>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    if !crate::routes::stickers::valid_sha256(&sha) {
+        return Err((StatusCode::NOT_FOUND, "Sticker not found".to_string()));
+    }
+    proxy_from_members(
+        &state,
+        &alliance_id,
+        &format!("stickers/{sha}"),
+        "Sticker not found",
+    )
+    .await
+}
+
 /// GET /alliances/{alliance_id}/uploads/{id}
 ///
 /// Streams an attachment from whichever member hub holds it, so a reader of an
@@ -1231,19 +1342,39 @@ pub async fn get_alliance_upload(
     State(state): State<Arc<AppState>>,
     Path((alliance_id, id)): Path<(String, String)>,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
+    if uuid::Uuid::parse_str(&id).is_err() {
+        return Err((StatusCode::NOT_FOUND, "File not found".to_string()));
+    }
+    proxy_from_members(
+        &state,
+        &alliance_id,
+        &format!("uploads/{id}"),
+        "File not found",
+    )
+    .await
+}
+
+/// Streams `path` from the first other member hub of the alliance that serves
+/// it, with this hub's own headers on the answer.
+async fn proxy_from_members(
+    state: &AppState,
+    alliance_id: &str,
+    path: &str,
+    missing: &str,
+) -> Result<axum::response::Response, (StatusCode, String)> {
     use axum::http::{header, HeaderValue};
     let known: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM alliances WHERE id = $1)")
-        .bind(&alliance_id)
+        .bind(alliance_id)
         .fetch_one(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    if !known || uuid::Uuid::parse_str(&id).is_err() {
-        return Err((StatusCode::NOT_FOUND, "File not found".to_string()));
+    if !known {
+        return Err((StatusCode::NOT_FOUND, missing.to_string()));
     }
     let members: Vec<String> = sqlx::query_scalar(
         "SELECT hub_url FROM alliance_members WHERE alliance_id = $1 AND hub_public_key != $2",
     )
-    .bind(&alliance_id)
+    .bind(alliance_id)
     .bind(state.hub_identity.public_key_hex())
     .fetch_all(&state.db)
     .await
@@ -1252,7 +1383,7 @@ pub async fn get_alliance_upload(
     for hub_url in members {
         // Anonymous callers drive this fetch, and a member hub chooses what
         // its URL answers: every hop goes through the SSRF check.
-        let url = format!("{}/uploads/{id}", hub_url.trim_end_matches('/'));
+        let url = format!("{}/{path}", hub_url.trim_end_matches('/'));
         let Ok(resp) = crate::routes::preview::fetch_checked(
             &url,
             state.allow_private_webhooks,
@@ -1308,7 +1439,7 @@ pub async fn get_alliance_upload(
         );
         return Ok(out);
     }
-    Err((StatusCode::NOT_FOUND, "File not found".to_string()))
+    Err((StatusCode::NOT_FOUND, missing.to_string()))
 }
 
 /// [`shared_channel_permissions`] for a read. A visitor refused here gets a
@@ -1588,12 +1719,8 @@ pub async fn get_alliance_channel_messages(
             for a in messages.iter_mut().flat_map(|m| m.attachments.iter_mut()) {
                 a.via_alliance(&alliance_id);
             }
-            // Sticker bytes are public on the hub that holds them; a path
-            // would be read against this hub, which does not.
             for s in messages.iter_mut().filter_map(|m| m.sticker.as_mut()) {
-                if s.url.starts_with('/') {
-                    s.url = format!("{}{}", member.hub_url.trim_end_matches('/'), s.url);
-                }
+                sticker_via_alliance(s, &alliance_id, &member);
             }
             Json(messages)
         })

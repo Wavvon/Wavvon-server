@@ -821,6 +821,10 @@ pub fn create_router_full(
                 .post(routes::alliances::post_alliance_channel_message),
         )
         .route(
+            "/alliances/{alliance_id}/channels/{channel_id}/stickers",
+            post(routes::alliances::ensure_alliance_sticker),
+        )
+        .route(
             "/alliances/{alliance_id}/channels/{channel_id}/attachments",
             post(routes::alliances::upload_alliance_attachment)
                 .layer(DefaultBodyLimit::max(routes::uploads::UPLOAD_BODY_LIMIT)),
@@ -1377,6 +1381,10 @@ pub fn create_router_full(
         .route(
             "/alliances/{alliance_id}/uploads/{id}",
             get(routes::alliances::get_alliance_upload),
+        )
+        .route(
+            "/alliances/{alliance_id}/stickers/{sha256}",
+            get(routes::alliances::get_alliance_sticker),
         )
         // ---- Soundboard (soundboard.md §1) ----
         .route(
