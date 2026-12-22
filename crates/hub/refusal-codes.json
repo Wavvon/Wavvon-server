@@ -168,6 +168,10 @@
     "template": "alliance_not_found"
   },
   {
+    "code": "alliance_owner_unreachable",
+    "template": "The hub that owns this alliance channel did not answer"
+  },
+  {
     "code": "alliance_read_not_granted",
     "template": "alliance_read_not_granted"
   },

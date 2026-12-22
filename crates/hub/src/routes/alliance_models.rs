@@ -66,6 +66,10 @@ pub struct SharedChannelResponse {
     /// Whether this entry is a container (category) rather than a leaf.
     #[serde(default)]
     pub is_category: bool,
+    /// The owning hub did not answer: this entry is the last list it gave,
+    /// so the channel stays visible but cannot be used (Wavvon-server#729).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreachable: bool,
 }
 
 fn default_channel_type() -> String {
