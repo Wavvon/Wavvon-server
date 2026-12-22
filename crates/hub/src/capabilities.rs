@@ -51,6 +51,11 @@ pub const CAPABILITIES: &[&str] = &[
     // filed no application: the reason is read at `GET /application/status`.
     // Older hubs answer 404, so a client offers the button only here.
     "admission.rejectany",
+    // A file in a shared channel: `POST /alliances/{id}/channels/{ch}/attachments`
+    // stores it, or hands it on to the owning hub for a member of an allied
+    // one, and a relayed message carries its `attachment_ids`
+    // (Wavvon-server#719). Both the member's hub and the owning hub need it.
+    "alliance.attachments",
     // Events in a shared channel: `GET/POST /alliances/{id}/channels/{ch}/events`
     // and `POST .../events/{event}/rsvp`, relayed to the owning hub for a
     // member of an allied one (Wavvon-server#711).

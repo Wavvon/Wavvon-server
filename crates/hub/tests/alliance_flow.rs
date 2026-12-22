@@ -11,10 +11,20 @@ use wavvon_identity::Identity;
 use crate::common;
 
 async fn start_hub(name: &str) -> (String, Arc<AppState>, common::TestDbGuard) {
+    start_hub_with(name, false).await
+}
+
+/// `allow_private`: the hub may fetch from loopback, as it must to stream an
+/// allied hub's file when both run on 127.0.0.1.
+async fn start_hub_with(
+    name: &str,
+    allow_private: bool,
+) -> (String, Arc<AppState>, common::TestDbGuard) {
     let (db, guard) = self::common::create_test_db().await;
 
     let state = Arc::new(AppState {
         hub_name: name.to_string(),
+        allow_private_webhooks: allow_private,
         ..common::base_state(db)
     });
 
@@ -694,7 +704,7 @@ async fn share_category_includes_live_descendants_and_unshare_drops_subtree() {
 #[tokio::test]
 async fn two_hubs_alliance_descendant_message_via_federation() {
     let (hub_a_url, _hub_a_state, _hub_a_guard) = start_hub("hub-a").await;
-    let (hub_b_url, _hub_b_state, _hub_b_guard) = start_hub("hub-b").await;
+    let (hub_b_url, _hub_b_state, _hub_b_guard) = start_hub_with("hub-b", true).await;
     let client = reqwest::Client::new();
 
     let user_a = Identity::generate();
@@ -779,8 +789,7 @@ async fn two_hubs_alliance_descendant_message_via_federation() {
     assert_eq!(descendant_entry.channel_type, "text");
     assert!(!descendant_entry.is_category);
 
-    // Files uploaded to Hub B cannot ride the text-only hop to Hub A: refused,
-    // not posted without them.
+    // An id Hub A never issued is refused by Hub A, not posted without it.
     let resp = client
         .post(format!(
             "{hub_b_url}/alliances/{}/channels/{}/messages",
@@ -791,7 +800,78 @@ async fn two_hubs_alliance_descendant_message_via_federation() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 400);
+    assert!(resp.status().is_client_error(), "{}", resp.status());
+
+    // A file sent through Hub B goes on to Hub A, which keeps it; the
+    // message relayed after it carries it, and Hub B serves it to its member.
+    let form = reqwest::multipart::Form::new()
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(b"wipe at 45%, see log".to_vec()).file_name("log.txt"),
+        )
+        .text("as_file", "true");
+    let resp = client
+        .post(format!(
+            "{hub_b_url}/alliances/{}/channels/{}/attachments",
+            alliance.id, descendant.id
+        ))
+        .bearer_auth(&token_b)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+    let upload: serde_json::Value = resp.json().await.unwrap();
+    let upload_id = upload["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        upload["url"],
+        format!("/alliances/{}/uploads/{upload_id}", alliance.id)
+    );
+    let resp = client
+        .post(format!(
+            "{hub_b_url}/alliances/{}/channels/{}/messages",
+            alliance.id, descendant.id
+        ))
+        .bearer_auth(&token_b)
+        .json(&json!({ "content": "the log", "attachment_ids": [upload_id] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+    let on_a: Vec<MessageResponse> = client
+        .get(format!("{hub_a_url}/channels/{}/messages", descendant.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(on_a.len(), 1);
+    assert_eq!(on_a[0].attachments.len(), 1);
+    assert_eq!(on_a[0].attachments[0].id, upload_id);
+    let served = client
+        .get(format!("{hub_b_url}{}", upload["url"].as_str().unwrap()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.status(), 200);
+    assert_eq!(&served.bytes().await.unwrap()[..], b"wipe at 45%, see log");
+    // A file for a channel no member hub owns goes nowhere.
+    let resp = client
+        .post(format!(
+            "{hub_b_url}/alliances/{}/channels/no-such-channel/attachments",
+            alliance.id
+        ))
+        .bearer_auth(&token_b)
+        .multipart(reqwest::multipart::Form::new().part(
+            "file",
+            reqwest::multipart::Part::bytes(b"x".to_vec()).file_name("x.txt"),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "{}", resp.status());
 
     // Hub B: post a message on the descendant channel via the alliance
     // proxy. Hub B doesn't own it, so this federates to Hub A.
@@ -817,8 +897,8 @@ async fn two_hubs_alliance_descendant_message_via_federation() {
         .json()
         .await
         .unwrap();
-    assert_eq!(messages.len(), 1);
-    assert!(messages[0].content.contains("wiped at 45%"));
+    assert_eq!(messages.len(), 2);
+    assert!(messages.iter().any(|m| m.content.contains("wiped at 45%")));
 
     // Hub B: read it back through the alliance proxy too.
     let messages: Vec<MessageResponse> = client
@@ -833,8 +913,13 @@ async fn two_hubs_alliance_descendant_message_via_federation() {
         .json()
         .await
         .unwrap();
-    assert_eq!(messages.len(), 1);
-    assert!(messages[0].content.contains("wiped at 45%"));
+    assert_eq!(messages.len(), 2);
+    assert!(messages.iter().any(|m| m.content.contains("wiped at 45%")));
+    // The file reads through Hub B, never pointing its member at Hub A.
+    let with_file = messages.iter().find(|m| !m.attachments.is_empty()).unwrap();
+    assert!(with_file.attachments[0]
+        .url
+        .starts_with(&format!("/alliances/{}/uploads/", alliance.id)));
 }
 
 /// An alliance channel pages like a local one, both on the owning hub and

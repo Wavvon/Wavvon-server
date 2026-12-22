@@ -164,6 +164,7 @@ impl FederationClient {
         vouch: &Vouch<'_>,
         channel_id: &str,
         content: &str,
+        attachment_ids: &[String],
     ) -> Result<MessageResponse> {
         let alliance_id = vouch.alliance_id;
         let resp = vouch
@@ -171,7 +172,7 @@ impl FederationClient {
                 "{base_url}/alliances/{alliance_id}/channels/{channel_id}/messages"
             )))
             .bearer_auth(token)
-            .json(&serde_json::json!({ "content": content }))
+            .json(&serde_json::json!({ "content": content, "attachment_ids": attachment_ids }))
             .send()
             .await
             .context("Failed to send message to peer")?;
@@ -185,6 +186,42 @@ impl FederationClient {
             .into());
         }
         resp.json().await.context("Invalid message response")
+    }
+
+    /// Hands a member's file to the hub that owns the channel, which keeps it
+    /// as an upload of this hub's, waiting for the message that carries it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_attachment(
+        &self,
+        base_url: &str,
+        token: &str,
+        vouch: &Vouch<'_>,
+        channel_id: &str,
+        name: &str,
+        bytes: Vec<u8>,
+        as_file: bool,
+    ) -> Result<crate::attachments::AttachmentRef> {
+        let alliance_id = vouch.alliance_id;
+        let form = reqwest::multipart::Form::new()
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(bytes).file_name(name.to_string()),
+            )
+            .text("as_file", if as_file { "true" } else { "false" });
+        let resp = vouch
+            .apply(self.http.post(format!(
+                "{base_url}/alliances/{alliance_id}/channels/{channel_id}/attachments"
+            )))
+            .bearer_auth(token)
+            .multipart(form)
+            .send()
+            .await
+            .context("Failed to send the file to peer")?;
+        accepted(resp)
+            .await?
+            .json()
+            .await
+            .context("Invalid upload response")
     }
 
     pub async fn get_messages(
