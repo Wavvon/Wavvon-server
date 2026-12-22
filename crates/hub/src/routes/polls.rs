@@ -44,11 +44,36 @@ pub struct PollResponse {
     pub channel_id: String,
     pub creator_pubkey: String,
     pub question: String,
-    /// JSON-encoded Vec<PollOption> as stored.
+    /// JSON-encoded Vec<PollOption> as stored. On the wire it is an array
+    /// (Wavvon-server#718); a hub before 0.13 sent the string, which is still
+    /// read here because a peer hub relays this type.
+    #[serde(
+        serialize_with = "options_as_array",
+        deserialize_with = "options_from_either"
+    )]
     pub options: String,
     pub ends_at: Option<i64>,
     pub max_choices: i64,
     pub created_at: i64,
+}
+
+fn options_as_array<S: serde::Serializer>(stored: &str, s: S) -> Result<S::Ok, S::Error> {
+    let options: Vec<PollOption> = serde_json::from_str(stored).unwrap_or_default();
+    options.serialize(s)
+}
+
+fn options_from_either<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(stored) => Ok(stored),
+        list @ serde_json::Value::Array(_) => {
+            let options: Vec<PollOption> =
+                serde_json::from_value(list).map_err(serde::de::Error::custom)?;
+            serde_json::to_string(&options).map_err(serde::de::Error::custom)
+        }
+        _ => Err(serde::de::Error::custom(
+            "poll options: neither a list nor a string",
+        )),
+    }
 }
 
 #[derive(Serialize)]
@@ -562,4 +587,25 @@ pub async fn delete_poll(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod options_wire_tests {
+    use super::PollResponse;
+
+    fn poll(options: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "id": "p", "channel_id": "c", "creator_pubkey": "k", "question": "q",
+            "options": options, "ends_at": null, "max_choices": 1, "created_at": 1,
+        })
+    }
+
+    #[test]
+    fn an_older_hubs_string_and_a_newer_hubs_list_read_the_same() {
+        let list = serde_json::json!([{ "id": "a", "text": "A" }]);
+        let old: PollResponse = serde_json::from_value(poll(list.to_string().into())).unwrap();
+        let new: PollResponse = serde_json::from_value(poll(list.clone())).unwrap();
+        assert_eq!(old.options, new.options);
+        assert_eq!(serde_json::to_value(&new).unwrap()["options"], list);
+    }
 }

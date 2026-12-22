@@ -32,6 +32,14 @@ pub async fn update_hub(
             return Err((StatusCode::BAD_REQUEST, "Name cannot be empty".to_string()));
         }
         upsert_setting(&state.db, "hub_name", trimmed).await?;
+        // This hub's own row in each alliance is what a hub joining later
+        // copies as its name (Wavvon-server#730).
+        sqlx::query("UPDATE alliance_members SET hub_name = $1 WHERE hub_public_key = $2")
+            .bind(trimmed)
+            .bind(state.hub_identity.public_key_hex())
+            .execute(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     }
     if let Some(description) = req.description.as_deref() {
         upsert_setting(&state.db, "hub_description", description).await?;

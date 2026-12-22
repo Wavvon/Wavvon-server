@@ -4164,6 +4164,62 @@ async fn an_allys_rename_reaches_the_other_members() {
 }
 
 #[tokio::test]
+async fn a_hub_that_joins_after_a_rename_learns_the_new_name() {
+    let (hub_a_url, state_a, _ga) = start_hub("hub-a-late").await;
+    let (hub_c_url, state_c, _gc) = start_hub("hub-c-late").await;
+    let client = reqwest::Client::new();
+    let token_a = authenticate_user(&hub_a_url, &Identity::generate()).await;
+    let token_c = authenticate_user(&hub_c_url, &Identity::generate()).await;
+    let alliance = create_alliance_named(&client, &hub_a_url, &token_a, "Late Pact").await;
+
+    let resp = client
+        .patch(format!("{hub_a_url}/hub"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "name": "Hub Alpha" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    let own: String =
+        sqlx::query_scalar("SELECT hub_name FROM alliance_members WHERE hub_public_key = $1")
+            .bind(state_a.hub_identity.public_key_hex())
+            .fetch_one(&state_a.db)
+            .await
+            .unwrap();
+    assert_eq!(own, "Hub Alpha", "a hub's own row follows its name");
+
+    let invite: AllianceInviteResponse = client
+        .post(format!("{hub_a_url}/alliances/{}/invite", alliance.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{hub_c_url}/alliances/join"))
+        .bearer_auth(&token_c)
+        .json(&json!({
+            "inviter_hub_url": hub_a_url,
+            "alliance_id": alliance.id,
+            "invite_token": invite.token,
+            "own_hub_url": hub_c_url,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let on_c: String =
+        sqlx::query_scalar("SELECT hub_name FROM alliance_members WHERE hub_public_key = $1")
+            .bind(state_a.hub_identity.public_key_hex())
+            .fetch_one(&state_c.db)
+            .await
+            .unwrap();
+    assert_eq!(on_c, "Hub Alpha");
+}
+
+#[tokio::test]
 async fn an_owner_hub_that_does_not_answer_is_unreachable_not_gone() {
     let (hub_a_url, state_a, _ga) = start_hub("hub-a-down").await;
     let (hub_b_url, state_b, _gb) = start_hub("hub-b-down").await;
