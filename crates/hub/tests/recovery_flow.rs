@@ -1321,6 +1321,16 @@ mod factors {
 
     #[tokio::test]
     async fn an_authenticator_factor_is_enrolled_checked_once_per_step_and_completes_a_recovery() {
+        // The reuse check below holds only inside the enrolment's 30 s step:
+        // start with at least 20 s of it left (#713).
+        let into_step = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            % 30;
+        if into_step >= 10 {
+            tokio::time::sleep(std::time::Duration::from_secs(30 - into_step)).await;
+        }
         let mut t = bare_hub().await;
         let (totp_id, secret) = t.enrol_totp().await;
         let phrase = RecoveryPhrase::generate();
