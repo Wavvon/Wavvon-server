@@ -576,6 +576,7 @@ pub async fn run(
 
     // Sync federated ban lists from subscribed sources every 6 hours.
     wavvon_hub::banlist_worker::spawn(state.clone());
+    wavvon_hub::alliance_names_worker::spawn(state.clone());
 
     // Poll known subkey issuers for revocations every 6 hours.
     wavvon_hub::subkey_revocation_worker::spawn(state.clone());

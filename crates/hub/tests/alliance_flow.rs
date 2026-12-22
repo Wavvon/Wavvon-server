@@ -4097,3 +4097,68 @@ async fn an_event_in_a_shared_channel_is_created_and_answered_from_an_allied_hub
         "anchored here, so the channel shows it"
     );
 }
+
+#[tokio::test]
+async fn an_allys_rename_reaches_the_other_members() {
+    let (hub_a_url, _a, _ga) = start_hub("hub-a-rename").await;
+    let (hub_b_url, state_b, _gb) = start_hub("hub-b-rename").await;
+    let client = reqwest::Client::new();
+    let token_a = authenticate_user(&hub_a_url, &Identity::generate()).await;
+    let token_b = authenticate_user(&hub_b_url, &Identity::generate()).await;
+    let alliance = create_alliance_named(&client, &hub_a_url, &token_a, "Rename Pact").await;
+    let invite: AllianceInviteResponse = client
+        .post(format!("{hub_a_url}/alliances/{}/invite", alliance.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{hub_b_url}/alliances/join"))
+        .bearer_auth(&token_b)
+        .json(&json!({
+            "inviter_hub_url": hub_a_url,
+            "alliance_id": alliance.id,
+            "invite_token": invite.token,
+            "own_hub_url": hub_b_url,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let info: serde_json::Value = client
+        .get(format!("{hub_a_url}/info"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key_a = info["public_key"].as_str().unwrap().to_string();
+    let name_on_b = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT hub_name FROM alliance_members WHERE hub_public_key = $1",
+        )
+        .bind(&key_a)
+        .fetch_one(&state_b.db)
+        .await
+        .unwrap()
+    };
+    let before = name_on_b().await;
+
+    let resp = client
+        .patch(format!("{hub_a_url}/hub"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "name": "Hub Alpha" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    assert_eq!(name_on_b().await, before, "nothing pushes the rename");
+
+    wavvon_hub::alliance_names_worker::refresh_ally_names(&state_b).await;
+    assert_eq!(name_on_b().await, "Hub Alpha");
+}

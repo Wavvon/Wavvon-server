@@ -1,4 +1,5 @@
 pub mod afk_worker;
+pub mod alliance_names_worker;
 pub mod apps;
 pub mod attachments;
 pub mod auth;
