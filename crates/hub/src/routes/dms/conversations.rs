@@ -3,14 +3,13 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
-use uuid::Uuid;
 
 use crate::auth::middleware::AuthUser;
 use crate::routes::dm_models::*;
 use crate::routes::paging::PageQuery;
 use crate::state::AppState;
 
-use super::models::{ensure_user_stub, find_existing_dm, ConvRow};
+use super::models::{dm_conversation_id, ensure_user_stub, find_existing_dm, ConvRow};
 
 pub async fn create_conversation(
     State(state): State<Arc<AppState>>,
@@ -31,19 +30,24 @@ pub async fn create_conversation(
         return Ok((StatusCode::OK, Json(conv)));
     }
 
-    let id = Uuid::new_v4().to_string();
+    let id = dm_conversation_id(&user.public_key, &req.members[0]);
     let now = crate::auth::handlers::unix_timestamp();
 
-    sqlx::query("INSERT INTO conversations (id, conv_type, created_at) VALUES ($1, $2, $3)")
-        .bind(&id)
-        .bind(conv_type)
-        .bind(now)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    // The id is derived, so a copy may already be here from the other
+    // member's hub: creating it again is a no-op.
+    sqlx::query(
+        "INSERT INTO conversations (id, conv_type, created_at) VALUES ($1, $2, $3)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(&id)
+    .bind(conv_type)
+    .bind(now)
+    .execute(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     // Add the creator (always local)
-    sqlx::query("INSERT INTO conversation_members (conversation_id, public_key, joined_at, hub_url) VALUES ($1, $2, $3, NULL)")
+    sqlx::query("INSERT INTO conversation_members (conversation_id, public_key, joined_at, hub_url) VALUES ($1, $2, $3, NULL) ON CONFLICT (conversation_id, public_key) DO NOTHING")
         .bind(&id)
         .bind(&user.public_key)
         .bind(now)
@@ -57,7 +61,7 @@ pub async fn create_conversation(
     for member_key in &req.members {
         let hub_url = req.member_hubs.get(member_key).cloned();
         ensure_user_stub(&state.db, member_key, now).await?;
-        sqlx::query("INSERT INTO conversation_members (conversation_id, public_key, joined_at, hub_url) VALUES ($1, $2, $3, $4)")
+        sqlx::query("INSERT INTO conversation_members (conversation_id, public_key, joined_at, hub_url) VALUES ($1, $2, $3, $4) ON CONFLICT (conversation_id, public_key) DO NOTHING")
             .bind(&id)
             .bind(member_key)
             .bind(now)

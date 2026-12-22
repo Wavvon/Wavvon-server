@@ -598,6 +598,12 @@ pub async fn receive_federated_dm(
     .fetch_all(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if conv_exists.is_none() && super::models::dm_id_mismatch(&req.conversation_id, &req.members) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "conversation_id does not belong to these members".to_string(),
+        ));
+    }
     let recipients = if conv_exists.is_some() {
         if !stored.contains(&req.sender) {
             return Err((
