@@ -57,6 +57,11 @@ async fn poll_happy_path() {
     let poll_id = poll["id"].as_str().unwrap().to_string();
     assert_eq!(poll["question"], "Best raid night?");
     assert_eq!(poll["max_choices"], 1);
+    // One shape for the options everywhere (Wavvon-server#718).
+    assert_eq!(
+        poll["options"][1],
+        json!({ "id": "sat", "text": "Saturday" })
+    );
 
     // GET /polls/:id — no votes yet, totals should be empty / zero
     let resp = server
