@@ -695,8 +695,21 @@ impl FederationClient {
         list: &wavvon_identity::HomeHubList,
     ) -> Result<()> {
         let base = base_url.trim_end_matches('/');
-        self.post_recovery_json(format!("{base}/identity/{identity_id}/designation"), list)
+        let resp = self
+            .http
+            .post(format!("{base}/identity/{identity_id}/designation"))
+            .json(list)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
             .await
+            .context("Failed to reach a home hub")?;
+        // 409: it holds this list or a newer one already, which is delivered.
+        if resp.status() == reqwest::StatusCode::CONFLICT {
+            return Ok(());
+        }
+        resp.error_for_status()
+            .context("Home hub refused the home hub list")?;
+        Ok(())
     }
 
     async fn post_recovery_json<T: serde::Serialize>(&self, url: String, body: &T) -> Result<()> {
