@@ -666,7 +666,13 @@ pub async fn get_device_keys(
         crate::routes::dms::master_of(&state, &key).await
     };
     if let Some(master) = &master {
-        if identity_is_known_here(&state.db, master).await? {
+        // A remote peer this hub has only talked to has a stub `users` row
+        // too: that is not where its devices are. The local list answers for
+        // an identity this hub is a home hub of, or holds devices of; for
+        // anyone else the caller's hint is followed (Wavvon-server#704).
+        let local = identity_is_known_here(&state.db, master).await?
+            && (q.hub.is_none() || holds_devices_of(&state.db, master).await?);
+        if local {
             let owner = is_owner_session(&state, &headers, master).await;
             return Ok(Json(local_list(&state, master, owner).await?));
         }
@@ -684,6 +690,18 @@ pub async fn get_device_keys(
     )
     .await
     .map(Json)
+}
+
+/// Whether this hub is a home hub of `master` or holds a device record of it.
+async fn holds_devices_of(db: &sqlx::PgPool, master: &str) -> Result<bool, (StatusCode, String)> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM home_hub_designations WHERE identity_id = $1)
+             OR EXISTS (SELECT 1 FROM device_keys WHERE identity_id = $1)",
+    )
+    .bind(master)
+    .fetch_one(db)
+    .await
+    .map_err(db_err)
 }
 
 /// A hub the caller may point us at: one this hub already talks to, so the

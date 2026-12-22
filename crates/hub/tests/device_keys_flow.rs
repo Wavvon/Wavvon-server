@@ -812,6 +812,14 @@ async fn a_remote_identitys_devices_are_read_from_its_home_hubs() {
         client.get(&url).send().await.unwrap().status(),
         reqwest::StatusCode::BAD_REQUEST
     );
+    // B has talked to the identity (a DM leaves a stub member row): that does
+    // not make B the place its devices live, and the hint is still followed
+    // (#704).
+    sqlx::query("INSERT INTO users (public_key, first_seen_at, last_seen_at) VALUES ($1, 0, 0)")
+        .bind(&owner.id)
+        .execute(&state_b.db)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO peers (public_key, name, url, added_at) VALUES ('p', 'a', $1, 0)")
         .bind(&hub_a)
         .execute(&state_b.db)
