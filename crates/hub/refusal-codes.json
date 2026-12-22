@@ -256,10 +256,6 @@
     "template": "attachment_unavailable"
   },
   {
-    "code": "attachments_cannot_be_sent_to_another",
-    "template": "attachments cannot be sent to another hub's alliance channel yet"
-  },
-  {
     "code": "attachments_exceed_mb_cap",
     "template": "Attachments exceed {}MB cap"
   },

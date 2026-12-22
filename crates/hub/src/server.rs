@@ -821,6 +821,11 @@ pub fn create_router_full(
                 .post(routes::alliances::post_alliance_channel_message),
         )
         .route(
+            "/alliances/{alliance_id}/channels/{channel_id}/attachments",
+            post(routes::alliances::upload_alliance_attachment)
+                .layer(DefaultBodyLimit::max(routes::uploads::UPLOAD_BODY_LIMIT)),
+        )
+        .route(
             "/alliances/{alliance_id}/channels/{channel_id}/messages/{message_id}",
             axum::routing::delete(routes::alliances::delete_alliance_message),
         )

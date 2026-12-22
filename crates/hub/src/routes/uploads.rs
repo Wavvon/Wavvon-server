@@ -68,6 +68,30 @@ pub async fn upload_file(
         crate::routes::hub::read_upload_cap(&state.db).await as usize
     };
 
+    let (bytes, name, as_file) = read_file(&mut multipart, effective_max, is_banner).await?;
+
+    let stored = crate::attachments::ingest(
+        &state.db,
+        crate::attachments::Upload {
+            channel_id,
+            uploader: user.public_key,
+            name,
+            bytes,
+            as_file,
+            banner: is_banner,
+        },
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(stored)))
+}
+
+/// The `file` part of an upload (and its `as_file` flag), refused past
+/// `max` bytes.
+pub(crate) async fn read_file(
+    multipart: &mut Multipart,
+    effective_max: usize,
+    is_banner: bool,
+) -> Result<(Vec<u8>, String, bool), (StatusCode, String)> {
     let mut file: Option<(Vec<u8>, String)> = None;
     let mut as_file = false;
     while let Some(field) = multipart
@@ -109,20 +133,7 @@ pub async fn upload_file(
             "No 'file' field in upload".to_string(),
         )
     })?;
-
-    let stored = crate::attachments::ingest(
-        &state.db,
-        crate::attachments::Upload {
-            channel_id,
-            uploader: user.public_key,
-            name,
-            bytes,
-            as_file,
-            banner: is_banner,
-        },
-    )
-    .await?;
-    Ok((StatusCode::CREATED, Json(stored)))
+    Ok((bytes, name, as_file))
 }
 
 const CSP: &str = "default-src 'none'; sandbox";

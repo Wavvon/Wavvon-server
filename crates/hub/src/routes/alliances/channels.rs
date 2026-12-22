@@ -470,15 +470,6 @@ pub async fn post_alliance_channel_message(
         ));
     }
 
-    // An upload lives on this hub and the hop carries text only, so the files
-    // would vanish on the way; refuse rather than post the message without them.
-    if !req.attachment_ids.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "attachments cannot be sent to another hub's alliance channel yet".to_string(),
-        ));
-    }
-
     // Otherwise, find the peer that owns this channel and proxy.
     // The owning hub sees neither this hub's mutes nor its rate limits, so
     // they are applied here, before the hop.
@@ -509,9 +500,17 @@ pub async fn post_alliance_channel_message(
             },
             &channel_id,
             &prefixed,
+            // Uploaded through this hub to the owning hub already
+            // (`upload_alliance_attachment`): these are its ids.
+            &req.attachment_ids,
         )
         .await
-        .map(|m| (StatusCode::CREATED, Json(m)))
+        .map(|mut m| {
+            for a in m.attachments.iter_mut() {
+                a.via_alliance(&alliance_id);
+            }
+            (StatusCode::CREATED, Json(m))
+        })
         .map_err(|e| relay_error(e, "Failed to deliver message to peer"))
 }
 
@@ -1117,6 +1116,105 @@ pub async fn delete_alliance_forum_reply(
         .await
         .map(|_| StatusCode::NO_CONTENT)
         .map_err(|e| relay_error(e, "Failed to delete forum reply on peer"))
+}
+
+/// POST /alliances/{alliance_id}/channels/{channel_id}/attachments
+///
+/// A file on its way into an alliance channel. In a channel this hub owns it
+/// is stored like any upload: a member's under the channel's send permission,
+/// a peer hub's under what the alliance share lets its visitors do. In a
+/// channel another hub owns, a member's file goes straight on to that hub,
+/// which keeps it as this hub's upload until the relayed message claims it;
+/// nothing stays here. The answer points the client at this hub's
+/// `/alliances/{alliance_id}/uploads/{id}` for a file held elsewhere.
+pub async fn upload_alliance_attachment(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path((alliance_id, channel_id)): Path<(String, String)>,
+    mut multipart: axum::extract::Multipart,
+) -> Result<(StatusCode, Json<crate::attachments::AttachmentRef>), (StatusCode, String)> {
+    models::require_alliance_visibility(&state, &user.public_key, &alliance_id).await?;
+    let peer = models::caller_is_peer(&state, &user.public_key).await?;
+    let effective = effective_shared_channels(&state.db, &alliance_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let owned = effective
+        .iter()
+        .any(|c| c.id == channel_id && !c.is_category && c.channel_type != "banner");
+    if owned && !peer {
+        return crate::routes::uploads::upload_file(
+            State(state),
+            user,
+            Path(channel_id),
+            multipart,
+        )
+        .await;
+    }
+    let max = crate::routes::hub::read_upload_cap(&state.db).await as usize;
+    if owned {
+        crate::permissions::visitor_channel_permissions(
+            &state.db,
+            &alliance_id,
+            &super::vouched_roles(&headers),
+            &channel_id,
+        )
+        .await?
+        .require(crate::permissions::MESSAGES_SEND)?;
+        let (bytes, name, as_file) =
+            crate::routes::uploads::read_file(&mut multipart, max, false).await?;
+        let stored = crate::attachments::ingest(
+            &state.db,
+            crate::attachments::Upload {
+                channel_id,
+                uploader: user.public_key,
+                name,
+                bytes,
+                as_file,
+                banner: false,
+            },
+        )
+        .await?;
+        return Ok((StatusCode::CREATED, Json(stored)));
+    }
+    // A peer must not turn this hub into a relay that walks the alliance.
+    if peer {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "Alliance channel not found".to_string(),
+        ));
+    }
+    let perms = crate::permissions::user_permissions(&state.db, &user.public_key).await?;
+    perms.require(crate::permissions::MESSAGES_SEND)?;
+    crate::routes::messages::require_may_post(&state, &user.public_key, &channel_id).await?;
+    let (bytes, name, as_file) =
+        crate::routes::uploads::read_file(&mut multipart, max, false).await?;
+    let Some((member, token)) = owning_member(&state, &alliance_id, &channel_id).await? else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "Alliance channel not found on any member hub".to_string(),
+        ));
+    };
+    let roles = super::vouch_roles(&state.db, &alliance_id, &user.public_key).await?;
+    let mut stored = state
+        .federation_client
+        .upload_attachment(
+            &member.hub_url,
+            &token,
+            &Vouch {
+                alliance_id: &alliance_id,
+                roles: &roles,
+                member: &user.public_key,
+            },
+            &channel_id,
+            &name,
+            bytes,
+            as_file,
+        )
+        .await
+        .map_err(|e| relay_error(e, "Failed to deliver the file to peer"))?;
+    stored.via_alliance(&alliance_id);
+    Ok((StatusCode::CREATED, Json(stored)))
 }
 
 /// GET /alliances/{alliance_id}/uploads/{id}
