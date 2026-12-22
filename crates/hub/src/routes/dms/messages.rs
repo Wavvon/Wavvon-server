@@ -426,8 +426,9 @@ pub async fn send_dm(
 
     // The sender's own other home hubs keep the message too, or a device of
     // theirs that reads from one of them never sees what its sibling sent.
-    // Encrypted messages only: the plaintext path is unchanged.
-    if is_encrypted {
+    // A signed plaintext message as well (#703): it verifies there like any
+    // other; only an unsigned one could not be accepted by another hub.
+    if is_encrypted || signs_plaintext {
         queue_sender_mirrors(&state, &user.public_key, &message_id, now).await;
     }
 
