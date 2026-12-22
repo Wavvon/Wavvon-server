@@ -1,0 +1,2494 @@
+[
+  {
+    "code": "a_badge_has_1_to_10",
+    "template": "a badge has 1 to 10 levels"
+  },
+  {
+    "code": "a_category_has_no_category_to",
+    "template": "A category has no category to inherit default_shown from"
+  },
+  {
+    "code": "a_category_is_shown_or_hidden",
+    "template": "A category is shown or hidden through its channels"
+  },
+  {
+    "code": "a_cert_needs_the_control_chain",
+    "template": "A cert needs the control chain it was issued under"
+  },
+  {
+    "code": "a_channel_can_t_be_its",
+    "template": "A channel can't be its own parent"
+  },
+  {
+    "code": "a_channel_with_that_name_already",
+    "template": "A channel with that name already exists"
+  },
+  {
+    "code": "a_conversation_has_exactly_one_other",
+    "template": "A conversation has exactly one other member"
+  },
+  {
+    "code": "a_crest_image_is_72_px",
+    "template": "a crest image is 72 px high and at most 288 px wide"
+  },
+  {
+    "code": "a_crest_needs_a_look_for",
+    "template": "a crest needs a look for level 0, every member's"
+  },
+  {
+    "code": "a_crest_text_is_up_to",
+    "template": "a crest text is up to 10 characters, an icon one emoji"
+  },
+  {
+    "code": "a_device_id_must_be_32",
+    "template": "a device_id must be 32 lowercase hex characters"
+  },
+  {
+    "code": "a_friend_guardian_must_have_accepted",
+    "template": "A friend guardian must have accepted: write the friend table first"
+  },
+  {
+    "code": "a_history_bundle_was_already_uploaded",
+    "template": "A history bundle was already uploaded"
+  },
+  {
+    "code": "a_hub_holds_at_most_themes",
+    "template": "a hub holds at most {} themes; delete one first"
+  },
+  {
+    "code": "a_hub_holds_at_most_widgets",
+    "template": "a hub holds at most {} widgets; delete one first"
+  },
+  {
+    "code": "a_hub_lists_at_most_clients",
+    "template": "a hub lists at most {} clients"
+  },
+  {
+    "code": "a_hub_may_have_at_most",
+    "template": "A hub may have at most {} self-tags"
+  },
+  {
+    "code": "a_level_has_a_name_up",
+    "template": "a level has a name up to 64 chars and a threshold of 0 or more"
+  },
+  {
+    "code": "a_new_conversation_s_members_must",
+    "template": "A new conversation's members must include its sender"
+  },
+  {
+    "code": "a_post_may_carry_at_most",
+    "template": "a post may carry at most 5 tags"
+  },
+  {
+    "code": "a_program_may_define_at_most",
+    "template": "A program may define at most {} badges"
+  },
+  {
+    "code": "a_recovery_that_used_every_guardian",
+    "template": "A recovery that used every guardian is running: no new policy until it ends"
+  },
+  {
+    "code": "a_recovery_that_used_every_guardian_is",
+    "template": "A recovery that used every guardian is running: no transfer until it ends"
+  },
+  {
+    "code": "a_signed_plaintext_dm_needs_message",
+    "template": "a signed plaintext DM needs message_id and created_at (federated-dm v2)"
+  },
+  {
+    "code": "a_slot_s_device_id_must",
+    "template": "a slot's device_id must be 32 lowercase hex characters"
+  },
+  {
+    "code": "a_slot_s_dh_pubkey_hex",
+    "template": "a slot's dh_pubkey_hex must be 32 bytes of lowercase hex"
+  },
+  {
+    "code": "a_slot_s_key_ct_hex",
+    "template": "a slot's key_ct_hex must be 48 bytes of lowercase hex"
+  },
+  {
+    "code": "a_web_client_address_cannot_carry",
+    "template": "a web client address cannot carry a user name or password"
+  },
+  {
+    "code": "a_web_client_address_must_be",
+    "template": "a web client address must be http:// or https://"
+  },
+  {
+    "code": "a_web_client_needs_an_address",
+    "template": "a web client needs an address like https://client.example"
+  },
+  {
+    "code": "accent_must_be_rrggbb",
+    "template": "accent must be #rrggbb"
+  },
+  {
+    "code": "access_denied",
+    "template": "Access denied"
+  },
+  {
+    "code": "account_is_pending_admin_approval",
+    "template": "Account is pending admin approval"
+  },
+  {
+    "code": "address_is_too_long",
+    "template": "address is too long"
+  },
+  {
+    "code": "afk_channel_id_must_reference_a",
+    "template": "afk_channel_id must reference a voice channel"
+  },
+  {
+    "code": "afk_timeout_secs_must_be_at",
+    "template": "afk_timeout_secs must be at least 60"
+  },
+  {
+    "code": "align_must_be_left_or_center",
+    "template": "align must be left or center"
+  },
+  {
+    "code": "alliance_channel_not_found",
+    "template": "Alliance channel not found"
+  },
+  {
+    "code": "alliance_channel_not_found_2",
+    "template": "alliance_channel_not_found"
+  },
+  {
+    "code": "alliance_channel_not_found_on_any",
+    "template": "Alliance channel not found on any member hub"
+  },
+  {
+    "code": "alliance_not_found",
+    "template": "Alliance not found"
+  },
+  {
+    "code": "alliance_not_found_2",
+    "template": "alliance_not_found"
+  },
+  {
+    "code": "alliance_read_not_granted",
+    "template": "alliance_read_not_granted"
+  },
+  {
+    "code": "alliance_role_not_found",
+    "template": "Alliance role not found"
+  },
+  {
+    "code": "alliance_voice_scope",
+    "template": "alliance_voice_scope"
+  },
+  {
+    "code": "already_a_member",
+    "template": "Already a member"
+  },
+  {
+    "code": "already_in_a_pack",
+    "template": "already_in_a_pack"
+  },
+  {
+    "code": "already_reported",
+    "template": "Already reported"
+  },
+  {
+    "code": "an_alliance_role_with_that_name",
+    "template": "An alliance role with that name already exists"
+  },
+  {
+    "code": "an_app_entry_opens_the_wavvon",
+    "template": "an app entry opens the wavvon:// invite link and takes no address"
+  },
+  {
+    "code": "an_editor_crest_needs_a_background",
+    "template": "an editor crest needs a background colour"
+  },
+  {
+    "code": "an_editor_crest_needs_a_text",
+    "template": "an editor crest needs a text or an icon"
+  },
+  {
+    "code": "an_image_crest_needs_alt_text",
+    "template": "an image crest needs alt text of up to 120 characters"
+  },
+  {
+    "code": "an_image_crest_needs_an_image",
+    "template": "an image crest needs an image"
+  },
+  {
+    "code": "application_already_submitted",
+    "template": "Application already submitted"
+  },
+  {
+    "code": "at_least_2_options_required",
+    "template": "at least 2 options required"
+  },
+  {
+    "code": "at_most_needs_may_be_declared",
+    "template": "at most {} needs may be declared"
+  },
+  {
+    "code": "at_most_proven_recovery_requests_may",
+    "template": "At most {} proven recovery requests may be open"
+  },
+  {
+    "code": "attachment_already_linked",
+    "template": "attachment_already_linked"
+  },
+  {
+    "code": "attachment_expired",
+    "template": "attachment expired"
+  },
+  {
+    "code": "attachment_gone",
+    "template": "attachment_gone"
+  },
+  {
+    "code": "attachment_not_found",
+    "template": "attachment_not_found"
+  },
+  {
+    "code": "attachment_removed",
+    "template": "attachment removed"
+  },
+  {
+    "code": "attachment_unavailable",
+    "template": "attachment_unavailable"
+  },
+  {
+    "code": "attachments_cannot_be_sent_to_another",
+    "template": "attachments cannot be sent to another hub's alliance channel yet"
+  },
+  {
+    "code": "attachments_exceed_mb_cap",
+    "template": "Attachments exceed {}MB cap"
+  },
+  {
+    "code": "attachments_must_be_encrypted",
+    "template": "attachments_must_be_encrypted"
+  },
+  {
+    "code": "author_is_a_member_of_this",
+    "template": "author is a member of this hub"
+  },
+  {
+    "code": "author_pubkey_required",
+    "template": "author_pubkey_required"
+  },
+  {
+    "code": "bad_cancel",
+    "template": "Bad cancel: {}"
+  },
+  {
+    "code": "bad_control_chain",
+    "template": "Bad control chain: {}"
+  },
+  {
+    "code": "bad_credential_id",
+    "template": "bad credential id"
+  },
+  {
+    "code": "bad_factor_id",
+    "template": "bad factor_id"
+  },
+  {
+    "code": "bad_proof",
+    "template": "Bad proof: {}"
+  },
+  {
+    "code": "bad_signature",
+    "template": "Bad signature: {}"
+  },
+  {
+    "code": "bad_signature_hex",
+    "template": "Bad signature hex: {}"
+  },
+  {
+    "code": "badge_id_names_no_badge_with",
+    "template": "badge_id names no badge with levels"
+  },
+  {
+    "code": "badge_not_found",
+    "template": "Badge not found"
+  },
+  {
+    "code": "badge_not_found_or_already_revoked",
+    "template": "Badge not found or already revoked"
+  },
+  {
+    "code": "badge_signature_verification_failed",
+    "template": "Badge signature verification failed"
+  },
+  {
+    "code": "badge_subject_does_not_match_this",
+    "template": "Badge subject does not match this hub"
+  },
+  {
+    "code": "badge_subject_pubkey_does_not_match",
+    "template": "Badge subject_pubkey does not match this hub"
+  },
+  {
+    "code": "banner_file_id_must_reference_an",
+    "template": "banner_file_id must reference an image uploaded to this channel"
+  },
+  {
+    "code": "banner_image_exceeds_512_kb_limit",
+    "template": "Banner image exceeds 512 KB limit"
+  },
+  {
+    "code": "banner_images_must_be_png_jpeg",
+    "template": "Banner images must be PNG, JPEG, GIF, or WebP"
+  },
+  {
+    "code": "banner_url_and_banner_file_id",
+    "template": "banner_url and banner_file_id are mutually exclusive"
+  },
+  {
+    "code": "banner_url_and_banner_file_id_are",
+    "template": "banner_url and banner_file_id are only valid for banner channels"
+  },
+  {
+    "code": "banner_url_must_be_an_https",
+    "template": "banner_url must be an https:// URL"
+  },
+  {
+    "code": "birthday_must_be_mm_dd_no",
+    "template": "birthday must be MM-DD (no year)"
+  },
+  {
+    "code": "birthdays_are_disabled_on_this_hub",
+    "template": "birthdays are disabled on this hub"
+  },
+  {
+    "code": "blob_version_must_exceed_current",
+    "template": "blob_version must exceed current ({})"
+  },
+  {
+    "code": "blocklist_holds_up_to_200_hub",
+    "template": "blocklist holds up to 200 hub URLs"
+  },
+  {
+    "code": "body_ct_hex_must_be_lowercase",
+    "template": "body_ct_hex must be lowercase hex of at least 16 bytes"
+  },
+  {
+    "code": "body_nonce_hex_must_be_12",
+    "template": "body_nonce_hex must be 12 bytes of lowercase hex"
+  },
+  {
+    "code": "body_required",
+    "template": "body_required"
+  },
+  {
+    "code": "both_hubs_must_be_in_the",
+    "template": "Both hubs must be in the identity's signed home hub list"
+  },
+  {
+    "code": "bound_pubkey_must_be_64_hex",
+    "template": "bound_pubkey must be 64 hex characters"
+  },
+  {
+    "code": "button_place_must_be_below_full",
+    "template": "button_place must be below_full, below_compact or header"
+  },
+  {
+    "code": "caller_is_not_a_registered_peer",
+    "template": "Caller is not a registered peer hub"
+  },
+  {
+    "code": "can_only_register_a_device_cert",
+    "template": "Can only register a device cert for your own identity"
+  },
+  {
+    "code": "cannot_assign_role_with_priority_your",
+    "template": "Cannot assign role with priority >= your own"
+  },
+  {
+    "code": "cannot_be_empty",
+    "template": "{} cannot be empty"
+  },
+  {
+    "code": "cannot_be_granted_to_an_alliance",
+    "template": "{} cannot be granted to an alliance role"
+  },
+  {
+    "code": "cannot_clear_permission_overwrites_for_a",
+    "template": "Cannot clear permission overwrites for a role with priority >= your own"
+  },
+  {
+    "code": "cannot_create_an_invite_that_grants",
+    "template": "Cannot create an invite that grants a role at or above your own priority"
+  },
+  {
+    "code": "cannot_create_role_with_priority_your",
+    "template": "Cannot create role with priority >= your own"
+  },
+  {
+    "code": "cannot_delegate_an_alliance_to_a",
+    "template": "Cannot delegate an alliance to a role at or above your own priority"
+  },
+  {
+    "code": "cannot_delete_role_with_priority_your",
+    "template": "Cannot delete role with priority >= your own"
+  },
+  {
+    "code": "cannot_edit_a_role_with_priority",
+    "template": "Cannot edit a role with priority >= your own"
+  },
+  {
+    "code": "cannot_edit_permission_overwrites_for_a",
+    "template": "Cannot edit permission overwrites for a role with priority >= your own"
+  },
+  {
+    "code": "cannot_friend_yourself",
+    "template": "Cannot friend yourself"
+  },
+  {
+    "code": "cannot_grant_permission_you_do_not",
+    "template": "Cannot grant permission '{}' you do not hold"
+  },
+  {
+    "code": "cannot_grant_permission_you_do_not_hold",
+    "template": "Cannot grant permission '{}' you do not hold on this channel"
+  },
+  {
+    "code": "cannot_make_a_role_at_or",
+    "template": "Cannot make a role at or above your own priority the default invite role"
+  },
+  {
+    "code": "cannot_moderate_a_user_with_equal",
+    "template": "Cannot moderate a user with equal or higher priority"
+  },
+  {
+    "code": "cannot_moderate_the_hub_owner",
+    "template": "Cannot moderate the hub owner"
+  },
+  {
+    "code": "cannot_modify_built_in_roles",
+    "template": "Cannot modify built-in roles"
+  },
+  {
+    "code": "cannot_modify_role_with_priority_your",
+    "template": "Cannot modify role with priority >= your own"
+  },
+  {
+    "code": "cannot_move_a_channel_into_its",
+    "template": "Cannot move a channel into its own descendant"
+  },
+  {
+    "code": "cannot_reach",
+    "template": "Cannot reach {}: {}"
+  },
+  {
+    "code": "cannot_reach_hub",
+    "template": "Cannot reach hub: {}"
+  },
+  {
+    "code": "cannot_reach_recipient_hub",
+    "template": "Cannot reach recipient hub: {}"
+  },
+  {
+    "code": "cannot_remove_role_with_priority_your",
+    "template": "Cannot remove role with priority >= your own"
+  },
+  {
+    "code": "cannot_remove_roles_from_a_member",
+    "template": "Cannot remove roles from a member ranked at or above you"
+  },
+  {
+    "code": "cannot_remove_the_everyone_role",
+    "template": "Cannot remove the everyone role"
+  },
+  {
+    "code": "cannot_remove_the_last_owner",
+    "template": "Cannot remove the last owner"
+  },
+  {
+    "code": "cannot_set_priority_your_own",
+    "template": "Cannot set priority >= your own"
+  },
+  {
+    "code": "cannot_update_another_user_s_profile",
+    "template": "Cannot update another user's profile"
+  },
+  {
+    "code": "capacity_is_below_current_claim_count",
+    "template": "capacity {} is below current claim count {}"
+  },
+  {
+    "code": "category_at_max_depth",
+    "template": "category_at_max_depth"
+  },
+  {
+    "code": "category_id_does_not_reference_an",
+    "template": "category_id does not reference an existing category"
+  },
+  {
+    "code": "cert_expired",
+    "template": "Cert expired"
+  },
+  {
+    "code": "cert_identity_id_doesn_t_match",
+    "template": "cert identity_id doesn't match offer"
+  },
+  {
+    "code": "cert_issuer_urls_must_be_an",
+    "template": "cert_issuer_urls must be an object of issuer pubkey → URL"
+  },
+  {
+    "code": "cert_others_must_be_lobby_or",
+    "template": "cert_others must be 'lobby' or 'refuse'"
+  },
+  {
+    "code": "cert_required",
+    "template": "cert_required"
+  },
+  {
+    "code": "cert_subkey_pubkey_doesn_t_match",
+    "template": "Cert subkey_pubkey doesn't match auth pubkey"
+  },
+  {
+    "code": "cert_subkey_pubkey_doesn_t_match_claim",
+    "template": "cert subkey_pubkey doesn't match claim"
+  },
+  {
+    "code": "cert_trusted_types_must_be_a",
+    "template": "cert_trusted_types must be a list of { issuer, cert_type }"
+  },
+  {
+    "code": "chain_is_too_long",
+    "template": "chain is too long"
+  },
+  {
+    "code": "challenge_already_consumed",
+    "template": "Challenge already consumed"
+  },
+  {
+    "code": "challenge_expired",
+    "template": "Challenge expired"
+  },
+  {
+    "code": "challenge_is_not_base64url",
+    "template": "challenge is not base64url"
+  },
+  {
+    "code": "challenge_mismatch",
+    "template": "Challenge mismatch"
+  },
+  {
+    "code": "challenge_not_found",
+    "template": "Challenge not found"
+  },
+  {
+    "code": "challenge_token_already_used",
+    "template": "Challenge token already used"
+  },
+  {
+    "code": "challenge_token_expired",
+    "template": "Challenge token expired"
+  },
+  {
+    "code": "challenge_token_pubkey_mismatch",
+    "template": "Challenge token pubkey mismatch"
+  },
+  {
+    "code": "challenge_token_required",
+    "template": "Challenge token required"
+  },
+  {
+    "code": "challenge_was_issued_to_a_different",
+    "template": "Challenge was issued to a different key"
+  },
+  {
+    "code": "challenges_are_disabled",
+    "template": "Challenges are disabled"
+  },
+  {
+    "code": "channel_already_exists",
+    "template": "Channel '{}' already exists"
+  },
+  {
+    "code": "channel_is_local",
+    "template": "channel_is_local"
+  },
+  {
+    "code": "channel_is_not_a_spawner",
+    "template": "Channel is not a spawner"
+  },
+  {
+    "code": "channel_name_cannot_be_empty",
+    "template": "Channel name cannot be empty"
+  },
+  {
+    "code": "channel_nesting_depth_exceeds_safety_limit",
+    "template": "Channel nesting depth exceeds safety limit"
+  },
+  {
+    "code": "channel_not_found",
+    "template": "Channel not found"
+  },
+  {
+    "code": "channel_not_found_2",
+    "template": "channel not found"
+  },
+  {
+    "code": "channel_not_found_3",
+    "template": "channel_not_found"
+  },
+  {
+    "code": "channel_not_shared_with_caller",
+    "template": "channel_not_shared_with_caller"
+  },
+  {
+    "code": "channel_type_can_only_switch_between",
+    "template": "channel_type can only switch between text and voice"
+  },
+  {
+    "code": "channel_type_does_not_accept_alliance",
+    "template": "channel type '{}' does not accept alliance messages"
+  },
+  {
+    "code": "choice_id_is_already_used",
+    "template": "Choice id '{}' is already used"
+  },
+  {
+    "code": "choose_home_hubs_first_every_one",
+    "template": "Choose home hubs first: every one of them holds the TOTP secret"
+  },
+  {
+    "code": "client_entry_not_found",
+    "template": "Client entry not found"
+  },
+  {
+    "code": "clip_exceeds_kb_limit",
+    "template": "Clip exceeds {} KB limit"
+  },
+  {
+    "code": "clip_exceeds_s_duration_limit",
+    "template": "Clip exceeds {}s duration limit"
+  },
+  {
+    "code": "clip_not_found",
+    "template": "Clip not found"
+  },
+  {
+    "code": "code_must_be_3_32_of",
+    "template": "code must be 3–32 of a-z, 0-9, - and _"
+  },
+  {
+    "code": "color_must_be_a_rrggbb_hex",
+    "template": "color must be a #RRGGBB hex value"
+  },
+  {
+    "code": "color_must_match_0_9a_fa",
+    "template": "color must match ^#[0-9a-fA-F]{6}$"
+  },
+  {
+    "code": "colors_are_one_or_two_rrggbb",
+    "template": "colors are one or two #rrggbb values"
+  },
+  {
+    "code": "colour_must_look_like_rrggbb",
+    "template": "colour must look like #rrggbb"
+  },
+  {
+    "code": "content_is_required",
+    "template": "content is required"
+  },
+  {
+    "code": "conv_id_does_not_match_the",
+    "template": "conv_id does not match the conversation"
+  },
+  {
+    "code": "conversation_not_found",
+    "template": "Conversation not found"
+  },
+  {
+    "code": "could_not_allocate_a_unique_room",
+    "template": "Could not allocate a unique room name"
+  },
+  {
+    "code": "could_not_reach_the_inviting_hub",
+    "template": "Could not reach the inviting hub. It may be offline or its URL has changed."
+  },
+  {
+    "code": "could_not_resolve_host",
+    "template": "Could not resolve host"
+  },
+  {
+    "code": "count_must_be_between_1_and",
+    "template": "count must be between 1 and 20"
+  },
+  {
+    "code": "create_clientdatajson_is_not_valid_json",
+    "template": "create clientDataJSON is not valid JSON"
+  },
+  {
+    "code": "created_at_is_too_far_from",
+    "template": "created_at is too far from the hub's clock"
+  },
+  {
+    "code": "crest_hub_url_must_be_an",
+    "template": "crest_hub_url must be an http(s) URL of up to 512 characters"
+  },
+  {
+    "code": "decision_is_approve_or_decline",
+    "template": "decision is approve or decline"
+  },
+  {
+    "code": "declared_rule_is_at_most_280",
+    "template": "declared_rule is at most 280 chars"
+  },
+  {
+    "code": "default_invite_role_id_does_not",
+    "template": "default_invite_role_id does not reference an existing role"
+  },
+  {
+    "code": "density_must_be_compact_normal_or",
+    "template": "density must be compact, normal or roomy"
+  },
+  {
+    "code": "depth_exceeded",
+    "template": "depth_exceeded"
+  },
+  {
+    "code": "device_detached",
+    "template": "device_detached"
+  },
+  {
+    "code": "device_key_changed",
+    "template": "device_key_changed"
+  },
+  {
+    "code": "device_label_is_too_long",
+    "template": "device_label is too long"
+  },
+  {
+    "code": "device_retired",
+    "template": "device_retired"
+  },
+  {
+    "code": "device_signer_changed",
+    "template": "device_signer_changed"
+  },
+  {
+    "code": "device_was_detached_after_being_unused",
+    "template": "Device was detached after being unused"
+  },
+  {
+    "code": "does_not_match_its_contents",
+    "template": "'{}' does not match its contents ({})"
+  },
+  {
+    "code": "duplicate_attachment",
+    "template": "duplicate_attachment"
+  },
+  {
+    "code": "duration_seconds_must_be_greater_than",
+    "template": "duration_seconds must be greater than zero"
+  },
+  {
+    "code": "embeds_require_apps_register",
+    "template": "embeds require apps.register"
+  },
+  {
+    "code": "emoji_given_for_which_is_not",
+    "template": "Emoji given for '{}', which is not one of the tags"
+  },
+  {
+    "code": "emoji_must_be_1_16_chars",
+    "template": "emoji must be 1..16 chars"
+  },
+  {
+    "code": "emoji_must_be_1_8_chars",
+    "template": "emoji must be 1..8 chars"
+  },
+  {
+    "code": "emoji_must_be_a_png_webp",
+    "template": "Emoji must be a PNG, WebP, GIF or JPEG image"
+  },
+  {
+    "code": "emoji_not_found",
+    "template": "Emoji not found"
+  },
+  {
+    "code": "empty_history_bundle",
+    "template": "empty history bundle"
+  },
+  {
+    "code": "encoder_produced_no_vp8l_chunk",
+    "template": "encoder produced no VP8L chunk"
+  },
+  {
+    "code": "encrypted_envelope",
+    "template": "encrypted_envelope: {}"
+  },
+  {
+    "code": "encrypted_envelope_missing",
+    "template": "encrypted_envelope missing"
+  },
+  {
+    "code": "encrypted_envelope_sender_pubkey_must_match",
+    "template": "encrypted_envelope.sender_pubkey must match the sender"
+  },
+  {
+    "code": "endpoint_too_long",
+    "template": "endpoint too long"
+  },
+  {
+    "code": "event_not_found",
+    "template": "Event not found"
+  },
+  {
+    "code": "expires_at_must_exceed_issued_at",
+    "template": "expires_at must exceed issued_at"
+  },
+  {
+    "code": "expires_in_seconds_is_too_large",
+    "template": "expires_in_seconds is too large"
+  },
+  {
+    "code": "expires_in_seconds_must_be_at",
+    "template": "expires_in_seconds must be at least 1"
+  },
+  {
+    "code": "failed_to_deliver_badge_offer",
+    "template": "Failed to deliver badge offer: {}"
+  },
+  {
+    "code": "failed_to_reach_target_hub",
+    "template": "Failed to reach target hub: {}"
+  },
+  {
+    "code": "farm_session_revoked_or_unverifiable",
+    "template": "Farm session revoked or unverifiable"
+  },
+  {
+    "code": "farm_token_has_expired",
+    "template": "Farm token has expired"
+  },
+  {
+    "code": "farm_token_iss_pk_does_not",
+    "template": "Farm token iss_pk does not match cached farm pubkey"
+  },
+  {
+    "code": "favorite_hubs_entries_must_have_a",
+    "template": "favorite_hubs entries must have a non-empty name"
+  },
+  {
+    "code": "favorite_hubs_entries_must_have_a_non",
+    "template": "favorite_hubs entries must have a non-empty url"
+  },
+  {
+    "code": "favorite_hubs_icon_must_be_characters",
+    "template": "favorite_hubs icon must be {} characters or fewer"
+  },
+  {
+    "code": "favorite_hubs_must_have_entries_or",
+    "template": "favorite_hubs must have {} entries or fewer"
+  },
+  {
+    "code": "favorite_hubs_name_must_be_characters",
+    "template": "favorite_hubs name must be {} characters or fewer"
+  },
+  {
+    "code": "favorite_hubs_url_must_be_characters",
+    "template": "favorite_hubs url must be {} characters or fewer"
+  },
+  {
+    "code": "fetch_error",
+    "template": "fetch_error: {}"
+  },
+  {
+    "code": "file_exceeds_mb_limit",
+    "template": "File exceeds {}MB limit"
+  },
+  {
+    "code": "file_not_found",
+    "template": "File not found"
+  },
+  {
+    "code": "file_too_large",
+    "template": "file too large"
+  },
+  {
+    "code": "forbidden",
+    "template": "forbidden"
+  },
+  {
+    "code": "forum_require_tag",
+    "template": "forum_require_tag"
+  },
+  {
+    "code": "forum_require_tag_is_only_valid",
+    "template": "forum_require_tag is only valid for forum channels"
+  },
+  {
+    "code": "freeze_minutes_must_be_0_1440",
+    "template": "freeze_minutes must be 0-1440 and raid_join_threshold 0-10000"
+  },
+  {
+    "code": "friend_hubs_is_too_long",
+    "template": "friend_hubs is too long"
+  },
+  {
+    "code": "from_hub_name_is_too_long",
+    "template": "from_hub_name is too long"
+  },
+  {
+    "code": "from_hub_public_key_is_not",
+    "template": "from_hub_public_key is not the calling hub"
+  },
+  {
+    "code": "game_launch_cards_require_apps_register",
+    "template": "game launch cards require apps.register"
+  },
+  {
+    "code": "grant_role_id_does_not_reference",
+    "template": "grant_role_id does not reference an existing role"
+  },
+  {
+    "code": "hidden_badges_must_be_non_empty",
+    "template": "hidden_badges must be {} non-empty ids or fewer"
+  },
+  {
+    "code": "hub_is_not_a_hub_this",
+    "template": "hub is not a hub this one knows"
+  },
+  {
+    "code": "hub_not_in_this_alliance",
+    "template": "Hub not in this alliance"
+  },
+  {
+    "code": "hub_url_must_be_an_http",
+    "template": "hub_url must be an http(s) URL without query or fragment"
+  },
+  {
+    "code": "hub_wide_cannot_be_changed_after",
+    "template": "hub_wide cannot be changed after creation"
+  },
+  {
+    "code": "icon_must_be_a_single_emoji",
+    "template": "icon must be a single emoji grapheme, max 16 bytes, no whitespace/control chars"
+  },
+  {
+    "code": "icon_name_cannot_be_empty",
+    "template": "Icon name cannot be empty"
+  },
+  {
+    "code": "icon_not_found",
+    "template": "Icon not found"
+  },
+  {
+    "code": "identity_id_mismatch_between_url_and",
+    "template": "identity_id mismatch between URL and body"
+  },
+  {
+    "code": "identity_id_or_device_id_mismatch",
+    "template": "identity_id or device_id mismatch between URL and body"
+  },
+  {
+    "code": "ids_must_list_every_client_entry",
+    "template": "ids must list every client entry exactly once"
+  },
+  {
+    "code": "image_must_be_a_base64_data",
+    "template": "image must be a base64 data: URL"
+  },
+  {
+    "code": "inline_attachments_are_gone_upload_through",
+    "template": "inline attachments are gone: upload through POST /channels/{id}/upload and send attachment_ids"
+  },
+  {
+    "code": "invalid_authorization_format",
+    "template": "Invalid Authorization format"
+  },
+  {
+    "code": "invalid_cert",
+    "template": "Invalid cert: {}"
+  },
+  {
+    "code": "invalid_challenge_difficulty",
+    "template": "Invalid challenge_difficulty: {}"
+  },
+  {
+    "code": "invalid_challenge_hex",
+    "template": "Invalid challenge hex"
+  },
+  {
+    "code": "invalid_challenge_mode",
+    "template": "Invalid challenge_mode: {}"
+  },
+  {
+    "code": "invalid_challenge_token",
+    "template": "Invalid challenge token"
+  },
+  {
+    "code": "invalid_cursor",
+    "template": "invalid_cursor"
+  },
+  {
+    "code": "invalid_emoji",
+    "template": "Invalid emoji"
+  },
+  {
+    "code": "invalid_farm_token_encoding",
+    "template": "Invalid farm token encoding"
+  },
+  {
+    "code": "invalid_farm_token_signature",
+    "template": "Invalid farm token signature"
+  },
+  {
+    "code": "invalid_farm_token_signature_encoding",
+    "template": "Invalid farm token signature encoding"
+  },
+  {
+    "code": "invalid_filename",
+    "template": "Invalid filename"
+  },
+  {
+    "code": "invalid_invite_code",
+    "template": "Invalid invite code"
+  },
+  {
+    "code": "invalid_invite_code_2",
+    "template": "invalid invite_code"
+  },
+  {
+    "code": "invalid_invite_token",
+    "template": "Invalid invite token"
+  },
+  {
+    "code": "invalid_level",
+    "template": "Invalid level"
+  },
+  {
+    "code": "invalid_nonce",
+    "template": "Invalid nonce"
+  },
+  {
+    "code": "invalid_or_expired_ticket",
+    "template": "Invalid or expired ticket"
+  },
+  {
+    "code": "invalid_or_expired_token",
+    "template": "Invalid or expired token"
+  },
+  {
+    "code": "invalid_origin_hub_url",
+    "template": "invalid origin_hub_url"
+  },
+  {
+    "code": "invalid_pow_proof_format_expected_nonce",
+    "template": "Invalid pow_proof format; expected nonce:level"
+  },
+  {
+    "code": "invalid_proof_of_work",
+    "template": "Invalid proof of work"
+  },
+  {
+    "code": "invalid_scheme",
+    "template": "invalid_scheme"
+  },
+  {
+    "code": "invalid_security_level_proof",
+    "template": "Invalid security level proof"
+  },
+  {
+    "code": "invalid_sha256",
+    "template": "invalid sha256"
+  },
+  {
+    "code": "invalid_signature",
+    "template": "Invalid signature"
+  },
+  {
+    "code": "invalid_signature_2",
+    "template": "Invalid {} signature: {}"
+  },
+  {
+    "code": "invalid_signature_hex",
+    "template": "Invalid signature hex"
+  },
+  {
+    "code": "invalid_signature_hex_in_stored_offer",
+    "template": "Invalid signature hex in stored offer"
+  },
+  {
+    "code": "invalid_signer_cert",
+    "template": "Invalid signer cert: {}"
+  },
+  {
+    "code": "invalid_url",
+    "template": "Invalid URL"
+  },
+  {
+    "code": "invalid_url_2",
+    "template": "invalid_url"
+  },
+  {
+    "code": "invalid_voucher",
+    "template": "Invalid voucher"
+  },
+  {
+    "code": "invalid_voucher_hex",
+    "template": "Invalid voucher hex"
+  },
+  {
+    "code": "invalid_webhook_token",
+    "template": "Invalid webhook token"
+  },
+  {
+    "code": "invite_code_has_been_used_up",
+    "template": "Invite code has been used up"
+  },
+  {
+    "code": "invite_code_has_expired",
+    "template": "Invite code has expired"
+  },
+  {
+    "code": "invite_has_been_fully_used",
+    "template": "Invite has been fully used"
+  },
+  {
+    "code": "invite_has_expired",
+    "template": "Invite has expired"
+  },
+  {
+    "code": "invite_not_found",
+    "template": "Invite not found"
+  },
+  {
+    "code": "is_already_registered_by_another_app",
+    "template": "/{} is already registered by another app"
+  },
+  {
+    "code": "is_hub_wide_only_and_cannot",
+    "template": "{} is hub-wide only and cannot be a channel overwrite"
+  },
+  {
+    "code": "joined_the_alliance_but_could_not",
+    "template": "Joined the alliance but could not load its details. Try refreshing the page."
+  },
+  {
+    "code": "key_has_been_revoked",
+    "template": "Key has been revoked"
+  },
+  {
+    "code": "keys_auth_is_not_16_bytes",
+    "template": "keys.auth is not 16 bytes"
+  },
+  {
+    "code": "keys_must_be_64_lowercase_hex",
+    "template": "keys must be 64 lowercase hex characters"
+  },
+  {
+    "code": "keys_p256dh_is_not_a_p",
+    "template": "keys.p256dh is not a P-256 point"
+  },
+  {
+    "code": "kind_is_editor_or_image",
+    "template": "kind is editor or image"
+  },
+  {
+    "code": "kind_must_be_web_or_app",
+    "template": "kind must be 'web' or 'app'"
+  },
+  {
+    "code": "label_must_be_1_50_characters",
+    "template": "label must be 1..50 characters"
+  },
+  {
+    "code": "label_must_be_1_64_chars",
+    "template": "label must be 1–64 chars"
+  },
+  {
+    "code": "landing_colors_must_be_two_rrggbb",
+    "template": "landing_colors must be two #rrggbb colours, or empty to clear"
+  },
+  {
+    "code": "landing_image_must_be_a_base64",
+    "template": "landing_image must be a base64 data: URL"
+  },
+  {
+    "code": "languages_holds_up_to_5_language",
+    "template": "languages holds up to 5 language codes"
+  },
+  {
+    "code": "left_out_devices",
+    "template": "left_out_devices: {}"
+  },
+  {
+    "code": "left_out_devices_is_not_a",
+    "template": "left_out_devices: {} is not a live device of a member"
+  },
+  {
+    "code": "levels_run_from_0_to_the",
+    "template": "levels run from 0 to the badge's top level, once each"
+  },
+  {
+    "code": "lobby_scope_confined",
+    "template": "lobby_scope_confined"
+  },
+  {
+    "code": "malformed_badge_payload_json",
+    "template": "Malformed badge payload JSON"
+  },
+  {
+    "code": "malformed_farm_token",
+    "template": "Malformed farm token"
+  },
+  {
+    "code": "malformed_farm_token_payload",
+    "template": "Malformed farm token payload"
+  },
+  {
+    "code": "masquerade_avatar_url_must_be_an",
+    "template": "masquerade.avatar_url must be an http(s) URL of at most 512 characters"
+  },
+  {
+    "code": "masquerade_name_must_be_1_to",
+    "template": "masquerade.name must be 1 to 32 characters"
+  },
+  {
+    "code": "max_attachment_bytes_must_be_between",
+    "template": "max_attachment_bytes must be between {} and {} bytes"
+  },
+  {
+    "code": "max_clip_secs_must_be_between",
+    "template": "max_clip_secs must be between {} and {}"
+  },
+  {
+    "code": "max_idle_days_is_out_of",
+    "template": "max_idle_days is out of range"
+  },
+  {
+    "code": "max_names_must_be_1_to",
+    "template": "max_names must be 1 to 100"
+  },
+  {
+    "code": "max_preview_image_bytes_must_be",
+    "template": "max_preview_image_bytes must be between {} and {} bytes"
+  },
+  {
+    "code": "max_upload_bytes_must_be_between",
+    "template": "max_upload_bytes must be between {} and {} bytes"
+  },
+  {
+    "code": "max_uses_must_be_at_least",
+    "template": "max_uses must be at least 1"
+  },
+  {
+    "code": "member_hub_names_is_too_long",
+    "template": "member_hub_names is too long"
+  },
+  {
+    "code": "message_id_must_be_a_uuid",
+    "template": "message_id must be a UUID"
+  },
+  {
+    "code": "message_id_must_be_the_sender",
+    "template": "message_id must be the sender's fresh UUID"
+  },
+  {
+    "code": "message_id_taken",
+    "template": "message_id_taken"
+  },
+  {
+    "code": "message_is_not_in_this_channel",
+    "template": "Message is not in this channel"
+  },
+  {
+    "code": "message_not_found",
+    "template": "Message not found"
+  },
+  {
+    "code": "message_not_found_2",
+    "template": "message not found"
+  },
+  {
+    "code": "message_not_in_channel",
+    "template": "message not in channel"
+  },
+  {
+    "code": "message_not_in_this_channel",
+    "template": "Message not in this channel"
+  },
+  {
+    "code": "mini_app_scope_confined",
+    "template": "mini_app_scope_confined"
+  },
+  {
+    "code": "missing_authorization_header",
+    "template": "Missing Authorization header"
+  },
+  {
+    "code": "missing_bearer_token",
+    "template": "Missing bearer token"
+  },
+  {
+    "code": "missing_host",
+    "template": "missing_host"
+  },
+  {
+    "code": "missing_name_field",
+    "template": "Missing 'name' field"
+  },
+  {
+    "code": "missing_permission",
+    "template": "Missing permission: {}"
+  },
+  {
+    "code": "missing_token",
+    "template": "Missing token"
+  },
+  {
+    "code": "mode_must_be_counts_names_or",
+    "template": "mode must be counts, names or voice"
+  },
+  {
+    "code": "multipart_error",
+    "template": "Multipart error: {}"
+  },
+  {
+    "code": "must_be_0_to",
+    "template": "{} must be 0 to {}"
+  },
+  {
+    "code": "must_be_between_and",
+    "template": "{} must be between {} and {}"
+  },
+  {
+    "code": "must_be_characters_or_fewer",
+    "template": "{} must be {} characters or fewer"
+  },
+  {
+    "code": "must_match_rrggbb",
+    "template": "{} must match #rrggbb"
+  },
+  {
+    "code": "name_cannot_be_empty",
+    "template": "Name cannot be empty"
+  },
+  {
+    "code": "name_color_mode_must_be_one",
+    "template": "name_color_mode must be one of: {}"
+  },
+  {
+    "code": "name_must_be_1_64_chars",
+    "template": "name must be 1–64 chars"
+  },
+  {
+    "code": "name_must_be_1_to_64",
+    "template": "name must be 1 to 64 characters"
+  },
+  {
+    "code": "name_must_be_1_to_characters",
+    "template": "name must be 1 to {} characters"
+  },
+  {
+    "code": "name_prefix_must_be_at_most",
+    "template": "name_prefix must be at most 40 characters"
+  },
+  {
+    "code": "name_taken",
+    "template": "name_taken"
+  },
+  {
+    "code": "new_members_cannot_post_while_the",
+    "template": "New members cannot post while the hub is locked down"
+  },
+  {
+    "code": "no_active_survey",
+    "template": "No active survey"
+  },
+  {
+    "code": "no_app_registered_for_this_identity",
+    "template": "No app registered for this identity"
+  },
+  {
+    "code": "no_audio_field_in_upload",
+    "template": "No 'audio' field in upload"
+  },
+  {
+    "code": "no_control_chain",
+    "template": "No control chain"
+  },
+  {
+    "code": "no_crest_for_this_identity",
+    "template": "No crest for this identity"
+  },
+  {
+    "code": "no_designation",
+    "template": "No designation"
+  },
+  {
+    "code": "no_farm_configured",
+    "template": "no_farm_configured"
+  },
+  {
+    "code": "no_file_field_in_upload",
+    "template": "No 'file' field in upload"
+  },
+  {
+    "code": "no_history_for_that_token",
+    "template": "No history for that token"
+  },
+  {
+    "code": "no_home_hub_of_that_master",
+    "template": "No home hub of that master could be reached"
+  },
+  {
+    "code": "no_home_hub_showed_a_valid",
+    "template": "No home hub showed a valid control chain"
+  },
+  {
+    "code": "no_hub_language_with_that_hash",
+    "template": "No hub language with that hash"
+  },
+  {
+    "code": "no_hub_theme_with_that_hash",
+    "template": "No hub theme with that hash"
+  },
+  {
+    "code": "no_landing_image",
+    "template": "No landing image"
+  },
+  {
+    "code": "no_live_visit",
+    "template": "no live visit"
+  },
+  {
+    "code": "no_passkey_of_this_identity_is",
+    "template": "No passkey of this identity is registered at this hub"
+  },
+  {
+    "code": "no_pending_challenge_for_this_key",
+    "template": "No pending challenge for this key"
+  },
+  {
+    "code": "no_pending_joiner_to_reject",
+    "template": "No pending joiner to reject"
+  },
+  {
+    "code": "no_pending_request_from_this_user",
+    "template": "No pending request from this user"
+  },
+  {
+    "code": "no_prefs_blob",
+    "template": "No prefs blob"
+  },
+  {
+    "code": "no_profile",
+    "template": "No profile"
+  },
+  {
+    "code": "no_records",
+    "template": "no records"
+  },
+  {
+    "code": "no_recovery_policy",
+    "template": "No recovery policy"
+  },
+  {
+    "code": "no_such_badge",
+    "template": "No such badge"
+  },
+  {
+    "code": "no_such_certificate_type",
+    "template": "No such certificate type"
+  },
+  {
+    "code": "no_such_crest_image",
+    "template": "No such crest image"
+  },
+  {
+    "code": "no_such_enrolment",
+    "template": "No such enrolment"
+  },
+  {
+    "code": "no_such_item",
+    "template": "No such item"
+  },
+  {
+    "code": "no_such_level",
+    "template": "No such level"
+  },
+  {
+    "code": "no_such_lookup_or_it_expired",
+    "template": "No such lookup, or it expired"
+  },
+  {
+    "code": "no_such_member_here",
+    "template": "No such member here"
+  },
+  {
+    "code": "no_such_program",
+    "template": "No such program"
+  },
+  {
+    "code": "no_such_registration_or_it_expired",
+    "template": "No such registration, or it expired"
+  },
+  {
+    "code": "no_such_request",
+    "template": "No such request"
+  },
+  {
+    "code": "no_theme_with_that_id",
+    "template": "No theme with that id"
+  },
+  {
+    "code": "not_a_forum",
+    "template": "not_a_forum"
+  },
+  {
+    "code": "not_a_member_of_this_conversation",
+    "template": "Not a member of this conversation"
+  },
+  {
+    "code": "not_a_voice_space",
+    "template": "not_a_voice_space"
+  },
+  {
+    "code": "not_found",
+    "template": "Not found"
+  },
+  {
+    "code": "not_found_2",
+    "template": "Not Found"
+  },
+  {
+    "code": "not_on_the_blocklist",
+    "template": "Not on the blocklist"
+  },
+  {
+    "code": "not_this_program_s_badge",
+    "template": "Not this program's badge"
+  },
+  {
+    "code": "not_your_content",
+    "template": "not_your_content"
+  },
+  {
+    "code": "offer_already_in_state",
+    "template": "Offer already in state '{}'"
+  },
+  {
+    "code": "offer_is_already_expired",
+    "template": "offer is already expired"
+  },
+  {
+    "code": "offer_lifetime_exceeds_5_minutes",
+    "template": "offer lifetime exceeds 5 minutes"
+  },
+  {
+    "code": "offer_not_claimed_yet_current",
+    "template": "Offer not claimed yet (current: '{}')"
+  },
+  {
+    "code": "offer_not_in_claimed_state_current",
+    "template": "Offer not in 'claimed' state (current: '{}')"
+  },
+  {
+    "code": "one_of_content_or_encrypted_envelope",
+    "template": "One of content or encrypted_envelope is required"
+  },
+  {
+    "code": "only_1_1_direct_messages_are",
+    "template": "Only 1:1 direct messages are accepted"
+  },
+  {
+    "code": "only_a_hand_badge_is_granted",
+    "template": "Only a hand badge is granted by hand"
+  },
+  {
+    "code": "only_the_hub_owner_may",
+    "template": "Only the hub owner may {}"
+  },
+  {
+    "code": "only_the_identity_s_own_session",
+    "template": "Only the identity's own session may do this"
+  },
+  {
+    "code": "only_the_identity_s_own_session_may",
+    "template": "Only the identity's own session may read this"
+  },
+  {
+    "code": "only_the_master_device_may_change",
+    "template": "Only the master device may change guardians"
+  },
+  {
+    "code": "only_the_permissions_of_the_everyone",
+    "template": "Only the permissions of the everyone role can be changed"
+  },
+  {
+    "code": "only_version_3_is_accepted",
+    "template": "only version 3 is accepted"
+  },
+  {
+    "code": "opened_at_is_too_far_from",
+    "template": "opened_at is too far from this hub's clock"
+  },
+  {
+    "code": "option_ids_must_not_be_empty",
+    "template": "option_ids must not be empty"
+  },
+  {
+    "code": "order_must_hold_header_who_and",
+    "template": "order must hold header, who and button once each"
+  },
+  {
+    "code": "origin_file_too_large",
+    "template": "origin_file_too_large"
+  },
+  {
+    "code": "origin_hash_mismatch",
+    "template": "origin_hash_mismatch"
+  },
+  {
+    "code": "origin_not_canonical",
+    "template": "origin_not_canonical"
+  },
+  {
+    "code": "origin_sent_invalid_image",
+    "template": "origin_sent_invalid_image: {}"
+  },
+  {
+    "code": "override_type_must_be_whitelist_or",
+    "template": "override_type must be 'whitelist' or 'blacklist'"
+  },
+  {
+    "code": "pack_full",
+    "template": "pack_full"
+  },
+  {
+    "code": "pack_name_must_be_1_to",
+    "template": "pack name must be 1 to 64 characters"
+  },
+  {
+    "code": "pack_not_found",
+    "template": "Pack not found"
+  },
+  {
+    "code": "packs_full",
+    "template": "packs_full"
+  },
+  {
+    "code": "pairing_token_too_short",
+    "template": "pairing_token too short"
+  },
+  {
+    "code": "parent_channel_not_found",
+    "template": "Parent channel not found"
+  },
+  {
+    "code": "parent_message_is_in_a_different",
+    "template": "Parent message is in a different channel"
+  },
+  {
+    "code": "parent_message_not_found",
+    "template": "Parent message not found"
+  },
+  {
+    "code": "parent_must_be_a_category",
+    "template": "Parent must be a category"
+  },
+  {
+    "code": "payload_issuer_pubkey_does_not_match",
+    "template": "payload.issuer_pubkey does not match from_hub_pubkey"
+  },
+  {
+    "code": "peer_scope_confined",
+    "template": "peer_scope_confined"
+  },
+  {
+    "code": "peer_unreachable",
+    "template": "peer_unreachable"
+  },
+  {
+    "code": "peer_unsupported",
+    "template": "peer_unsupported"
+  },
+  {
+    "code": "pending_badge_offer_not_found",
+    "template": "Pending badge offer not found"
+  },
+  {
+    "code": "pending_invite_not_found",
+    "template": "Pending invite not found"
+  },
+  {
+    "code": "permission_cannot_be_both_allowed_and",
+    "template": "permission '{}' cannot be both allowed and denied"
+  },
+  {
+    "code": "phrase_pubkey_must_be_64_hex",
+    "template": "phrase_pubkey must be 64 hex characters"
+  },
+  {
+    "code": "plaintext_federated_dm_is_outside_the",
+    "template": "plaintext federated DM is outside the accepted time window"
+  },
+  {
+    "code": "plaintext_federated_dm_requires_a_sender",
+    "template": "plaintext federated DM requires a sender signature"
+  },
+  {
+    "code": "policy_is_all_allies_or_none",
+    "template": "policy is all, allies or none"
+  },
+  {
+    "code": "policy_must_be_hard_reject_or",
+    "template": "policy must be 'hard-reject' or 'soft-flag'"
+  },
+  {
+    "code": "poll_has_ended",
+    "template": "Poll has ended"
+  },
+  {
+    "code": "poll_not_found",
+    "template": "Poll not found"
+  },
+  {
+    "code": "post_deleted",
+    "template": "post_deleted"
+  },
+  {
+    "code": "post_locked",
+    "template": "post_locked"
+  },
+  {
+    "code": "post_not_found",
+    "template": "post_not_found"
+  },
+  {
+    "code": "preview_rate_limited",
+    "template": "preview_rate_limited"
+  },
+  {
+    "code": "provide_exactly_one_of_content_or",
+    "template": "Provide exactly one of content or encrypted_envelope"
+  },
+  {
+    "code": "pubkey_mismatch",
+    "template": "Pubkey mismatch"
+  },
+  {
+    "code": "pubkey_mismatch_between_url_and_body",
+    "template": "pubkey mismatch between URL and body"
+  },
+  {
+    "code": "public_key_must_be_a_hex",
+    "template": "public key must be a hex string"
+  },
+  {
+    "code": "q_required",
+    "template": "q_required"
+  },
+  {
+    "code": "question_id_is_already_used",
+    "template": "Question id '{}' is already used"
+  },
+  {
+    "code": "question_is_required",
+    "template": "question is required"
+  },
+  {
+    "code": "rate_limit_exceeded",
+    "template": "Rate limit exceeded"
+  },
+  {
+    "code": "rate_limited",
+    "template": "rate_limited"
+  },
+  {
+    "code": "read_error",
+    "template": "Read error: {}"
+  },
+  {
+    "code": "read_error_2",
+    "template": "read_error: {}"
+  },
+  {
+    "code": "recovery_admin_text_must_be_characters",
+    "template": "recovery_admin_text must be {} characters or fewer"
+  },
+  {
+    "code": "refused_policy",
+    "template": "Refused policy: {}"
+  },
+  {
+    "code": "reply_deleted",
+    "template": "reply_deleted"
+  },
+  {
+    "code": "reply_not_found",
+    "template": "reply_not_found"
+  },
+  {
+    "code": "reply_to_not_found",
+    "template": "reply_to_not_found"
+  },
+  {
+    "code": "report_not_found",
+    "template": "Report not found"
+  },
+  {
+    "code": "request_id_must_be_1_64",
+    "template": "request_id must be 1-64 letters, digits, - or _"
+  },
+  {
+    "code": "retry_after",
+    "template": "retry_after:{}"
+  },
+  {
+    "code": "role_already_exists",
+    "template": "Role '{}' already exists"
+  },
+  {
+    "code": "role_category_not_found",
+    "template": "Role category not found"
+  },
+  {
+    "code": "role_held_needs_a_role_id",
+    "template": "role_held needs a role_id"
+  },
+  {
+    "code": "role_ids_must_list_exactly_the",
+    "template": "role_ids must list exactly the roles below your own, each once"
+  },
+  {
+    "code": "role_not_found",
+    "template": "Role not found"
+  },
+  {
+    "code": "role_not_found_2",
+    "template": "role not found"
+  },
+  {
+    "code": "running_hub_is_not_another_home",
+    "template": "running_hub is not another home hub of the policy"
+  },
+  {
+    "code": "running_hub_is_not_this_hub",
+    "template": "running_hub is not this hub"
+  },
+  {
+    "code": "security_level_is_below_minimum",
+    "template": "Security level {} is below minimum {}"
+  },
+  {
+    "code": "send_the_code_to_the_hub",
+    "template": "Send the code to the hub running the request"
+  },
+  {
+    "code": "sender_device_id_must_be_32",
+    "template": "sender_device_id must be 32 lowercase hex characters"
+  },
+  {
+    "code": "sender_is_not_a_member_of",
+    "template": "Sender is not a member of this conversation"
+  },
+  {
+    "code": "sequence_must_exceed_current",
+    "template": "sequence must exceed current ({})"
+  },
+  {
+    "code": "sequence_must_exceed_the_stored_one",
+    "template": "sequence must exceed the stored one"
+  },
+  {
+    "code": "shared_channel_count_cannot_be_negative",
+    "template": "shared_channel_count cannot be negative"
+  },
+  {
+    "code": "signature_hex_must_be_64_bytes",
+    "template": "signature_hex must be 64 bytes of lowercase hex"
+  },
+  {
+    "code": "signer_cert_does_not_belong_to",
+    "template": "signer_cert does not belong to the sender"
+  },
+  {
+    "code": "slot_has_claimant_s_move_them",
+    "template": "slot has {} claimant(s); move them off the slot before deleting"
+  },
+  {
+    "code": "slot_is_full",
+    "template": "slot is full ({}/{})"
+  },
+  {
+    "code": "slot_name_cannot_be_empty",
+    "template": "slot name cannot be empty"
+  },
+  {
+    "code": "slot_name_is_required",
+    "template": "slot name is required"
+  },
+  {
+    "code": "slot_not_found",
+    "template": "Slot not found"
+  },
+  {
+    "code": "slots_must_hold_between_1_and",
+    "template": "slots must hold between 1 and 8192 entries"
+  },
+  {
+    "code": "slowmode_secs_must_be_0_to",
+    "template": "slowmode_secs must be 0 to {}"
+  },
+  {
+    "code": "sort_must_be_created_used_or",
+    "template": "sort must be created, used or size"
+  },
+  {
+    "code": "source_not_found",
+    "template": "Source not found"
+  },
+  {
+    "code": "spawner_channel_not_found",
+    "template": "Spawner channel not found"
+  },
+  {
+    "code": "spawner_name_template_is_only_valid",
+    "template": "spawner_name_template is only valid for spawner channels"
+  },
+  {
+    "code": "spoken_languages_holds_up_to_5",
+    "template": "spoken_languages holds up to 5 language codes"
+  },
+  {
+    "code": "ssrf_blocked",
+    "template": "ssrf_blocked"
+  },
+  {
+    "code": "state_must_be_ok_removed_or",
+    "template": "state must be ok, removed or evicted"
+  },
+  {
+    "code": "status_must_be_going_maybe_or",
+    "template": "status must be going, maybe, or not_going"
+  },
+  {
+    "code": "sticker_blocked",
+    "template": "sticker_blocked"
+  },
+  {
+    "code": "sticker_evicted",
+    "template": "sticker_evicted"
+  },
+  {
+    "code": "sticker_name_is_empty",
+    "template": "sticker name is empty"
+  },
+  {
+    "code": "sticker_not_found",
+    "template": "Sticker not found"
+  },
+  {
+    "code": "sticker_not_in_this_pack",
+    "template": "Sticker not in this pack"
+  },
+  {
+    "code": "sticker_removed",
+    "template": "sticker_removed"
+  },
+  {
+    "code": "stickers_cannot_be_sent_to_alliance",
+    "template": "stickers cannot be sent to alliance channels yet"
+  },
+  {
+    "code": "stickers_export_off",
+    "template": "stickers_export_off"
+  },
+  {
+    "code": "storage_full",
+    "template": "storage_full"
+  },
+  {
+    "code": "subscription_requires_an_explicit_channels_list",
+    "template": "Subscription '{}' requires an explicit channels list"
+  },
+  {
+    "code": "survey_already_submitted",
+    "template": "Survey already submitted"
+  },
+  {
+    "code": "survey_id_does_not_match_active",
+    "template": "survey_id does not match active survey"
+  },
+  {
+    "code": "survey_id_does_not_match_the",
+    "template": "survey_id does not match the hub's application"
+  },
+  {
+    "code": "svg_content_exceeds_50_kb_limit",
+    "template": "SVG content exceeds 50 KB limit"
+  },
+  {
+    "code": "tag_id_not_in_channel",
+    "template": "tag_id_not_in_channel"
+  },
+  {
+    "code": "tag_not_found",
+    "template": "tag_not_found"
+  },
+  {
+    "code": "that_code_is_not_right",
+    "template": "That code is not right"
+  },
+  {
+    "code": "that_code_is_not_right_or",
+    "template": "That code is not right, or was already used"
+  },
+  {
+    "code": "that_controller_key_was_already_used",
+    "template": "That controller key was already used by this identity"
+  },
+  {
+    "code": "that_factor_is_not_an_admin",
+    "template": "That factor is not an admin guardian of this hub"
+  },
+  {
+    "code": "that_factor_is_not_an_authenticator",
+    "template": "That factor is not an authenticator app in the policy"
+  },
+  {
+    "code": "that_hub_gives_you_no_crest",
+    "template": "that hub gives you no crest"
+  },
+  {
+    "code": "that_invite_code_is_taken",
+    "template": "That invite code is taken"
+  },
+  {
+    "code": "that_key_is_already_a_device",
+    "template": "That key is already a device of another identity"
+  },
+  {
+    "code": "that_member_is_not_in_this",
+    "template": "That member is not in this voice channel."
+  },
+  {
+    "code": "that_person_is_not_a_member",
+    "template": "That person is not a member of this hub"
+  },
+  {
+    "code": "that_recovery_request_is_here",
+    "template": "That recovery request is {} here"
+  },
+  {
+    "code": "that_request_id_is_taken",
+    "template": "That request id is taken"
+  },
+  {
+    "code": "the_acceptance_is_for_another_identity",
+    "template": "the acceptance is for another identity or friend"
+  },
+  {
+    "code": "the_base_role_alleati_cannot_be",
+    "template": "The base role Alleati cannot be changed"
+  },
+  {
+    "code": "the_candidate_s_device_is_not",
+    "template": "The candidate's device is not linked here"
+  },
+  {
+    "code": "the_candidate_was_made_against_another",
+    "template": "The candidate was made against another head"
+  },
+  {
+    "code": "the_ceremony_was_not_run_for",
+    "template": "The ceremony was not run for this registration"
+  },
+  {
+    "code": "the_device_is_not_linked",
+    "template": "The device is not linked: {}"
+  },
+  {
+    "code": "the_emoji_for_must_be_a",
+    "template": "The emoji for '{}' must be a single emoji"
+  },
+  {
+    "code": "the_hub_url_does_not_answer",
+    "template": "The hub URL does not answer for the announcing hub's key"
+  },
+  {
+    "code": "the_hub_url_does_not_answer_for",
+    "template": "The hub URL does not answer for the joining hub's key"
+  },
+  {
+    "code": "the_inviting_hub_described_a_different",
+    "template": "The inviting hub described a different alliance than the invite named."
+  },
+  {
+    "code": "the_offer_was_made_against_another",
+    "template": "The offer was made against another control head"
+  },
+  {
+    "code": "the_owner_cannot_leave_transfer_ownership",
+    "template": "The owner cannot leave; transfer ownership first"
+  },
+  {
+    "code": "the_passkey_credential_for_this_hub",
+    "template": "The passkey credential for this hub is not registered here"
+  },
+  {
+    "code": "the_policy_s_home_hubs_are",
+    "template": "The policy's home hubs are not the identity's home hub list"
+  },
+  {
+    "code": "the_profile_was_signed_under_another",
+    "template": "The profile was signed under another control head"
+  },
+  {
+    "code": "the_program_has_not_declared_that",
+    "template": "The program has not declared that need"
+  },
+  {
+    "code": "the_request_belongs_to_another_identity",
+    "template": "The request belongs to another identity"
+  },
+  {
+    "code": "the_request_is",
+    "template": "The request is {}"
+  },
+  {
+    "code": "the_request_was_made_against_a",
+    "template": "The request was made against a head or a policy that has since changed"
+  },
+  {
+    "code": "the_request_was_made_against_another",
+    "template": "The request was made against another head"
+  },
+  {
+    "code": "the_request_was_made_against_another_home",
+    "template": "The request was made against another home hub list"
+  },
+  {
+    "code": "the_request_was_made_against_another_policy",
+    "template": "The request was made against another policy"
+  },
+  {
+    "code": "the_salt_is_16_to_64",
+    "template": "the salt is 16 to 64 bytes of hex"
+  },
+  {
+    "code": "the_secret_is_not_base32",
+    "template": "the secret is not base32"
+  },
+  {
+    "code": "the_sender_is_not_the_hub",
+    "template": "The sender is not the hub at that address"
+  },
+  {
+    "code": "the_session_is_not_the_device",
+    "template": "The session is not the device's signing key"
+  },
+  {
+    "code": "the_signer_s_cert_has_expired",
+    "template": "The signer's cert has expired"
+  },
+  {
+    "code": "the_signing_device_has_been_revoked",
+    "template": "The signing device has been revoked"
+  },
+  {
+    "code": "the_webhook_s_creator_can_no",
+    "template": "The webhook's creator can no longer post in this channel"
+  },
+  {
+    "code": "theme_must_be_light_dark_or",
+    "template": "theme must be light, dark or auto"
+  },
+  {
+    "code": "this_alliance_has_as_many_roles",
+    "template": "This alliance has as many roles as it may"
+  },
+  {
+    "code": "this_badge_is_hidden",
+    "template": "This badge is hidden"
+  },
+  {
+    "code": "this_hub_already_holds_a_different",
+    "template": "This hub already holds a different secret for that factor"
+  },
+  {
+    "code": "this_hub_does_not_hold_that",
+    "template": "This hub does not hold that secret"
+  },
+  {
+    "code": "this_hub_does_not_hold_the",
+    "template": "This hub does not hold the authenticator secret of that factor"
+  },
+  {
+    "code": "this_hub_does_not_publish_its",
+    "template": "This hub does not publish its ban list"
+  },
+  {
+    "code": "this_hub_has_no_member_linked",
+    "template": "This hub has no member linked to that identity"
+  },
+  {
+    "code": "this_hub_has_no_member_linked_to",
+    "template": "This hub has no member linked to that master key"
+  },
+  {
+    "code": "this_hub_holds_no_control_chain",
+    "template": "This hub holds no control chain for that identity"
+  },
+  {
+    "code": "this_hub_holds_no_home_hub",
+    "template": "This hub holds no home hub list for the identity"
+  },
+  {
+    "code": "this_hub_is_already_a_member",
+    "template": "This hub is already a member of the alliance."
+  },
+  {
+    "code": "this_hub_is_not_a_home",
+    "template": "This hub is not a home hub in that policy"
+  },
+  {
+    "code": "this_hub_is_not_a_home_hub",
+    "template": "This hub is not a home hub in the recovery policy"
+  },
+  {
+    "code": "this_hub_is_not_a_home_hub_of",
+    "template": "This hub is not a home hub of that master; pass ?hub="
+  },
+  {
+    "code": "this_hub_is_not_admitting_new",
+    "template": "This hub is not admitting new members right now"
+  },
+  {
+    "code": "this_hub_knows_no_public_address",
+    "template": "This hub knows no public address to bind a passkey to"
+  },
+  {
+    "code": "this_hub_requires_an_invite_code",
+    "template": "This hub requires an invite code"
+  },
+  {
+    "code": "this_hub_s_chain_stops_at",
+    "template": "This hub's chain stops at {}, not before {}"
+  },
+  {
+    "code": "this_hub_takes_no_applications",
+    "template": "This hub takes no applications"
+  },
+  {
+    "code": "this_invite_is_no_longer_valid",
+    "template": "This invite is no longer valid"
+  },
+  {
+    "code": "this_invite_was_issued_to_a",
+    "template": "This invite was issued to a different key"
+  },
+  {
+    "code": "this_lookup_already_ran",
+    "template": "This lookup already ran"
+  },
+  {
+    "code": "this_recovery_used_all_your_guardians",
+    "template": "This recovery used all your guardians and cannot be cancelled"
+  },
+  {
+    "code": "this_visit_is_scoped_to_one",
+    "template": "This visit is scoped to one channel."
+  },
+  {
+    "code": "timezone_contains_invalid_characters",
+    "template": "timezone contains invalid characters"
+  },
+  {
+    "code": "timezone_must_be_64_characters_or",
+    "template": "timezone must be 64 characters or fewer"
+  },
+  {
+    "code": "title_is_required",
+    "template": "title is required"
+  },
+  {
+    "code": "title_required",
+    "template": "title_required"
+  },
+  {
+    "code": "token_expired",
+    "template": "Token expired"
+  },
+  {
+    "code": "too_many_authenticator_factors",
+    "template": "Too many authenticator factors"
+  },
+  {
+    "code": "too_many_badge_grants_this_minute",
+    "template": "Too many badge grants this minute"
+  },
+  {
+    "code": "too_many_candidates_waiting",
+    "template": "Too many candidates waiting"
+  },
+  {
+    "code": "too_many_channels_in_notify",
+    "template": "too many channels in notify"
+  },
+  {
+    "code": "too_many_choices_max_is",
+    "template": "too many choices; max is {}"
+  },
+  {
+    "code": "too_many_friends",
+    "template": "too many friends"
+  },
+  {
+    "code": "too_many_open_connections_for_this",
+    "template": "Too many open connections for this identity"
+  },
+  {
+    "code": "too_many_packs",
+    "template": "too_many_packs"
+  },
+  {
+    "code": "too_many_passkeys_registered_here",
+    "template": "Too many passkeys registered here"
+  },
+  {
+    "code": "too_many_pending_invites_from_this",
+    "template": "too many pending invites from this hub"
+  },
+  {
+    "code": "too_many_push_subscriptions",
+    "template": "too many push subscriptions"
+  },
+  {
+    "code": "too_many_unsent_uploads",
+    "template": "too_many_unsent_uploads"
+  },
+  {
+    "code": "too_many_wrong_codes_for_this",
+    "template": "Too many wrong codes for this request"
+  },
+  {
+    "code": "truncated_encoder_output",
+    "template": "truncated encoder output"
+  },
+  {
+    "code": "two_slots_for_one_device",
+    "template": "two slots for one device"
+  },
+  {
+    "code": "unknown_certificate_type",
+    "template": "Unknown certificate type"
+  },
+  {
+    "code": "unknown_channel",
+    "template": "unknown channel: {}"
+  },
+  {
+    "code": "unknown_channel_type",
+    "template": "unknown channel_type: {}"
+  },
+  {
+    "code": "unknown_device",
+    "template": "Unknown device"
+  },
+  {
+    "code": "unknown_event_type",
+    "template": "Unknown event type '{}'"
+  },
+  {
+    "code": "unknown_or_expired_token",
+    "template": "Unknown or expired token"
+  },
+  {
+    "code": "unknown_permission",
+    "template": "unknown permission: {}"
+  },
+  {
+    "code": "unknown_rule",
+    "template": "unknown rule"
+  },
+  {
+    "code": "unknown_token",
+    "template": "Unknown token"
+  },
+  {
+    "code": "unsafe_or_invalid_svg",
+    "template": "Unsafe or invalid SVG: {}"
+  },
+  {
+    "code": "unsupported_algorithm",
+    "template": "unsupported algorithm"
+  },
+  {
+    "code": "url_host_must_not_be_a",
+    "template": "URL host must not be a private or loopback address"
+  },
+  {
+    "code": "url_must_have_a_host",
+    "template": "URL must have a host"
+  },
+  {
+    "code": "url_must_use_https",
+    "template": "URL must use https://"
+  },
+  {
+    "code": "user_is_banned",
+    "template": "User is banned"
+  },
+  {
+    "code": "user_is_not_a_member",
+    "template": "User is not a member"
+  },
+  {
+    "code": "user_is_not_approved",
+    "template": "User is not approved"
+  },
+  {
+    "code": "user_not_found",
+    "template": "User not found"
+  },
+  {
+    "code": "voice_rooms_holds_an_unknown_channel",
+    "template": "voice_rooms holds an unknown channel id"
+  },
+  {
+    "code": "voice_rooms_holds_at_most_100",
+    "template": "voice_rooms holds at most 100 channels"
+  },
+  {
+    "code": "vouching_hub_is_not_a_member",
+    "template": "Vouching hub is not a member of this alliance"
+  },
+  {
+    "code": "webhook_not_found",
+    "template": "Webhook not found"
+  },
+  {
+    "code": "webhook_not_found_or_inactive",
+    "template": "Webhook not found or inactive"
+  },
+  {
+    "code": "widget_not_found",
+    "template": "Widget not found"
+  },
+  {
+    "code": "you_are_banned_from_this_channel",
+    "template": "You are banned from this channel"
+  },
+  {
+    "code": "you_are_muted",
+    "template": "You are muted"
+  },
+  {
+    "code": "you_can_only_edit_your_own",
+    "template": "You can only edit your own messages"
+  },
+  {
+    "code": "you_do_not_manage_this_alliance",
+    "template": "You do not manage this alliance"
+  }
+]
