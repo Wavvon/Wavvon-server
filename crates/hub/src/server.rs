@@ -1431,6 +1431,7 @@ pub fn create_router_full(
                 .delete(routes::stickers::remove_pack_sticker),
         )
         .route("/stickers/limits", get(routes::stickers::limits))
+        .route("/stickers/hold", post(routes::stickers::hold_sticker))
         .route("/stickers/{sha256}", get(routes::stickers::serve_sticker))
         .route(
             "/channels/{channel_id}/stickers",

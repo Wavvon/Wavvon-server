@@ -408,6 +408,10 @@ pub const CAPABILITIES: &[&str] = &[
     // `sticker_id` on a message (stickers.md). Gated so a client offers the
     // picker only where `POST /channels/{id}/stickers` exists.
     "stickers",
+    // `POST /stickers/hold` has this hub hold another hub's sticker for a
+    // member's saved collection, so its image reads from here
+    // (Wavvon-clients#1092).
+    "stickers.hold",
     // Screen-share streams over WebRTC through the hub (screen-share-sfu.md):
     // after `screen_share_start`, the sharer sends `stream_publish_offer` and
     // a viewer `stream_view_offer`, answered with SDP. A client carries
