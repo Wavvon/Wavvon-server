@@ -839,16 +839,17 @@ const OUTBOX_PROOF: &str = "proof";
 const OUTBOX_CANCEL: &str = "cancel";
 const OUTBOX_DESIGNATION: &str = "designation";
 
-/// Owes each hub dropped from the home hubs the list that drops it, so that it
-/// forgets the identity's recovery even if it is down now.
-pub fn forward_designation(state: &Arc<AppState>, dropped: Vec<String>, list: &HomeHubList) {
-    if dropped.is_empty() {
+/// Owes each hub in `targets` the new home hub list: a hub it drops forgets
+/// the identity's recovery, a hub it names learns that it is a home hub. Either
+/// may be down now, so the list waits in the outbox until it answers.
+pub fn forward_designation(state: &Arc<AppState>, targets: Vec<String>, list: &HomeHubList) {
+    if targets.is_empty() {
         return;
     }
     let body = serde_json::to_string(list).unwrap_or_default();
     enqueue(
         state,
-        dropped,
+        targets,
         list.identity_id.clone(),
         OUTBOX_DESIGNATION,
         None,
@@ -1074,6 +1075,19 @@ async fn send_row(state: &Arc<AppState>, row: &OutboxRow) -> anyhow::Result<()> 
         },
         (OUTBOX_DESIGNATION, _) => match serde_json::from_str::<HomeHubList>(body) {
             Ok(list) => {
+                // The chain first: a hub that was down may hold an older one,
+                // and the list is checked against the controller it names.
+                if let Ok(records) =
+                    crate::identity_chain::load_records(&state.db, identity_id).await
+                {
+                    if let Err(e) = state
+                        .federation_client
+                        .post_identity_control(url, identity_id, &records)
+                        .await
+                    {
+                        tracing::debug!("recovery outbox: chain to {url}: {e}");
+                    }
+                }
                 state
                     .federation_client
                     .post_designation(url, identity_id, &list)

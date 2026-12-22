@@ -45,6 +45,21 @@ async fn create_dm_conversation() {
     let conv: ConversationResponse = resp.json();
     assert_eq!(conv.conv_type, "dm");
     assert_eq!(conv.members.len(), 2);
+
+    // The id is derived from the pair, so the other member, or another of
+    // their home hubs, arrives at the same conversation (#695).
+    let bob_token = common::authenticate(&server, &bob).await;
+    let from_bob: ConversationResponse = server
+        .post("/conversations")
+        .authorization_bearer(&bob_token)
+        .json(&json!({ "members": [alice.public_key_hex()] }))
+        .await
+        .json();
+    assert_eq!(from_bob.id, conv.id);
+    assert_eq!(
+        uuid::Uuid::parse_str(&conv.id).unwrap().get_version_num(),
+        5
+    );
 }
 
 #[tokio::test]

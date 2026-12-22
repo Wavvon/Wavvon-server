@@ -665,25 +665,101 @@ pub async fn get_device_keys(
     } else {
         crate::routes::dms::master_of(&state, &key).await
     };
+    // A remote peer this hub has only talked to has a stub `users` row too:
+    // that is not where its devices are. The local list answers for an
+    // identity this hub is a home hub of, or holds devices of (#704).
     if let Some(master) = &master {
-        if identity_is_known_here(&state.db, master).await? {
+        if holds_devices_of(&state.db, master).await? {
             let owner = is_owner_session(&state, &headers, master).await;
             return Ok(Json(local_list(&state, master, owner).await?));
         }
     }
-    let Some(hub) = q.hub else {
+    // Anyone else is looked up where they live: the caller's hint, else the
+    // hub a conversation recorded for them. A lookup another hub makes on its
+    // caller's behalf is answered from here only, so two hubs that each point
+    // at the other cannot send a request round in circles.
+    let forwarded = headers.contains_key(FORWARDED_LOOKUP);
+    let hint = match (&q.hub, forwarded) {
+        (Some(h), _) => Some(h.clone()),
+        (None, false) => member_hub_of(&state.db, &key, master.as_deref()).await?,
+        (None, true) => None,
+    };
+    let Some(hub) = hint else {
+        // A member of this hub with no device anywhere it knows: its own
+        // (empty) list, as before.
+        if let Some(master) = &master {
+            if identity_is_known_here(&state.db, master).await? {
+                return Ok(Json(local_list(&state, master, false).await?));
+            }
+        }
         return Err((
             StatusCode::NOT_FOUND,
             "This hub is not a home hub of that master; pass ?hub=".to_string(),
         ));
     };
+    // A signed-in member may name any hub: creating a conversation with that
+    // member hub already makes it one this hub knows.
+    let vouched = q.hub.is_some() && has_session(&state, &headers).await;
     remote_list(
         &state,
         master.as_deref().unwrap_or(&key),
         hub.trim_end_matches('/'),
+        vouched,
     )
     .await
     .map(Json)
+}
+
+/// Marks a device-key lookup one hub makes for another (see `get_device_keys`).
+const FORWARDED_LOOKUP: &str = "x-wavvon-forwarded-lookup";
+
+/// The hub a conversation on this hub recorded for `key` (or its master).
+async fn member_hub_of(
+    db: &sqlx::PgPool,
+    key: &str,
+    master: Option<&str>,
+) -> Result<Option<String>, (StatusCode, String)> {
+    sqlx::query_scalar(
+        "SELECT hub_url FROM conversation_members
+          WHERE public_key IN ($1, $2) AND hub_url IS NOT NULL AND hub_url <> ''
+          ORDER BY joined_at DESC LIMIT 1",
+    )
+    .bind(key)
+    .bind(master.unwrap_or(key))
+    .fetch_optional(db)
+    .await
+    .map_err(db_err)
+}
+
+async fn has_session(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(token) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM sessions
+                         WHERE token = $1 AND (expires_at IS NULL OR expires_at > $2))",
+    )
+    .bind(token)
+    .bind(unix_timestamp())
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(false)
+}
+
+/// Whether this hub is a home hub of `master` or holds a device record of it.
+async fn holds_devices_of(db: &sqlx::PgPool, master: &str) -> Result<bool, (StatusCode, String)> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM home_hub_designations WHERE identity_id = $1)
+             OR EXISTS (SELECT 1 FROM device_keys WHERE identity_id = $1)",
+    )
+    .bind(master)
+    .fetch_one(db)
+    .await
+    .map_err(db_err)
 }
 
 /// A hub the caller may point us at: one this hub already talks to, so the
@@ -703,14 +779,22 @@ async fn remote_list(
     state: &AppState,
     key: &str,
     hint: &str,
+    vouched: bool,
 ) -> Result<DeviceKeysResponse, (StatusCode, String)> {
     if let Some((at, cached)) = state.remote_device_keys.read().await.get(key) {
         if at.elapsed() < REMOTE_CACHE_TTL {
             return Ok(cached.clone());
         }
     }
+    // A hub this one federates with is trusted as an address. Any other one
+    // (a member's hint, or a hub a designation names) must be a public
+    // address, or a member could point this hub's requests at its own
+    // network: the same rule as an outgoing webhook.
     if !is_known_hub(state, hint).await? {
-        return Err(bad("hub is not a hub this one knows"));
+        if !vouched {
+            return Err(bad("hub is not a hub this one knows"));
+        }
+        crate::webhook_url::validate_webhook_url(hint, state.allow_private_webhooks).await?;
     }
     let master = key;
     let hubs = crate::routes::dms::fetch_remote_designation(state, hint, master)
@@ -720,6 +804,13 @@ async fn remote_list(
     let mut answers = Vec::new();
     for hub in hubs {
         let hub = hub.trim_end_matches('/');
+        if !is_known_hub(state, hub).await?
+            && crate::webhook_url::validate_webhook_url(hub, state.allow_private_webhooks)
+                .await
+                .is_err()
+        {
+            continue;
+        }
         if let Some(one) = fetch_device_keys(state, hub, master).await {
             answers.push(one);
         }
@@ -769,6 +860,7 @@ pub async fn fetch_device_keys(
     state
         .http_client
         .get(format!("{hub_url}/identity/{master}/device-keys"))
+        .header(FORWARDED_LOOKUP, "1")
         .timeout(Duration::from_secs(5))
         .send()
         .await

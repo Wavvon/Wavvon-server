@@ -903,6 +903,40 @@ mod two_hubs {
         .await;
     }
 
+    /// A home hub that missed the list (down when it was published) gets it
+    /// from one that took it, and the client publishing it again there
+    /// afterwards is not a conflict (Wavvon-clients#1053).
+    #[tokio::test]
+    async fn a_home_hub_list_reaches_the_hubs_it_names() {
+        let (a, b) = (start_hub().await, start_hub().await);
+        let owner = Owner::new();
+        join(&a, &owner).await;
+        join(&b, &owner).await;
+        let list = designation(&owner, &[&a.url, &b.url], 1);
+        let r = send(
+            "POST",
+            format!("{}/identity/{}/designation", a.url, owner.id),
+            &list,
+        )
+        .await;
+        assert!(r.status().is_success());
+
+        let url = format!("{}/identity/{}/designation", b.url, owner.id);
+        let mut held = None;
+        for _ in 0..50 {
+            let r = reqwest::get(&url).await.unwrap();
+            if r.status().is_success() {
+                held = Some(r.json::<Value>().await.unwrap());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        assert_eq!(held.expect("B never got the list")["sequence"], 1);
+
+        let r = send("POST", url, &list).await;
+        assert!(r.status().is_success(), "the same list again is delivered");
+    }
+
     #[tokio::test]
     async fn a_lock_travels_and_the_other_hub_refuses_the_cancel() {
         let p = pair(2).await;

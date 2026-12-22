@@ -350,6 +350,14 @@ pub async fn put_designation(
 
     let previous = crate::identity_recovery::load_designation(&state.db, &identity_id).await?;
 
+    // The same list again (the client publishing to every home hub while
+    // another one already handed it on) is delivered, not a conflict.
+    if previous
+        .as_ref()
+        .is_some_and(|p| p.sequence == body.sequence && p.signature == body.signature)
+    {
+        return Ok(StatusCode::OK);
+    }
     if let Some(seq) = previous.as_ref().map(|p| p.sequence as i64) {
         if (body.sequence as i64) <= seq {
             return Err((
@@ -386,7 +394,9 @@ pub async fn put_designation(
     .map_err(db_err)?;
 
     // A hub the new list drops forgets the identity's recovery; one it keeps
-    // owes the list to each hub dropped, which may be down right now.
+    // owes the list to each hub dropped and to every other hub it names, any
+    // of which may be down right now (Wavvon-clients#1053). A hub that has
+    // it already answers 409, which ends that delivery.
     let own = own_home_hub_url(&state, &identity_id).await?;
     let listed = |url: &str| {
         body.hubs
@@ -400,18 +410,25 @@ pub async fn put_designation(
         crate::identity_recovery::forget_recovery(&state.db, &identity_id).await?;
         return Ok(StatusCode::OK);
     }
-    let dropped: Vec<String> = previous
+    let mut owed: Vec<String> = previous
         .map(|p| p.hubs)
         .unwrap_or_default()
         .into_iter()
         .filter(|h| !listed(h) && h.trim_end_matches('/') != own)
         .collect();
-    crate::identity_recovery::forward_designation(&state, dropped, &body);
+    owed.extend(
+        body.hubs
+            .iter()
+            .filter(|h| h.trim_end_matches('/') != own)
+            .cloned(),
+    );
+    crate::identity_recovery::forward_designation(&state, owed, &body);
 
     let replicate = state.clone();
     let id = identity_id.clone();
     tokio::spawn(async move {
         crate::routes::recovery_totp::replicate_all(&replicate, &id).await;
+        crate::device_keys_worker::replicate_one(&replicate, &id).await;
     });
     Ok(StatusCode::OK)
 }
