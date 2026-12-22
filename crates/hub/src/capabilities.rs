@@ -89,6 +89,11 @@ pub const CAPABILITIES: &[&str] = &[
     // `forum_remote_write` and `voice_remote_join` policies, which a client
     // must not offer here.
     "alliance.roles",
+    // Stickers in a shared channel: `POST /alliances/{id}/channels/{ch}/stickers`
+    // makes the owning hub hold one, a relayed message carries its `sticker_id`,
+    // and `GET /alliances/{id}/stickers/{sha256}` serves the bytes through the
+    // reader's own hub (Wavvon-server#719). Both hubs need it.
+    "alliance.stickers",
     // A member seated through an invite bound to its key is seated approved,
     // past `require_approval` and the join application, and may set its app
     // profile and needs (`PUT /me/app/profile`, `GET /me/app`) without
