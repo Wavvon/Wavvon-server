@@ -164,6 +164,10 @@ pub const CAPABILITIES: &[&str] = &[
     // Adding and deleting custom emoji takes `emojis.manage`, no longer
     // `hub.appearance`; a role editor offers the permission only with this.
     "emojis.manage",
+    // A refusal carries its fixed code in `x-wavvon-error-code` and the
+    // values of its template in `x-wavvon-error-args` (refusal-codes.json),
+    // so a client translates it.
+    "errors.codes",
     // Hub events `member.joined` / `member.left` mean joining and leaving the
     // hub itself; the voice-channel pair is `voice.joined` / `voice.left`. On
     // an older hub `member.joined` still means a voice join, so an app must
