@@ -505,7 +505,7 @@ pub async fn post_alliance_channel_message(
                 a.via_alliance(&alliance_id);
             }
             if let Some(s) = m.sticker.as_mut() {
-                sticker_via_alliance(s, &alliance_id);
+                sticker_via_alliance(s, &alliance_id, &member);
             }
             (StatusCode::CREATED, Json(m))
         })
@@ -1217,10 +1217,20 @@ pub async fn upload_alliance_attachment(
 
 /// A sticker the owning hub holds, read through this hub
 /// (`get_alliance_sticker`) like an attachment, so a reader never contacts a
-/// hub they did not choose.
-fn sticker_via_alliance(s: &mut crate::routes::stickers::StickerRef, alliance_id: &str) {
+/// hub they did not choose. A sticker with no origin is the owning hub's
+/// own, so the owner is named as its origin: a reader who saves it must not
+/// take this hub for one that holds it.
+fn sticker_via_alliance(
+    s: &mut crate::routes::stickers::StickerRef,
+    alliance_id: &str,
+    owner: &MemberRow,
+) {
     if let Some(sha) = s.url.strip_prefix("/stickers/") {
         s.url = format!("/alliances/{alliance_id}/stickers/{sha}");
+    }
+    if s.origin_hub_url.is_none() {
+        s.origin_hub_url = Some(owner.hub_url.clone());
+        s.origin_hub_name = Some(owner.hub_name.clone());
     }
 }
 
@@ -1294,7 +1304,7 @@ pub async fn ensure_alliance_sticker(
         )
         .await
         .map_err(|e| relay_error(e, "Failed to ask peer for the sticker"))?;
-    sticker_via_alliance(&mut held, &alliance_id);
+    sticker_via_alliance(&mut held, &alliance_id, &member);
     Ok((StatusCode::CREATED, Json(held)))
 }
 
@@ -1710,7 +1720,7 @@ pub async fn get_alliance_channel_messages(
                 a.via_alliance(&alliance_id);
             }
             for s in messages.iter_mut().filter_map(|m| m.sticker.as_mut()) {
-                sticker_via_alliance(s, &alliance_id);
+                sticker_via_alliance(s, &alliance_id, &member);
             }
             Json(messages)
         })

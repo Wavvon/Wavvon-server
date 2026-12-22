@@ -1058,6 +1058,9 @@ async fn a_sticker_goes_to_an_allied_channel_and_reads_through_the_members_hub()
         .unwrap();
     let url = via_b[0]["sticker"]["url"].as_str().unwrap().to_string();
     assert_eq!(url, format!("/alliances/{}/stickers/{sha}", alliance.id));
+    // Hub A's own sticker names Hub A as its origin, so a reader who saves it
+    // does not take Hub B for a hub that holds it.
+    assert_eq!(via_b[0]["sticker"]["origin_hub_url"], hub_a_url.as_str());
     let served = client
         .get(format!("{hub_b_url}{url}"))
         .send()
