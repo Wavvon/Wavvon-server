@@ -1310,6 +1310,19 @@ async fn a_member_of_an_allied_hub_is_admitted_as_a_voice_visitor() {
         .unwrap();
     assert_eq!(info.status(), 200, "a visitor must be able to read /info");
 
+    // A browser client opens its socket with a ticket, not the token in the URL.
+    let ticket = client
+        .post(format!("{hub_a_url}/ws/ticket"))
+        .bearer_auth(&visitor_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ticket.status(),
+        200,
+        "a visitor must be able to take a socket ticket"
+    );
+
     for path in ["/users", "/channels", "/conversations", "/me"] {
         let resp = client
             .get(format!("{hub_a_url}{path}"))

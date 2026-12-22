@@ -129,13 +129,16 @@ const MINI_APP_ALLOWED_PATHS: &[&str] = &[];
 ///
 /// - `/info` — the capability list, which tells the client how to reach the
 ///   relay at all (`voice.webrtc`).
+/// - `/ws/ticket` — a one-time ticket for the socket, so the session token
+///   stays out of the socket URL. It stands for the same token, and the socket
+///   confines the visitor exactly as `?token=` does.
 ///
 /// A visitor's voice key needs no route: its device record travels inside
 /// `voice_join` and reaches the room's peers with the roster.
 ///
 /// `/ws` is not a path here: it authenticates through `validate_ws_token` and
 /// is confined separately, per-message.
-const ALLIANCE_VOICE_ALLOWED_PATHS: &[&str] = &["/info"];
+const ALLIANCE_VOICE_ALLOWED_PATHS: &[&str] = &["/info", "/ws/ticket"];
 
 /// Prefix-matched companion to the above. Kept separate from the exact list so
 /// a prefix can never be mistaken for one.
