@@ -184,6 +184,10 @@
     "template": "Already a member"
   },
   {
+    "code": "already_in_a_pack",
+    "template": "already_in_a_pack"
+  },
+  {
     "code": "already_reported",
     "template": "Already reported"
   },
@@ -226,6 +230,30 @@
   {
     "code": "at_most_proven_recovery_requests_may",
     "template": "At most {} proven recovery requests may be open"
+  },
+  {
+    "code": "attachment_already_linked",
+    "template": "attachment_already_linked"
+  },
+  {
+    "code": "attachment_expired",
+    "template": "attachment expired"
+  },
+  {
+    "code": "attachment_gone",
+    "template": "attachment_gone"
+  },
+  {
+    "code": "attachment_not_found",
+    "template": "attachment_not_found"
+  },
+  {
+    "code": "attachment_removed",
+    "template": "attachment removed"
+  },
+  {
+    "code": "attachment_unavailable",
+    "template": "attachment_unavailable"
   },
   {
     "code": "attachments_cannot_be_sent_to_another",
@@ -752,6 +780,10 @@
     "template": "'{}' does not match its contents ({})"
   },
   {
+    "code": "duplicate_attachment",
+    "template": "duplicate_attachment"
+  },
+  {
     "code": "duration_seconds_must_be_greater_than",
     "template": "duration_seconds must be greater than zero"
   },
@@ -876,6 +908,10 @@
     "template": "File not found"
   },
   {
+    "code": "file_too_large",
+    "template": "file too large"
+  },
+  {
     "code": "forbidden",
     "template": "forbidden"
   },
@@ -960,6 +996,10 @@
     "template": "image must be a base64 data: URL"
   },
   {
+    "code": "inline_attachments_are_gone_upload_through",
+    "template": "inline attachments are gone: upload through POST /channels/{id}/upload and send attachment_ids"
+  },
+  {
     "code": "invalid_authorization_format",
     "template": "Invalid Authorization format"
   },
@@ -1034,6 +1074,10 @@
   {
     "code": "invalid_or_expired_token",
     "template": "Invalid or expired token"
+  },
+  {
+    "code": "invalid_origin_hub_url",
+    "template": "invalid origin_hub_url"
   },
   {
     "code": "invalid_pow_proof_format_expected_nonce",
@@ -1512,6 +1556,10 @@
     "template": "Not found"
   },
   {
+    "code": "not_found_2",
+    "template": "Not Found"
+  },
+  {
     "code": "not_on_the_blocklist",
     "template": "Not on the blocklist"
   },
@@ -1592,12 +1640,40 @@
     "template": "order must hold header, who and button once each"
   },
   {
+    "code": "origin_file_too_large",
+    "template": "origin_file_too_large"
+  },
+  {
+    "code": "origin_hash_mismatch",
+    "template": "origin_hash_mismatch"
+  },
+  {
+    "code": "origin_not_canonical",
+    "template": "origin_not_canonical"
+  },
+  {
     "code": "origin_sent_invalid_image",
     "template": "origin_sent_invalid_image: {}"
   },
   {
     "code": "override_type_must_be_whitelist_or",
     "template": "override_type must be 'whitelist' or 'blacklist'"
+  },
+  {
+    "code": "pack_full",
+    "template": "pack_full"
+  },
+  {
+    "code": "pack_name_must_be_1_to",
+    "template": "pack name must be 1 to 64 characters"
+  },
+  {
+    "code": "pack_not_found",
+    "template": "Pack not found"
+  },
+  {
+    "code": "packs_full",
+    "template": "packs_full"
   },
   {
     "code": "pairing_token_too_short",
@@ -1718,6 +1794,10 @@
   {
     "code": "question_is_required",
     "template": "question is required"
+  },
+  {
+    "code": "rate_limit_exceeded",
+    "template": "Rate limit exceeded"
   },
   {
     "code": "rate_limited",
@@ -1892,12 +1972,40 @@
     "template": "status must be going, maybe, or not_going"
   },
   {
+    "code": "sticker_blocked",
+    "template": "sticker_blocked"
+  },
+  {
+    "code": "sticker_evicted",
+    "template": "sticker_evicted"
+  },
+  {
+    "code": "sticker_name_is_empty",
+    "template": "sticker name is empty"
+  },
+  {
     "code": "sticker_not_found",
     "template": "Sticker not found"
   },
   {
+    "code": "sticker_not_in_this_pack",
+    "template": "Sticker not in this pack"
+  },
+  {
+    "code": "sticker_removed",
+    "template": "sticker_removed"
+  },
+  {
     "code": "stickers_cannot_be_sent_to_alliance",
     "template": "stickers cannot be sent to alliance channels yet"
+  },
+  {
+    "code": "stickers_export_off",
+    "template": "stickers_export_off"
+  },
+  {
+    "code": "storage_full",
+    "template": "storage_full"
   },
   {
     "code": "subscription_requires_an_explicit_channels_list",
@@ -2116,6 +2224,10 @@
     "template": "This hub does not hold the authenticator secret of that factor"
   },
   {
+    "code": "this_hub_does_not_publish_its",
+    "template": "This hub does not publish its ban list"
+  },
+  {
     "code": "this_hub_has_no_member_linked",
     "template": "This hub has no member linked to that identity"
   },
@@ -2236,6 +2348,10 @@
     "template": "Too many open connections for this identity"
   },
   {
+    "code": "too_many_packs",
+    "template": "too_many_packs"
+  },
+  {
     "code": "too_many_passkeys_registered_here",
     "template": "Too many passkeys registered here"
   },
@@ -2246,6 +2362,10 @@
   {
     "code": "too_many_push_subscriptions",
     "template": "too many push subscriptions"
+  },
+  {
+    "code": "too_many_unsent_uploads",
+    "template": "too_many_unsent_uploads"
   },
   {
     "code": "too_many_wrong_codes_for_this",

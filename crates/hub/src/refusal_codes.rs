@@ -151,7 +151,7 @@ mod tests {
     /// The refusal texts written in the source, as templates with `{}` holes.
     fn source_templates() -> HashSet<String> {
         let stat = Regex::new(
-            r#"StatusCode::([A-Z_]+)\s*,\s*"((?:[^"\\]|\\.)*)"\s*\.(?:to_string|to_owned|into)\(\)"#,
+            r#"StatusCode::([A-Z_]+)\s*,\s*"((?:[^"\\]|\\.)*)"\s*(?:\.(?:to_string|to_owned|into)\(\)|,?\s*\))"#,
         )
         .unwrap();
         let fmt =
@@ -167,7 +167,9 @@ mod tests {
                 .replace("\\\\", "\\")
         };
         let mut out = HashSet::new();
-        let mut stack = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        // The hub's own source, and the rate limiter it shares with the farm.
+        let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut stack = vec![crate_dir.join("src"), crate_dir.join("../rate-limit/src")];
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();

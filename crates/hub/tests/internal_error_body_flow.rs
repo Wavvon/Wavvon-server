@@ -38,7 +38,9 @@ async fn a_refusal_carries_its_code_and_values() {
             .authorization_bearer(&token)
             .json(&serde_json::json!({ "name": "città" }))
     };
-    create().await.assert_status(axum::http::StatusCode::CREATED);
+    create()
+        .await
+        .assert_status(axum::http::StatusCode::CREATED);
     let resp = create().await;
     resp.assert_status(axum::http::StatusCode::CONFLICT);
     assert_eq!(resp.text(), "Channel 'città' already exists");
