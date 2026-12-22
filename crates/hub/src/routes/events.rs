@@ -17,8 +17,10 @@ use crate::state::AppState;
 // Request / response types
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct CreateEventRequest {
+    /// The anchor channel. Taken from the path on an alliance route.
+    #[serde(default)]
     pub channel_id: String,
     pub title: String,
     #[serde(default)]
@@ -86,7 +88,7 @@ where
     serde::Deserialize::deserialize(deserializer).map(Some)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct RsvpRequest {
     pub status: String,
     /// Slot claim (events.md §2). Only meaningful when `status == "going"`;
@@ -95,7 +97,7 @@ pub struct RsvpRequest {
     pub slot_id: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct CreateSlotRequest {
     pub name: String,
     #[serde(default)]
@@ -112,7 +114,7 @@ pub struct UpdateSlotRequest {
     pub capacity: Option<Option<i64>>,
 }
 
-#[derive(Serialize, Clone, sqlx::FromRow)]
+#[derive(Serialize, Deserialize, Clone, sqlx::FromRow)]
 pub struct EventResponse {
     pub id: String,
     pub channel_id: String,
@@ -133,7 +135,7 @@ pub struct EventResponse {
     pub propagate_to_children: bool,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct EventWithRsvps {
     #[serde(flatten)]
     pub event: EventResponse,
@@ -141,11 +143,11 @@ pub struct EventWithRsvps {
     pub slots: Vec<SlotResponse>,
     /// The caller's own RSVP status, absent when they have none. Without it a
     /// client could not show "you are going" after a reload.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub my_rsvp: Option<String>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct SlotResponse {
     pub id: String,
     pub name: String,
@@ -155,7 +157,7 @@ pub struct SlotResponse {
     pub claimants: Vec<String>,
 }
 
-#[derive(Serialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct RsvpCounts {
     pub going: i64,
     pub maybe: i64,
@@ -348,13 +350,34 @@ async fn post_event_card(
     // Format starts_at as a simple UTC string for the card content.
     // We avoid pulling in chrono — a direct conversion is fine for display.
     let dt = format_unix_utc(event.starts_at);
-    let content = format!("**{}** — {}", event.title, dt);
     let targets =
         propagation_targets(&state.db, &event.channel_id, event.propagate_to_children).await?;
+    let (sender, label) = card_sender(state, event).await?;
+    let content = format!("{label}**{}** — {}", event.title, dt);
     for channel_id in targets {
-        post_card_message(state, &channel_id, &event.creator_pubkey, content.clone()).await?;
+        post_card_message(state, &channel_id, &sender, content.clone()).await?;
     }
     Ok(())
+}
+
+/// Who an event's cards are posted as: its creator, or for an event an
+/// allied hub created for its member (who has no users row here) that hub,
+/// as an alliance message is, with the member's name at the head of the card.
+async fn card_sender(
+    state: &AppState,
+    event: &EventResponse,
+) -> Result<(String, String), (StatusCode, String)> {
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT relayed_by, relayed_label FROM hub_events WHERE id = $1")
+            .bind(&event.id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let (relayed_by, label) = row.unwrap_or_default();
+    Ok((
+        relayed_by.unwrap_or_else(|| event.creator_pubkey.clone()),
+        label.unwrap_or_default(),
+    ))
 }
 
 /// Reminder card (events.md §3): posted by the reminder worker when
@@ -366,14 +389,15 @@ pub(crate) async fn post_event_reminder_card(
     event: &EventResponse,
     reminder_minutes: i64,
 ) -> Result<(), (StatusCode, String)> {
-    let content = format!(
-        "**{}** — starts in {} minutes",
-        event.title, reminder_minutes
-    );
     let targets =
         propagation_targets(&state.db, &event.channel_id, event.propagate_to_children).await?;
+    let (sender, label) = card_sender(state, event).await?;
+    let content = format!(
+        "{label}**{}** — starts in {} minutes",
+        event.title, reminder_minutes
+    );
     for channel_id in targets {
-        post_card_message(state, &channel_id, &event.creator_pubkey, content.clone()).await?;
+        post_card_message(state, &channel_id, &sender, content.clone()).await?;
     }
     Ok(())
 }
@@ -538,6 +562,20 @@ pub async fn create_event(
         hub_perms.require(permissions::EVENTS_CREATE)?;
     }
 
+    let event = insert_event(&state, req, &user.public_key, None).await?;
+    Ok((StatusCode::CREATED, Json(event)))
+}
+
+/// Stores an event by `creator` (whose permission the caller checked) and
+/// posts its card. `relayed_by` is the allied hub that created it for its
+/// member, with the name it gave them: the cards go out under that hub,
+/// headed by that name.
+pub(crate) async fn insert_event(
+    state: &AppState,
+    req: CreateEventRequest,
+    creator: &str,
+    relayed_by: Option<(&str, Option<&str>)>,
+) -> Result<EventResponse, (StatusCode, String)> {
     if req.title.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "title is required".to_string()));
     }
@@ -553,12 +591,12 @@ pub async fn create_event(
     let description = req.description.unwrap_or_default();
 
     sqlx::query(
-        "INSERT INTO hub_events (id, channel_id, creator_pubkey, title, description, starts_at, ends_at, location, created_at, reminder_minutes, hub_wide, propagate_to_children)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        "INSERT INTO hub_events (id, channel_id, creator_pubkey, title, description, starts_at, ends_at, location, created_at, reminder_minutes, hub_wide, propagate_to_children, relayed_by, relayed_label)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
     )
     .bind(&id)
     .bind(&req.channel_id)
-    .bind(&user.public_key)
+    .bind(creator)
     .bind(&req.title)
     .bind(&description)
     .bind(req.starts_at)
@@ -568,6 +606,8 @@ pub async fn create_event(
     .bind(req.reminder_minutes)
     .bind(req.hub_wide)
     .bind(req.propagate_to_children)
+    .bind(relayed_by.map(|(hub, _)| hub))
+    .bind(relayed_by.and_then(|(_, label)| label))
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -591,7 +631,7 @@ pub async fn create_event(
     let event = EventResponse {
         id,
         channel_id: req.channel_id,
-        creator_pubkey: user.public_key,
+        creator_pubkey: creator.to_string(),
         title: req.title,
         description,
         starts_at: req.starts_at,
@@ -604,9 +644,8 @@ pub async fn create_event(
         propagate_to_children: req.propagate_to_children,
     };
 
-    post_event_card(&state, &event).await?;
-
-    Ok((StatusCode::CREATED, Json(event)))
+    post_event_card(state, &event).await?;
+    Ok(event)
 }
 
 /// GET /events
@@ -617,25 +656,57 @@ pub async fn list_events(
 ) -> Result<Json<Vec<EventWithRsvps>>, (StatusCode, String)> {
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
     let upcoming = params.upcoming.unwrap_or(false);
+    if let Some(cid) = &params.channel_id {
+        // Every event in a channel's tab is one its announcement card is
+        // posted into, so reading the channel is the whole gate -- the
+        // anchor may be a parent the caller cannot see.
+        permissions::channel_permissions(&state.db, &user.public_key, cid)
+            .await?
+            .require(permissions::MESSAGES_READ)?;
+        return channel_events(&state, cid, &user.public_key, upcoming, limit, true)
+            .await
+            .map(Json);
+    }
+    events_page(&state, &user.public_key, upcoming, limit, None, true)
+        .await
+        .map(Json)
+}
+
+/// The events of one channel's Events tab as `viewer` sees them, their own
+/// RSVP marked; the caller checked that `viewer` may read the channel. An
+/// alliance's view leaves out `hub_wide` events, which are this hub's own.
+pub(crate) async fn channel_events(
+    state: &AppState,
+    cid: &str,
+    viewer: &str,
+    upcoming: bool,
+    limit: i64,
+    with_hub_wide: bool,
+) -> Result<Vec<EventWithRsvps>, (StatusCode, String)> {
+    // The ancestors whose propagating events reach `cid`; the channel itself
+    // is matched on its own, propagating or not.
+    let mut chain = permissions::ancestor_chain(&state.db, cid).await?;
+    chain.pop();
+    events_page(
+        state,
+        viewer,
+        upcoming,
+        limit,
+        Some((cid.to_string(), chain)),
+        with_hub_wide,
+    )
+    .await
+}
+
+async fn events_page(
+    state: &AppState,
+    viewer: &str,
+    upcoming: bool,
+    limit: i64,
+    channel_filter: Option<(String, Vec<String>)>,
+    with_hub_wide: bool,
+) -> Result<Vec<EventWithRsvps>, (StatusCode, String)> {
     let now = crate::auth::handlers::unix_timestamp();
-
-    // The ancestors whose propagating events reach `channel_id`; the channel
-    // itself is matched on its own, propagating or not.
-    let channel_filter = match &params.channel_id {
-        Some(cid) => {
-            // Every event in a channel's tab is one its announcement card is
-            // posted into, so reading the channel is the whole gate -- the
-            // anchor may be a parent the caller cannot see.
-            permissions::channel_permissions(&state.db, &user.public_key, cid)
-                .await?
-                .require(permissions::MESSAGES_READ)?;
-            let mut chain = permissions::ancestor_chain(&state.db, cid).await?;
-            chain.pop();
-            Some((cid.clone(), chain))
-        }
-        None => None,
-    };
-
     let mut qb = sqlx::QueryBuilder::new(
         "SELECT id, channel_id, creator_pubkey, title, description, starts_at, ends_at, location, created_at, reminder_minutes, reminder_sent_at, hub_wide, propagate_to_children
          FROM hub_events WHERE TRUE",
@@ -644,11 +715,15 @@ pub async fn list_events(
         qb.push(" AND starts_at >= ").push_bind(now);
     }
     if let Some((cid, ancestors)) = &channel_filter {
-        qb.push(" AND (hub_wide OR channel_id = ")
-            .push_bind(cid.clone())
-            .push(" OR (propagate_to_children AND channel_id = ANY(")
-            .push_bind(ancestors.clone())
-            .push(")))");
+        qb.push(if with_hub_wide {
+            " AND (hub_wide OR channel_id = "
+        } else {
+            " AND (channel_id = "
+        })
+        .push_bind(cid.clone())
+        .push(" OR (propagate_to_children AND channel_id = ANY(")
+        .push_bind(ancestors.clone())
+        .push(")))");
     }
     qb.push(" ORDER BY starts_at ASC LIMIT ").push_bind(limit);
     let rows: Vec<EventResponse> = qb
@@ -657,18 +732,17 @@ pub async fn list_events(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    // Read-gating (§3.5): drop any event whose channel the caller lacks
-    // effective MESSAGES_READ on, so title/description/location/channel_id
-    // for hidden channels never reach the client (matches `channels.rs`
-    // list_channels' batch-filter approach). events.md §5: a `hub_wide`
-    // event skips this filter entirely -- every member sees it regardless
-    // of anchor-channel access.
-    let readable = permissions::channels_with_permission(
-        &state.db,
-        &user.public_key,
-        permissions::MESSAGES_READ,
-    )
-    .await?;
+    // Read-gating (§3.5): with no channel named, drop any event whose channel
+    // the caller lacks effective MESSAGES_READ on, so title/description/
+    // location/channel_id for hidden channels never reach the client (matches
+    // `channels.rs` list_channels' batch-filter approach). events.md §5: a
+    // `hub_wide` event skips this filter entirely -- every member sees it
+    // regardless of anchor-channel access.
+    let readable = if channel_filter.is_none() {
+        permissions::channels_with_permission(&state.db, viewer, permissions::MESSAGES_READ).await?
+    } else {
+        Default::default()
+    };
 
     let mut result = Vec::with_capacity(rows.len());
     for event in rows {
@@ -677,7 +751,7 @@ pub async fn list_events(
         }
         let rsvp_counts = load_rsvp_counts(&state.db, &event.id).await?;
         let slots = load_slots(&state.db, &event.id).await?;
-        let my_rsvp = load_my_rsvp(&state.db, &event.id, &user.public_key).await?;
+        let my_rsvp = load_my_rsvp(&state.db, &event.id, viewer).await?;
         result.push(EventWithRsvps {
             event,
             rsvp_counts,
@@ -685,7 +759,7 @@ pub async fn list_events(
             my_rsvp,
         });
     }
-    Ok(Json(result))
+    Ok(result)
 }
 
 /// GET /events/:id
@@ -942,7 +1016,38 @@ pub async fn rsvp_event(
     }
 
     require_visible_event(&state, &user.public_key, &event_id).await?;
+    record_rsvp(&state, &event_id, &user.public_key, req).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
 
+/// The channel an event is anchored on, or 404.
+pub(crate) async fn event_channel(
+    state: &AppState,
+    event_id: &str,
+) -> Result<String, (StatusCode, String)> {
+    sqlx::query_scalar("SELECT channel_id FROM hub_events WHERE id = $1")
+        .bind(event_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
+        .ok_or((StatusCode::NOT_FOUND, "Event not found".to_string()))
+}
+
+/// Records `voter`'s RSVP (replacing an earlier one), claiming a slot when
+/// going. The caller checked the status and that `voter` may see the event.
+pub(crate) async fn record_rsvp(
+    state: &AppState,
+    event_id: &str,
+    voter: &str,
+    req: RsvpRequest,
+) -> Result<(), (StatusCode, String)> {
+    if !matches!(req.status.as_str(), "going" | "maybe" | "not_going") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "status must be going, maybe, or not_going".to_string(),
+        ));
+    }
+    let event_id = event_id.to_string();
     // events.md §2: a slot claim only exists alongside status == "going".
     // Any other status (or an RSVP with no slot_id) clears the claim.
     let slot_id = if req.status == "going" {
@@ -987,7 +1092,7 @@ pub async fn rsvp_event(
                  WHERE slot_id = $1 AND status = 'going' AND user_pubkey <> $2",
             )
             .bind(slot_id)
-            .bind(&user.public_key)
+            .bind(voter)
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -1008,7 +1113,7 @@ pub async fn rsvp_event(
          ON CONFLICT(event_id, user_pubkey) DO UPDATE SET status = excluded.status, slot_id = excluded.slot_id",
     )
     .bind(&event_id)
-    .bind(&user.public_key)
+    .bind(voter)
     .bind(&req.status)
     .bind(&slot_id)
     .execute(&mut *tx)
@@ -1019,7 +1124,7 @@ pub async fn rsvp_event(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 /// GET /events/:id/rsvps

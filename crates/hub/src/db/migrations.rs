@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 59;
+pub const SCHEMA_VERSION: i32 = 60;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1370,6 +1370,30 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             )
             .execute(&mut *conn)
             .await?;
+        }
+        60 => {
+            // A member of an allied hub votes in a shared channel's poll,
+            // creates an event there and answers one, and has no users row
+            // here, as a forum author from there has none. Such an event's
+            // cards go out under the hub that relayed it (`relayed_by`), headed
+            // by the member's name as that hub gave it (`relayed_label`).
+            // Whoever may post in a shared channel may also make an event
+            // there, as a member at home may by default.
+            for sql in [
+                "ALTER TABLE poll_votes DROP CONSTRAINT IF EXISTS poll_votes_user_pubkey_fkey",
+                "ALTER TABLE hub_events DROP CONSTRAINT IF EXISTS hub_events_creator_pubkey_fkey",
+                "ALTER TABLE event_rsvps DROP CONSTRAINT IF EXISTS event_rsvps_user_pubkey_fkey",
+                "ALTER TABLE hub_events ADD COLUMN IF NOT EXISTS relayed_by TEXT",
+                "ALTER TABLE hub_events ADD COLUMN IF NOT EXISTS relayed_label TEXT",
+                "INSERT INTO channel_alliance_overwrites
+                     (channel_id, alliance_id, role_id, permission, allow, created_at)
+                 SELECT channel_id, alliance_id, role_id, 'events.create', TRUE, created_at
+                 FROM channel_alliance_overwrites
+                 WHERE permission = 'messages.send' AND allow
+                 ON CONFLICT DO NOTHING",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
         }
         _ => unreachable!("no schema step {version}"),
     }

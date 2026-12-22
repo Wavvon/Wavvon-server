@@ -341,6 +341,157 @@ impl FederationClient {
             .context("Invalid forum post create response")
     }
 
+    /// The events of an allied hub's shared channel, as the vouched member sees them.
+    pub async fn list_events(
+        &self,
+        base_url: &str,
+        token: &str,
+        vouch: &Vouch<'_>,
+        channel_id: &str,
+        query: &crate::routes::alliances::AllianceEventsQuery,
+    ) -> Result<Vec<crate::routes::events::EventWithRsvps>> {
+        let alliance_id = vouch.alliance_id;
+        let resp = vouch
+            .apply(self.http.get(format!(
+                "{base_url}/alliances/{alliance_id}/channels/{channel_id}/events"
+            )))
+            .bearer_auth(token)
+            .query(query)
+            .send()
+            .await
+            .context("Failed to fetch events from peer")?;
+        accepted(resp)
+            .await?
+            .json()
+            .await
+            .context("Invalid event list response")
+    }
+
+    /// Proxied event create, with the member as its author.
+    pub async fn create_event(
+        &self,
+        base_url: &str,
+        token: &str,
+        vouch: &Vouch<'_>,
+        channel_id: &str,
+        body: &crate::routes::alliances::FederatedCreateEvent,
+    ) -> Result<crate::routes::events::EventResponse> {
+        let resp = vouch
+            .apply(self.http.post(format!(
+                "{base_url}/federation/events/channels/{channel_id}"
+            )))
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await
+            .context("Failed to create event on peer")?;
+        accepted(resp)
+            .await?
+            .json()
+            .await
+            .context("Invalid event create response")
+    }
+
+    /// Proxied RSVP, with the member as the one answering.
+    pub async fn rsvp_event(
+        &self,
+        base_url: &str,
+        token: &str,
+        vouch: &Vouch<'_>,
+        event_id: &str,
+        body: &crate::routes::alliances::FederatedRsvp,
+    ) -> Result<()> {
+        let resp = vouch
+            .apply(
+                self.http
+                    .post(format!("{base_url}/federation/events/{event_id}/rsvp")),
+            )
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await
+            .context("Failed to relay RSVP to peer")?;
+        accepted(resp).await.map(|_| ())
+    }
+
+    /// The polls of an allied hub's shared channel, as the vouched member sees them.
+    pub async fn list_polls(
+        &self,
+        base_url: &str,
+        token: &str,
+        vouch: &Vouch<'_>,
+        channel_id: &str,
+        page: &crate::routes::paging::PageQuery,
+    ) -> Result<Vec<crate::routes::polls::PollListItem>> {
+        let alliance_id = vouch.alliance_id;
+        let mut query: Vec<(&str, String)> = vec![("limit", page.limit().to_string())];
+        if let Some(c) = page.cursor() {
+            query.push(("cursor", c.to_string()));
+        }
+        let resp = vouch
+            .apply(self.http.get(format!(
+                "{base_url}/alliances/{alliance_id}/channels/{channel_id}/polls"
+            )))
+            .bearer_auth(token)
+            .query(&query)
+            .send()
+            .await
+            .context("Failed to fetch polls from peer")?;
+        accepted(resp)
+            .await?
+            .json()
+            .await
+            .context("Invalid poll list response")
+    }
+
+    /// Proxied poll create, with the member as its author.
+    pub async fn create_poll(
+        &self,
+        base_url: &str,
+        token: &str,
+        vouch: &Vouch<'_>,
+        channel_id: &str,
+        body: &crate::routes::alliances::FederatedCreatePoll,
+    ) -> Result<crate::routes::polls::PollResponse> {
+        let resp = vouch
+            .apply(
+                self.http
+                    .post(format!("{base_url}/federation/polls/channels/{channel_id}")),
+            )
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await
+            .context("Failed to create poll on peer")?;
+        accepted(resp)
+            .await?
+            .json()
+            .await
+            .context("Invalid poll create response")
+    }
+
+    /// Proxied vote, with the member as the voter.
+    pub async fn vote_poll(
+        &self,
+        base_url: &str,
+        token: &str,
+        vouch: &Vouch<'_>,
+        poll_id: &str,
+        body: &crate::routes::alliances::FederatedVote,
+    ) -> Result<()> {
+        let resp = vouch
+            .apply(
+                self.http
+                    .post(format!("{base_url}/federation/polls/{poll_id}/vote")),
+            )
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await
+            .context("Failed to relay vote to peer")?;
+        accepted(resp).await.map(|_| ())
+    }
+
     /// Proxied create-reply, sibling of [`Self::create_forum_post`].
     #[allow(clippy::too_many_arguments)]
     pub async fn create_forum_reply(

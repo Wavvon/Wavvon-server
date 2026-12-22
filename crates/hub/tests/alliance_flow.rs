@@ -3425,3 +3425,325 @@ async fn pushed_invite_names_are_optional_and_bounded() {
     assert!(rows[0]["member_hub_names"].is_null());
     assert!(rows[0]["shared_channel_count"].is_null());
 }
+
+/// Every chat is the same (Wavvon-server#711): a member of an allied hub
+/// creates a poll in a shared channel and votes in it through their own hub,
+/// and the owning hub keeps both under that member, not under the relaying hub.
+#[tokio::test]
+async fn a_poll_in_a_shared_channel_is_created_and_voted_from_an_allied_hub() {
+    let (hub_a_url, _hub_a_state, _ga) = start_hub("hub-a").await;
+    let (hub_b_url, _hub_b_state, _gb) = start_hub("hub-b").await;
+    let client = reqwest::Client::new();
+
+    let user_a = Identity::generate();
+    let user_b = Identity::generate();
+    let (alliance_id, _voice, token_b, _visitor_pk) =
+        alliance_with_shared_voice_channel(&hub_a_url, &hub_b_url, &user_a, &user_b).await;
+    let token_a = authenticate_user(&hub_a_url, &user_a).await;
+    let base = format!("alleati-{alliance_id}");
+
+    let text = create_channel(&client, &hub_a_url, &token_a, json!({ "name": "piazza" })).await;
+    let resp = client
+        .post(format!("{hub_a_url}/alliances/{alliance_id}/channels"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "channel_id": text.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let polls_b = format!(
+        "{hub_b_url}/alliances/{alliance_id}/channels/{}/polls",
+        text.id
+    );
+    let poll_body = json!({
+        "question": "Sabato o domenica?",
+        "options": [{ "id": "sab", "text": "Sabato" }, { "id": "dom", "text": "Domenica" }],
+    });
+    let create = || {
+        client
+            .post(&polls_b)
+            .bearer_auth(&token_b)
+            .json(&poll_body)
+            .send()
+    };
+
+    // Sending is the channel's to grant: once it is withheld from the
+    // alliance's base role, the owning hub refuses and hub B passes it on.
+    assert_eq!(
+        set_channel_grant(
+            &client,
+            &hub_a_url,
+            &token_a,
+            &text.id,
+            &base,
+            &[],
+            &["messages.send"]
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(create().await.unwrap().status(), 403);
+    assert_eq!(
+        set_channel_grant(
+            &client,
+            &hub_a_url,
+            &token_a,
+            &text.id,
+            &base,
+            &["messages.read", "messages.send"],
+            &[]
+        )
+        .await
+        .status(),
+        200
+    );
+    let resp = create().await.unwrap();
+    assert_eq!(resp.status(), 201);
+    let poll: serde_json::Value = resp.json().await.unwrap();
+    let poll_id = poll["id"].as_str().unwrap().to_string();
+    let b_key = poll["creator_pubkey"].as_str().unwrap().to_string();
+    assert_ne!(b_key, user_a.public_key_hex());
+
+    // Its card names the person, as a relayed message does.
+    let cards: serde_json::Value = client
+        .get(format!("{hub_a_url}/channels/{}/messages", text.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        cards.as_array().unwrap().iter().any(|m| m["content"]
+            .as_str()
+            .is_some_and(|c| c.starts_with('[') && c.ends_with("] **Poll:** Sabato o domenica?"))),
+        "no named card in {cards}"
+    );
+
+    // The owner votes at home, the ally through hub B.
+    let resp = client
+        .post(format!("{hub_a_url}/polls/{poll_id}/vote"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "option_ids": ["sab"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    let resp = client
+        .post(format!("{polls_b}/{poll_id}/vote"))
+        .bearer_auth(&token_b)
+        .json(&json!({ "option_ids": ["dom"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+
+    let mine = |list: serde_json::Value| -> (i64, Vec<String>) {
+        let p = &list[0];
+        let voted = p["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["voted"].as_bool().unwrap())
+            .map(|o| o["id"].as_str().unwrap().to_string())
+            .collect();
+        (p["total_votes"].as_i64().unwrap(), voted)
+    };
+    let from_b: serde_json::Value = client
+        .get(&polls_b)
+        .bearer_auth(&token_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mine(from_b), (2, vec!["dom".to_string()]));
+    let from_a: serde_json::Value = client
+        .get(format!("{hub_a_url}/channels/{}/polls", text.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mine(from_a.clone()), (2, vec!["sab".to_string()]));
+    assert_eq!(from_a[0]["created_by"], b_key.as_str());
+
+    // The federation route answers allied hubs only: a member calling it
+    // directly cannot vote under someone else's name.
+    let forged = client
+        .post(format!("{hub_a_url}/federation/polls/{poll_id}/vote"))
+        .bearer_auth(&token_b)
+        .json(&json!({ "voter_pubkey": user_a.public_key_hex(), "option_ids": ["dom"] }))
+        .send()
+        .await
+        .unwrap();
+    assert!(forged.status().is_client_error());
+}
+
+/// Two allied hubs organise a common event in the channel they share
+/// (Wavvon-server#711): a member of the allied hub creates it and answers it
+/// through their own hub; the owning hub keeps both under that member, and the
+/// event stays in the channel even if asked to be hub-wide.
+#[tokio::test]
+async fn an_event_in_a_shared_channel_is_created_and_answered_from_an_allied_hub() {
+    let (hub_a_url, _hub_a_state, _ga) = start_hub("hub-a").await;
+    let (hub_b_url, _hub_b_state, _gb) = start_hub("hub-b").await;
+    let client = reqwest::Client::new();
+
+    let user_a = Identity::generate();
+    let user_b = Identity::generate();
+    let (alliance_id, _voice, token_b, _visitor_pk) =
+        alliance_with_shared_voice_channel(&hub_a_url, &hub_b_url, &user_a, &user_b).await;
+    let token_a = authenticate_user(&hub_a_url, &user_a).await;
+    let base = format!("alleati-{alliance_id}");
+
+    let text = create_channel(&client, &hub_a_url, &token_a, json!({ "name": "raduno" })).await;
+    let resp = client
+        .post(format!("{hub_a_url}/alliances/{alliance_id}/channels"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "channel_id": text.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let events_b = format!(
+        "{hub_b_url}/alliances/{alliance_id}/channels/{}/events",
+        text.id
+    );
+    let body = json!({
+        "title": "Torneo comune",
+        "starts_at": 4_000_000_000i64,
+        "hub_wide": true,
+    });
+    let create = || {
+        client
+            .post(&events_b)
+            .bearer_auth(&token_b)
+            .json(&body)
+            .send()
+    };
+
+    // A share lets the allies make events, as a member at home may.
+    let resp = create().await.unwrap();
+    assert_eq!(resp.status(), 201);
+    let event: serde_json::Value = resp.json().await.unwrap();
+
+    // Its card names the person, as a relayed message does.
+    let cards: serde_json::Value = client
+        .get(format!("{hub_a_url}/channels/{}/messages", text.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        cards.as_array().unwrap().iter().any(|m| m["content"]
+            .as_str()
+            .is_some_and(|c| c.starts_with('[')
+                && c.contains(" via ")
+                && c.contains("**Torneo comune**"))),
+        "no named card in {cards}"
+    );
+
+    // And withholding it is the channel's to do.
+    assert_eq!(
+        set_channel_grant(
+            &client,
+            &hub_a_url,
+            &token_a,
+            &text.id,
+            &base,
+            &["messages.read"],
+            &["events.create"]
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(create().await.unwrap().status(), 403);
+    let event_id = event["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        event["hub_wide"], false,
+        "an alliance event is never hub-wide"
+    );
+    assert_eq!(event["channel_id"], text.id.as_str());
+    let b_key = event["creator_pubkey"].as_str().unwrap().to_string();
+    assert_ne!(b_key, user_a.public_key_hex());
+
+    let resp = client
+        .post(format!("{hub_a_url}/events/{event_id}/rsvp"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "status": "maybe" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    let resp = client
+        .post(format!("{events_b}/{event_id}/rsvp"))
+        .bearer_auth(&token_b)
+        .json(&json!({ "status": "going" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+
+    let from_b: serde_json::Value = client
+        .get(&events_b)
+        .bearer_auth(&token_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(from_b.as_array().unwrap().len(), 1);
+    assert_eq!(from_b[0]["my_rsvp"], "going");
+    assert_eq!(from_b[0]["rsvp_counts"]["going"], 1);
+    assert_eq!(from_b[0]["rsvp_counts"]["maybe"], 1);
+
+    let from_a: serde_json::Value = client
+        .get(format!("{hub_a_url}/events?channel_id={}", text.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(from_a[0]["my_rsvp"], "maybe");
+    assert_eq!(from_a[0]["creator_pubkey"], b_key.as_str());
+
+    // A hub-wide event of the owning hub anchored on the shared channel posts
+    // its card there, so the alliance sees it like any event of the channel.
+    let resp = client
+        .post(format!("{hub_a_url}/events"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "channel_id": text.id, "title": "Solo nostro", "starts_at": 4_000_000_100i64, "hub_wide": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let from_b: serde_json::Value = client
+        .get(&events_b)
+        .bearer_auth(&token_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        from_b.as_array().unwrap().len(),
+        2,
+        "anchored here, so the channel shows it"
+    );
+}

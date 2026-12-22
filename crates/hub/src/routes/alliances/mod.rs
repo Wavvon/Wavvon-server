@@ -1,9 +1,11 @@
 mod channels;
 mod crud;
+mod events;
 mod managers;
 mod membership;
 mod models;
 mod people;
+mod polls;
 mod roles;
 mod voice;
 
@@ -19,6 +21,10 @@ pub use channels::{
     unreact_alliance_forum_reply, unshare_channel,
 };
 pub use crud::{create_alliance, get_alliance, leave_alliance, list_alliances};
+pub use events::{
+    create_alliance_event, federated_create_event, federated_rsvp_event, list_alliance_events,
+    rsvp_alliance_event, AllianceEventsQuery, FederatedCreateEvent, FederatedRsvp,
+};
 pub use managers::{
     grant_alliance_manager, list_alliance_managers, require_alliance_manager,
     revoke_alliance_manager,
@@ -29,6 +35,10 @@ pub use membership::{
     receive_alliance_member_left, receive_federation_alliance_invite,
 };
 pub use people::{get_alliance_people, set_people_visibility};
+pub use polls::{
+    create_alliance_poll, federated_create_poll, federated_vote_poll, list_alliance_polls,
+    vote_alliance_poll, FederatedCreatePoll, FederatedVote,
+};
 pub use roles::{
     add_role_holder, create_alliance_role, delete_alliance_role, list_alliance_roles,
     list_role_holders, receive_alliance_roles, remove_role_holder, serve_alliance_roles,

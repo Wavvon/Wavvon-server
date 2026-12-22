@@ -859,6 +859,38 @@ pub fn create_router_full(
             delete(routes::alliances::unreact_alliance_forum_reply),
         )
         .route(
+            "/alliances/{alliance_id}/channels/{channel_id}/polls",
+            get(routes::alliances::list_alliance_polls).post(routes::alliances::create_alliance_poll),
+        )
+        .route(
+            "/alliances/{alliance_id}/channels/{channel_id}/polls/{poll_id}/vote",
+            post(routes::alliances::vote_alliance_poll),
+        )
+        .route(
+            "/alliances/{alliance_id}/channels/{channel_id}/events",
+            get(routes::alliances::list_alliance_events).post(routes::alliances::create_alliance_event),
+        )
+        .route(
+            "/alliances/{alliance_id}/channels/{channel_id}/events/{event_id}/rsvp",
+            post(routes::alliances::rsvp_alliance_event),
+        )
+        .route(
+            "/federation/events/channels/{channel_id}",
+            post(routes::alliances::federated_create_event),
+        )
+        .route(
+            "/federation/events/{event_id}/rsvp",
+            post(routes::alliances::federated_rsvp_event),
+        )
+        .route(
+            "/federation/polls/channels/{channel_id}",
+            post(routes::alliances::federated_create_poll),
+        )
+        .route(
+            "/federation/polls/{poll_id}/vote",
+            post(routes::alliances::federated_vote_poll),
+        )
+        .route(
             "/federation/forum/channels/{channel_id}/posts",
             post(routes::posts::federated_create_post),
         )

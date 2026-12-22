@@ -17,13 +17,13 @@ use crate::state::AppState;
 // Request / response types
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct PollOption {
     pub id: String,
     pub text: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct CreatePollRequest {
     pub question: String,
     pub options: Vec<PollOption>,
@@ -33,12 +33,12 @@ pub struct CreatePollRequest {
     pub max_choices: Option<i64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct VoteRequest {
     pub option_ids: Vec<String>,
 }
 
-#[derive(Serialize, Clone, sqlx::FromRow)]
+#[derive(Serialize, Deserialize, Clone, sqlx::FromRow)]
 pub struct PollResponse {
     pub id: String,
     pub channel_id: String,
@@ -64,7 +64,7 @@ pub struct PollWithTotals {
 /// Poll option shape used by the channel poll listing, matching the web
 /// client's `Poll`/`PollOption` types (`clients/apps/web/src/types.ts`)
 /// byte-for-byte so `getPolls()` can cast the response directly.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct PollOptionOut {
     pub id: String,
     pub text: String,
@@ -76,7 +76,7 @@ pub struct PollOptionOut {
 /// `PollWithTotals` (used by `GET /polls/:poll_id`), this flattens vote
 /// totals and the caller's own vote directly into each option, matching
 /// the client's `Poll` interface exactly.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct PollListItem {
     pub id: String,
     pub channel_id: String,
@@ -116,16 +116,17 @@ async fn load_poll_totals(
 }
 
 /// Insert a card message for the poll into the channel and broadcast via WS.
-/// The creator's users row is guaranteed to exist (they just authenticated).
+/// `sender` has a users row here (a member, or the relaying peer hub).
 async fn post_poll_card(
     state: &AppState,
     channel_id: &str,
+    sender: &str,
+    label: Option<&str>,
     poll: &PollResponse,
 ) -> Result<(), (StatusCode, String)> {
-    let content = format!("**Poll:** {}", poll.question);
+    let content = format!("{}**Poll:** {}", label.unwrap_or(""), poll.question);
     let msg_id = Uuid::new_v4().to_string();
     let now = crate::auth::handlers::unix_timestamp_ms();
-    let sender = &poll.creator_pubkey;
 
     sqlx::query(
         "INSERT INTO messages (id, channel_id, sender, content, created_at) VALUES ($1, $2, $3, $4, $5)",
@@ -190,9 +191,33 @@ pub async fn create_poll(
     // permission applies, so a read-only channel stays read-only.
     let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
     perms.require(permissions::MESSAGES_SEND)?;
+    let poll = insert_poll(
+        &state,
+        &channel_id,
+        &user.public_key,
+        &user.public_key,
+        None,
+        req,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(poll)))
+}
 
+/// Stores a poll by `creator` (whose permission the caller checked) and posts
+/// its card into the channel as `card_sender`. Shared by a member's own
+/// request and one an allied hub relays for its member: that member has no
+/// users row here, so the card goes out under the relaying hub, headed by the
+/// member's name as that hub gave it (`card_label`), as an alliance message is.
+pub(crate) async fn insert_poll(
+    state: &AppState,
+    channel_id: &str,
+    creator: &str,
+    card_sender: &str,
+    card_label: Option<&str>,
+    req: CreatePollRequest,
+) -> Result<PollResponse, (StatusCode, String)> {
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM channels WHERE id = $1")
-        .bind(&channel_id)
+        .bind(channel_id)
         .fetch_optional(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -231,8 +256,8 @@ pub async fn create_poll(
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(&id)
-    .bind(&channel_id)
-    .bind(&user.public_key)
+    .bind(channel_id)
+    .bind(creator)
     .bind(&req.question)
     .bind(&options_json)
     .bind(req.ends_at)
@@ -244,8 +269,8 @@ pub async fn create_poll(
 
     let poll = PollResponse {
         id,
-        channel_id: channel_id.clone(),
-        creator_pubkey: user.public_key,
+        channel_id: channel_id.to_string(),
+        creator_pubkey: creator.to_string(),
         question: req.question,
         options: options_json,
         ends_at: req.ends_at,
@@ -253,9 +278,8 @@ pub async fn create_poll(
         created_at: now,
     };
 
-    post_poll_card(&state, &channel_id, &poll).await?;
-
-    Ok((StatusCode::CREATED, Json(poll)))
+    post_poll_card(state, channel_id, card_sender, card_label, &poll).await?;
+    Ok(poll)
 }
 
 /// GET /channels/:channel_id/polls
@@ -281,7 +305,19 @@ pub async fn list_polls(
 
     let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
     perms.require(permissions::MESSAGES_READ)?;
+    polls_page(&state, &channel_id, &user.public_key, &page)
+        .await
+        .map(Json)
+}
 
+/// A page of the channel's polls as `viewer` sees them (their own vote
+/// marked). The caller checked that `viewer` may read the channel.
+pub(crate) async fn polls_page(
+    state: &AppState,
+    channel_id: &str,
+    viewer: &str,
+    page: &PageQuery,
+) -> Result<Vec<PollListItem>, (StatusCode, String)> {
     let polls: Vec<PollResponse> = sqlx::query_as(
         "SELECT id, channel_id, creator_pubkey, question, options, ends_at, max_choices, created_at
          FROM polls WHERE channel_id = $1
@@ -290,7 +326,7 @@ pub async fn list_polls(
          ORDER BY created_at DESC, id DESC
          LIMIT $3",
     )
-    .bind(&channel_id)
+    .bind(channel_id)
     .bind(page.cursor())
     .bind(page.limit())
     .fetch_all(&state.db)
@@ -305,7 +341,7 @@ pub async fn list_polls(
             "SELECT option_ids FROM poll_votes WHERE poll_id = $1 AND user_pubkey = $2",
         )
         .bind(&poll.id)
-        .bind(&user.public_key)
+        .bind(viewer)
         .fetch_optional(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -338,7 +374,7 @@ pub async fn list_polls(
         });
     }
 
-    Ok(Json(out))
+    Ok(out)
 }
 
 /// GET /polls/:poll_id
@@ -408,9 +444,41 @@ pub async fn vote_poll(
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
+    let (channel_id, _, _) = poll.ok_or((StatusCode::NOT_FOUND, "Poll not found".to_string()))?;
+    require_poll_readable(&state, &user.public_key, &channel_id).await?;
+    record_vote(&state, &poll_id, &user.public_key, req).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The channel a poll is in, or 404.
+pub(crate) async fn poll_channel(
+    state: &AppState,
+    poll_id: &str,
+) -> Result<String, (StatusCode, String)> {
+    sqlx::query_scalar("SELECT channel_id FROM polls WHERE id = $1")
+        .bind(poll_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
+        .ok_or((StatusCode::NOT_FOUND, "Poll not found".to_string()))
+}
+
+/// Records `voter`'s choice (replacing an earlier one) and broadcasts the new
+/// totals. The caller checked that `voter` may read the poll's channel.
+pub(crate) async fn record_vote(
+    state: &AppState,
+    poll_id: &str,
+    voter: &str,
+    req: VoteRequest,
+) -> Result<(), (StatusCode, String)> {
+    let poll: Option<(String, i64, Option<i64>)> =
+        sqlx::query_as("SELECT channel_id, max_choices, ends_at FROM polls WHERE id = $1")
+            .bind(poll_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     let (channel_id, max_choices, ends_at) =
         poll.ok_or((StatusCode::NOT_FOUND, "Poll not found".to_string()))?;
-    require_poll_readable(&state, &user.public_key, &channel_id).await?;
 
     // Closed poll check.
     if let Some(end) = ends_at {
@@ -444,26 +512,26 @@ pub async fn vote_poll(
          VALUES ($1, $2, $3)
          ON CONFLICT(poll_id, user_pubkey) DO UPDATE SET option_ids = excluded.option_ids",
     )
-    .bind(&poll_id)
-    .bind(&user.public_key)
+    .bind(poll_id)
+    .bind(voter)
     .bind(&option_ids_json)
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     // Broadcast updated totals over WS.
-    let totals = load_poll_totals(&state.db, &poll_id).await?;
+    let totals = load_poll_totals(&state.db, poll_id).await?;
     {
         let ws_msg = WsServerMessage::PollVoteUpdated {
             channel_id: channel_id.clone(),
-            poll_id: poll_id.clone(),
+            poll_id: poll_id.to_string(),
             totals: totals.clone(),
         };
         let json: Arc<str> = Arc::from(serde_json::to_string(&ws_msg).unwrap().as_str());
         let _ = state.chat_tx.send((ChatEvent::Poll { channel_id }, json));
     }
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 /// DELETE /polls/:poll_id

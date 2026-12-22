@@ -1596,7 +1596,7 @@ pub async fn delete_tag(
 /// it names none) plus the roles it vouches for, from this channel's overwrites.
 /// Not shared with the caller at all is a 403, so an ally cannot tell "you are
 /// not allied here" from "this channel does not exist".
-async fn federated_visitor_permissions(
+pub(crate) async fn federated_visitor_permissions(
     state: &AppState,
     peer: &PeerHub,
     headers: &HeaderMap,
@@ -1634,7 +1634,7 @@ async fn federated_visitor_permissions(
 /// Enforce the per-origin-hub federated forum write limiter. Mirrors the
 /// `badge_offer` limiter in `federation/handlers.rs` (fixed window, same
 /// eviction policy) — see `RateLimiters::forum_federated_write`.
-fn check_forum_federated_rate_limit(
+pub(crate) fn check_forum_federated_rate_limit(
     state: &AppState,
     origin_hub_pubkey: &str,
 ) -> Result<(), (StatusCode, String)> {
@@ -1666,7 +1666,7 @@ fn check_forum_federated_rate_limit(
 
 /// A peer speaks for its own members. A post, reply or reaction filed here
 /// under one of *ours* would read as theirs, with nothing to tell it apart.
-async fn refuse_local_author(
+pub(crate) async fn refuse_local_author(
     state: &AppState,
     author_pubkey: &str,
 ) -> Result<(), (StatusCode, String)> {
