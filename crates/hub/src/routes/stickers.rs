@@ -584,7 +584,7 @@ pub async fn federation_sticker(
 
 // ── POST /channels/{id}/stickers: make this hub hold a sticker ──────────
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct EnsureRequest {
     pub sha256: String,
     pub origin_hub_url: String,
@@ -616,6 +616,17 @@ pub async fn ensure_sticker(
     Json(req): Json<EnsureRequest>,
 ) -> Result<(StatusCode, Json<StickerRef>), ApiErr> {
     let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    ensure_sticker_with(&state, &user.public_key, &perms, req).await
+}
+
+/// [`ensure_sticker`] for a caller whose effective permissions in the channel
+/// are `perms`: a member's own, or a visitor's through an alliance share.
+pub async fn ensure_sticker_with(
+    state: &Arc<AppState>,
+    caller: &str,
+    perms: &permissions::UserPermissions,
+    req: EnsureRequest,
+) -> Result<(StatusCode, Json<StickerRef>), ApiErr> {
     perms.require(permissions::MESSAGES_SEND)?;
     if !valid_sha256(&req.sha256) {
         return Err(err(StatusCode::BAD_REQUEST, "invalid sha256"));
@@ -654,7 +665,7 @@ pub async fn ensure_sticker(
     }
 
     let origin = normalize_origin(&req.origin_hub_url)?;
-    crate::routes::preview::check_fetch_rate(&state, &user.public_key)?;
+    crate::routes::preview::check_fetch_rate(state, caller)?;
     let max = read_settings(db).await.stickers_max_file_bytes as usize;
     let unavailable = |m: &str| err(StatusCode::BAD_GATEWAY, m);
 
@@ -670,14 +681,14 @@ pub async fn ensure_sticker(
         return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "origin_file_too_large"));
     }
 
-    let origin_name = fetch_hub_name(&state, &origin).await;
+    let origin_name = fetch_hub_name(state, &origin).await;
     let name = req.name.as_deref().unwrap_or("sticker");
     let (row, created) = ingest(
-        &state,
+        state,
         bytes,
         Target {
             name,
-            uploader: &user.public_key,
+            uploader: caller,
             pack_id: None,
             origin: Some(Origin {
                 url: origin,

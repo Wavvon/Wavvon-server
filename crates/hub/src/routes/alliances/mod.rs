@@ -14,10 +14,10 @@ pub(crate) use channels::alliances_sharing;
 // Re-export all public items so server.rs paths remain unchanged.
 pub use channels::{
     delete_alliance_forum_post, delete_alliance_forum_reply, delete_alliance_message,
-    get_alliance_channel_messages, get_alliance_forum_post, get_alliance_forum_posts,
-    get_alliance_upload, list_shared_channels, post_alliance_channel_message,
-    post_alliance_forum_post, post_alliance_forum_reply, react_alliance_forum,
-    react_alliance_forum_reply, share_channel, unreact_alliance_forum,
+    ensure_alliance_sticker, get_alliance_channel_messages, get_alliance_forum_post,
+    get_alliance_forum_posts, get_alliance_sticker, get_alliance_upload, list_shared_channels,
+    post_alliance_channel_message, post_alliance_forum_post, post_alliance_forum_reply,
+    react_alliance_forum, react_alliance_forum_reply, share_channel, unreact_alliance_forum,
     unreact_alliance_forum_reply, unshare_channel, upload_alliance_attachment,
 };
 pub use crud::{create_alliance, get_alliance, leave_alliance, list_alliances};

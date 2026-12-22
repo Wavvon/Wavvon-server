@@ -1996,10 +1996,6 @@
     "template": "sticker_removed"
   },
   {
-    "code": "stickers_cannot_be_sent_to_alliance",
-    "template": "stickers cannot be sent to alliance channels yet"
-  },
-  {
     "code": "stickers_export_off",
     "template": "stickers_export_off"
   },

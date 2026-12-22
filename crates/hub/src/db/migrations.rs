@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 60;
+pub const SCHEMA_VERSION: i32 = 61;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1394,6 +1394,22 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             ] {
                 sqlx::query(sql).execute(&mut *conn).await?;
             }
+        }
+        61 => {
+            // A member of an allied hub sends a sticker from their own hub's
+            // packs, which is external to the hub owning the channel: whoever
+            // may post in a shared channel may also do that, as @everyone may
+            // at home (Wavvon-server#719).
+            sqlx::query(
+                "INSERT INTO channel_alliance_overwrites
+                     (channel_id, alliance_id, role_id, permission, allow, created_at)
+                 SELECT channel_id, alliance_id, role_id, 'stickers.external', TRUE, created_at
+                 FROM channel_alliance_overwrites
+                 WHERE permission = 'messages.send' AND allow
+                 ON CONFLICT DO NOTHING",
+            )
+            .execute(&mut *conn)
+            .await?;
         }
         _ => unreachable!("no schema step {version}"),
     }

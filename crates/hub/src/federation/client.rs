@@ -157,6 +157,7 @@ impl FederationClient {
     /// Posts into a channel the peer shares into `alliance_id`. Goes through the
     /// alliance route, never `/channels/{id}/messages`: this hub is not a member
     /// of the peer, so the peer authorises the call by the alliance share.
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_message(
         &self,
         base_url: &str,
@@ -165,14 +166,19 @@ impl FederationClient {
         channel_id: &str,
         content: &str,
         attachment_ids: &[String],
+        sticker_id: Option<&str>,
     ) -> Result<MessageResponse> {
         let alliance_id = vouch.alliance_id;
+        let mut body = serde_json::json!({ "content": content, "attachment_ids": attachment_ids });
+        if let Some(id) = sticker_id {
+            body["sticker_id"] = serde_json::json!(id);
+        }
         let resp = vouch
             .apply(self.http.post(format!(
                 "{base_url}/alliances/{alliance_id}/channels/{channel_id}/messages"
             )))
             .bearer_auth(token)
-            .json(&serde_json::json!({ "content": content, "attachment_ids": attachment_ids }))
+            .json(&body)
             .send()
             .await
             .context("Failed to send message to peer")?;
@@ -222,6 +228,33 @@ impl FederationClient {
             .json()
             .await
             .context("Invalid upload response")
+    }
+
+    /// Asks the hub that owns the channel to hold a sticker, so a message there
+    /// can carry it. It fetches the bytes from the origin itself.
+    pub async fn ensure_sticker(
+        &self,
+        base_url: &str,
+        token: &str,
+        vouch: &Vouch<'_>,
+        channel_id: &str,
+        req: &crate::routes::stickers::EnsureRequest,
+    ) -> Result<crate::routes::stickers::StickerRef> {
+        let alliance_id = vouch.alliance_id;
+        let resp = vouch
+            .apply(self.http.post(format!(
+                "{base_url}/alliances/{alliance_id}/channels/{channel_id}/stickers"
+            )))
+            .bearer_auth(token)
+            .json(req)
+            .send()
+            .await
+            .context("Failed to ask peer for the sticker")?;
+        accepted(resp)
+            .await?
+            .json()
+            .await
+            .context("Invalid sticker response")
     }
 
     pub async fn get_messages(
