@@ -619,6 +619,22 @@ pub async fn ensure_sticker(
     ensure_sticker_with(&state, &user.public_key, &perms, req).await
 }
 
+/// POST /stickers/hold -- has this hub hold another hub's sticker for a
+/// member who saved it to their collection. A client reads a saved sticker's
+/// image from the active hub unless its user joined the origin, so it never
+/// contacts a hub its user did not choose; without a copy here that image is
+/// missing (Wavvon-clients#1092). The same fetch and rules as a channel send,
+/// on the member's hub-wide permissions. Nothing pins the copy, so it ages out
+/// like any orphan, and the client asks again when the image is missing.
+pub async fn hold_sticker(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Json(req): Json<EnsureRequest>,
+) -> Result<(StatusCode, Json<StickerRef>), ApiErr> {
+    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
+    ensure_sticker_with(&state, &user.public_key, &perms, req).await
+}
+
 /// [`ensure_sticker`] for a caller whose effective permissions in the channel
 /// are `perms`: a member's own, or a visitor's through an alliance share.
 pub async fn ensure_sticker_with(
