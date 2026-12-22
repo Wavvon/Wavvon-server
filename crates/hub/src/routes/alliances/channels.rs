@@ -35,7 +35,7 @@ use super::models::{EffectiveChannelRow, LocalMessageRow, MemberRow};
 /// The member of `alliance_id` that owns `channel_id`, with a token for it.
 /// Walks the other members asking each for its shared channels; a cached
 /// token that is refused is dropped and that member asked once more.
-async fn owning_member(
+pub(super) async fn owning_member(
     state: &AppState,
     alliance_id: &str,
     channel_id: &str,
@@ -1231,7 +1231,7 @@ pub async fn get_alliance_upload(
 /// names the member, and `me` on reactions has to be theirs: their proxied
 /// reactions are recorded under their key, never under the peer hub's.
 /// Permissions are settled before this, against the peer and its vouch.
-async fn reader_of(
+pub(super) async fn reader_of(
     state: &AppState,
     user: AuthUser,
     headers: &HeaderMap,
@@ -1246,7 +1246,7 @@ async fn reader_of(
     }
 }
 
-async fn shared_channel_read_permissions(
+pub(super) async fn shared_channel_read_permissions(
     state: &AppState,
     public_key: &str,
     channel_id: &str,
@@ -1295,7 +1295,7 @@ async fn shared_channel_permissions(
 /// A relayed call that failed: the owning hub's own refusal is passed on to the
 /// person who asked (a permission it withheld is theirs to see), anything else
 /// is a bad gateway.
-fn relay_error(e: anyhow::Error, what: &str) -> (StatusCode, String) {
+pub(super) fn relay_error(e: anyhow::Error, what: &str) -> (StatusCode, String) {
     if let Some(r) = e.downcast_ref::<crate::federation::client::PeerRefused>() {
         if let Some(status) = StatusCode::from_u16(r.status)
             .ok()

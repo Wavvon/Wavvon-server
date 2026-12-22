@@ -4,6 +4,7 @@ mod managers;
 mod membership;
 mod models;
 mod people;
+mod polls;
 mod roles;
 mod voice;
 
@@ -29,6 +30,10 @@ pub use membership::{
     receive_alliance_member_left, receive_federation_alliance_invite,
 };
 pub use people::{get_alliance_people, set_people_visibility};
+pub use polls::{
+    create_alliance_poll, federated_create_poll, federated_vote_poll, list_alliance_polls,
+    vote_alliance_poll, FederatedCreatePoll, FederatedVote,
+};
 pub use roles::{
     add_role_holder, create_alliance_role, delete_alliance_role, list_alliance_roles,
     list_role_holders, receive_alliance_roles, remove_role_holder, serve_alliance_roles,

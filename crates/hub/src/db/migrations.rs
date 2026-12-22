@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 59;
+pub const SCHEMA_VERSION: i32 = 60;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1367,6 +1367,15 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             // the owner reaches it even when no hub_url is configured.
             sqlx::query(
                 "ALTER TABLE crest_remote ADD COLUMN IF NOT EXISTS is_self BOOLEAN NOT NULL DEFAULT FALSE",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        60 => {
+            // A member of an allied hub votes in a shared channel's poll and
+            // has no users row here, as a forum author from there has none.
+            sqlx::query(
+                "ALTER TABLE poll_votes DROP CONSTRAINT IF EXISTS poll_votes_user_pubkey_fkey",
             )
             .execute(&mut *conn)
             .await?;

@@ -69,6 +69,10 @@ pub const CAPABILITIES: &[&str] = &[
     // client does not offer a delegation an older hub, where all ten endpoints
     // want the hub-wide permission, would answer 403 to.
     "alliance.permissions",
+    // Polls in a shared channel: `GET/POST /alliances/{id}/channels/{ch}/polls`
+    // and `POST .../polls/{poll}/vote`, relayed to the owning hub for a member
+    // of an allied one (Wavvon-server#711).
+    "alliance.polls",
     // Alliance roles: `GET/POST /alliances/{id}/roles` is one shared list, a
     // visitor's powers on a shared channel come from the base role "Alleati"
     // plus the roles its home hub vouches for, and a channel's permissions
