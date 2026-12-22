@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 58;
+pub const SCHEMA_VERSION: i32 = 59;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1361,6 +1361,15 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             sqlx::query("CREATE INDEX IF NOT EXISTS recovery_outbox_next ON recovery_outbox (next_at)")
                 .execute(&mut *conn)
                 .await?;
+        }
+        59 => {
+            // Marks the cached crest that is this hub's own, so a change by
+            // the owner reaches it even when no hub_url is configured.
+            sqlx::query(
+                "ALTER TABLE crest_remote ADD COLUMN IF NOT EXISTS is_self BOOLEAN NOT NULL DEFAULT FALSE",
+            )
+            .execute(&mut *conn)
+            .await?;
         }
         _ => unreachable!("no schema step {version}"),
     }

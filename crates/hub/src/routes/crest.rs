@@ -475,7 +475,18 @@ pub async fn put_crest(
         },
     )
     .await?;
-    Ok(Json(load_own(&state).await?))
+    let own = load_own(&state).await?;
+    // Members wearing this hub's crest read it from the cache: refresh every
+    // copy that is this hub's own now, not at the next stale pass.
+    let own_urls: Vec<String> =
+        sqlx::query_scalar("SELECT hub_url FROM crest_remote WHERE is_self")
+            .fetch_all(&state.db)
+            .await
+            .map_err(db_err)?;
+    for url in own_urls {
+        let _ = cache_crest(&state, &url, own.clone(), true).await;
+    }
+    Ok(Json(own))
 }
 
 // ---------------------------------------------------------------------------
@@ -632,7 +643,7 @@ enum Answer {
 /// The member's level at `url`, refreshing that hub's crest in the cache.
 /// This hub's own crest is answered locally.
 async fn ask(state: &AppState, url: &str, pubkey: &str) -> Answer {
-    if url == normalize_url(&load_hub_url(state).await) {
+    if is_self(state, url).await {
         let crest = match load_own(state).await {
             Ok(c) => c,
             Err(_) => return Answer::Unreachable,
@@ -662,6 +673,35 @@ async fn ask(state: &AppState, url: &str, pubkey: &str) -> Answer {
             }
         }
         _ => Answer::Unreachable,
+    }
+}
+
+/// Whether `url` is this hub: its configured `hub_url`, an address already
+/// recognised, or one whose `/info` answers with this hub's key. The last
+/// covers a hub with no `hub_url` setting, which would otherwise read its own
+/// crest from a cache that the owner's changes never reach.
+async fn is_self(state: &AppState, url: &str) -> bool {
+    if url == normalize_url(&load_hub_url(state).await) {
+        return true;
+    }
+    let known: Option<bool> =
+        sqlx::query_scalar("SELECT is_self FROM crest_remote WHERE hub_url = $1")
+            .bind(url)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+    if known == Some(true) {
+        return true;
+    }
+    let own = state.hub_identity.public_key_hex();
+    match get_capped(state, &format!("{url}/info"), 64 * 1024).await {
+        Some((status, body)) if status.is_success() => {
+            serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .is_some_and(|v| v["public_key"].as_str() == Some(own.as_str()))
+        }
+        _ => false,
     }
 }
 
@@ -725,12 +765,14 @@ async fn cache_crest(state: &AppState, url: &str, mut crest: Crest, local: bool)
     }
     let def = serde_json::to_value(&crest).map_err(|_| ())?;
     sqlx::query(
-        "INSERT INTO crest_remote (hub_url, def, fetched_at) VALUES ($1, $2, $3)
-         ON CONFLICT (hub_url) DO UPDATE SET def = excluded.def, fetched_at = excluded.fetched_at",
+        "INSERT INTO crest_remote (hub_url, def, fetched_at, is_self) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (hub_url) DO UPDATE SET def = excluded.def, fetched_at = excluded.fetched_at,
+                                             is_self = excluded.is_self",
     )
     .bind(url)
     .bind(def)
     .bind(unix_timestamp())
+    .bind(local)
     .execute(&state.db)
     .await
     .map_err(|_| ())?;

@@ -228,6 +228,21 @@ async fn a_worn_crest_shows_with_the_member_as_policy_allows() {
         .json();
     assert_eq!(profile["crest"]["text"], "ORB9");
 
+    // The owner changes the look: a member already wearing it sees the new
+    // one at once, not after the next stale pass.
+    server
+        .put("/admin/crest")
+        .authorization_bearer(&owner)
+        .json(&json!({ "enabled": true, "levels": [editor(0, "NEW1")] }))
+        .await
+        .assert_status_ok();
+    let users: serde_json::Value = server
+        .get("/users")
+        .authorization_bearer(&owner)
+        .await
+        .json();
+    assert_eq!(crest_of(users)["text"], "NEW1");
+
     for policy in [
         json!({ "policy": "none" }),
         json!({ "policy": "all", "blocklist": [HUB_URL] }),
