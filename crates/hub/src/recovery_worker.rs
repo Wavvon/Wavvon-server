@@ -30,8 +30,16 @@ pub fn spawn(state: Arc<AppState>) {
             if !ANNOUNCING.swap(true, Ordering::SeqCst) {
                 let state = state.clone();
                 tokio::spawn(async move {
+                    // Cleared on drop, so a pass that panics does not stop
+                    // every later one.
+                    struct Done;
+                    impl Drop for Done {
+                        fn drop(&mut self) {
+                            ANNOUNCING.store(false, Ordering::SeqCst);
+                        }
+                    }
+                    let _done = Done;
                     announce_pending(&state).await;
-                    ANNOUNCING.store(false, Ordering::SeqCst);
                 });
             }
         }
