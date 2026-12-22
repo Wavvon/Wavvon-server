@@ -144,13 +144,16 @@ const ALLIANCE_VOICE_ALLOWED_PATHS: &[&str] = &["/info", "/ws/ticket"];
 /// a prefix can never be mistaken for one.
 fn alliance_voice_prefix_allowed(path: &str) -> bool {
     // Moderation in the one room a visitor was admitted to, when the channel
-    // grants it to their roles. The handlers check the grant and the room.
+    // grants it to their roles, and the room's raised hands and stage, which
+    // every participant sees. The handlers check the grant and the room.
     let seg: Vec<&str> = path.trim_matches('/').split('/').collect();
     matches!(
         seg.as_slice(),
         ["channels", _, "voice-kick", _]
             | ["channels", _, "voice-mutes"]
             | ["channels", _, "voice-mutes", _]
+            | ["channels", _, "raise-hands"]
+            | ["channels", _, "voice-pins"]
     )
 }
 
