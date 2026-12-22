@@ -786,8 +786,15 @@ async fn remote_list(
             return Ok(cached.clone());
         }
     }
-    if !vouched && !is_known_hub(state, hint).await? {
-        return Err(bad("hub is not a hub this one knows"));
+    // A hub this one federates with is trusted as an address. Any other one
+    // (a member's hint, or a hub a designation names) must be a public
+    // address, or a member could point this hub's requests at its own
+    // network: the same rule as an outgoing webhook.
+    if !is_known_hub(state, hint).await? {
+        if !vouched {
+            return Err(bad("hub is not a hub this one knows"));
+        }
+        crate::webhook_url::validate_webhook_url(hint, state.allow_private_webhooks).await?;
     }
     let master = key;
     let hubs = crate::routes::dms::fetch_remote_designation(state, hint, master)
@@ -797,6 +804,13 @@ async fn remote_list(
     let mut answers = Vec::new();
     for hub in hubs {
         let hub = hub.trim_end_matches('/');
+        if !is_known_hub(state, hub).await?
+            && crate::webhook_url::validate_webhook_url(hub, state.allow_private_webhooks)
+                .await
+                .is_err()
+        {
+            continue;
+        }
         if let Some(one) = fetch_device_keys(state, hub, master).await {
             answers.push(one);
         }

@@ -872,3 +872,34 @@ async fn a_remote_identitys_devices_are_read_from_its_home_hubs() {
     let cached: DeviceKeysResponse = client.get(&url).send().await.unwrap().json().await.unwrap();
     assert_eq!(cached.devices.len(), 1);
 }
+
+/// A member's session lets a lookup follow a hint to a hub this one does not
+/// federate with, but never to a private or loopback address: the hint is the
+/// member's choice, and the request is this hub's.
+#[tokio::test]
+async fn a_members_hint_cannot_point_the_hub_at_its_own_network() {
+    let server = common::setup().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    tokio::spawn(async move {
+        while let Ok((_s, _)) = listener.accept().await {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let member = Identity::generate();
+    let token = common::authenticate(&server, &member).await;
+    let someone = Identity::generate();
+    server
+        .get(&format!(
+            "/identity/{}/device-keys?hub={target}",
+            someone.public_key_hex()
+        ))
+        .authorization_bearer(&token)
+        .await
+        .assert_status(StatusCode::BAD_REQUEST);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
