@@ -823,6 +823,22 @@ pub fn create_router_full(
             post(routes::alliances::vote_alliance_poll),
         )
         .route(
+            "/alliances/{alliance_id}/channels/{channel_id}/events",
+            get(routes::alliances::list_alliance_events).post(routes::alliances::create_alliance_event),
+        )
+        .route(
+            "/alliances/{alliance_id}/channels/{channel_id}/events/{event_id}/rsvp",
+            post(routes::alliances::rsvp_alliance_event),
+        )
+        .route(
+            "/federation/events/channels/{channel_id}",
+            post(routes::alliances::federated_create_event),
+        )
+        .route(
+            "/federation/events/{event_id}/rsvp",
+            post(routes::alliances::federated_rsvp_event),
+        )
+        .route(
             "/federation/polls/channels/{channel_id}",
             post(routes::alliances::federated_create_poll),
         )

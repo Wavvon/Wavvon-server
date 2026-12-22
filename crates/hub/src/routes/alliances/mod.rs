@@ -1,5 +1,6 @@
 mod channels;
 mod crud;
+mod events;
 mod managers;
 mod membership;
 mod models;
@@ -20,6 +21,10 @@ pub use channels::{
     unreact_alliance_forum_reply, unshare_channel,
 };
 pub use crud::{create_alliance, get_alliance, leave_alliance, list_alliances};
+pub use events::{
+    create_alliance_event, federated_create_event, federated_rsvp_event, list_alliance_events,
+    rsvp_alliance_event, AllianceEventsQuery, FederatedCreateEvent, FederatedRsvp,
+};
 pub use managers::{
     grant_alliance_manager, list_alliance_managers, require_alliance_manager,
     revoke_alliance_manager,

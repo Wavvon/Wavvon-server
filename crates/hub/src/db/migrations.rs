@@ -1372,13 +1372,18 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             .await?;
         }
         60 => {
-            // A member of an allied hub votes in a shared channel's poll and
-            // has no users row here, as a forum author from there has none.
-            sqlx::query(
+            // A member of an allied hub votes in a shared channel's poll,
+            // creates an event there and answers one, and has no users row
+            // here, as a forum author from there has none. Such an event's
+            // cards go out under the hub that relayed it (`relayed_by`).
+            for sql in [
                 "ALTER TABLE poll_votes DROP CONSTRAINT IF EXISTS poll_votes_user_pubkey_fkey",
-            )
-            .execute(&mut *conn)
-            .await?;
+                "ALTER TABLE hub_events DROP CONSTRAINT IF EXISTS hub_events_creator_pubkey_fkey",
+                "ALTER TABLE event_rsvps DROP CONSTRAINT IF EXISTS event_rsvps_user_pubkey_fkey",
+                "ALTER TABLE hub_events ADD COLUMN IF NOT EXISTS relayed_by TEXT",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
         }
         _ => unreachable!("no schema step {version}"),
     }

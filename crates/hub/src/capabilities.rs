@@ -51,6 +51,10 @@ pub const CAPABILITIES: &[&str] = &[
     // filed no application: the reason is read at `GET /application/status`.
     // Older hubs answer 404, so a client offers the button only here.
     "admission.rejectany",
+    // Events in a shared channel: `GET/POST /alliances/{id}/channels/{ch}/events`
+    // and `POST .../events/{event}/rsvp`, relayed to the owning hub for a
+    // member of an allied one (Wavvon-server#711).
+    "alliance.events",
     // In a forum an alliance shares, a member of an allied hub can take a
     // post reaction back and add or remove one on a reply, not only add one
     // to a post. Gated so a client does not offer controls an older hub
