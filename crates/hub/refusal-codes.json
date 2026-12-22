@@ -700,6 +700,10 @@
     "template": "conv_id does not match the conversation"
   },
   {
+    "code": "conversation_id_does_not_belong_to",
+    "template": "conversation_id does not belong to these members"
+  },
+  {
     "code": "conversation_not_found",
     "template": "Conversation not found"
   },
