@@ -96,6 +96,12 @@ pub async fn join_alliance_local(
         &req.own_hub_url,
     )
     .await?;
+    // The member list came from the inviter, whose rows for the others may
+    // be older than their names: read them now, not at the next hourly pass.
+    let refresh = state.clone();
+    tokio::spawn(async move {
+        crate::alliance_names_worker::refresh_ally_names(&refresh).await;
+    });
     Ok(Json(detail))
 }
 
