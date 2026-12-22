@@ -483,9 +483,24 @@ pub async fn put_crest(
             .fetch_all(&state.db)
             .await
             .map_err(db_err)?;
-    for url in own_urls {
-        let _ = cache_crest(&state, &url, own.clone(), true).await;
+    for url in &own_urls {
+        let _ = cache_crest(&state, url, own.clone(), true).await;
     }
+    // Open clients redraw every member wearing it (#699).
+    let wearers: Vec<String> = sqlx::query_scalar(
+        "SELECT public_key FROM users
+          WHERE crest_level IS NOT NULL AND crest_hub_url = ANY($1)",
+    )
+    .bind(&own_urls)
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err)?;
+    let announce = state.clone();
+    tokio::spawn(async move {
+        for pk in wearers {
+            crate::routes::me::announce_member_updated(&announce, &pk).await;
+        }
+    });
     Ok(Json(own))
 }
 

@@ -569,6 +569,52 @@ fn is_valid_hex_color(s: &str) -> bool {
     bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Tells every open client how `pubkey` looks now (name, avatar, name colour,
+/// crest), as a `member_updated` frame. For a change the member did not make
+/// themselves, such as the hub redesigning the crest they wear (#699).
+pub async fn announce_member_updated(state: &AppState, pubkey: &str) {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT display_name, avatar, name_color FROM users WHERE public_key = $1")
+            .bind(pubkey)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+    let Some((display_name, avatar, name_color)) = row else {
+        return;
+    };
+    let roles = fetch_user_roles(&state.db, pubkey)
+        .await
+        .unwrap_or_default();
+    let role_color = roles.iter().find_map(|r| r.color.clone());
+    let name_color = crate::routes::users::resolve_name_color(
+        &crate::routes::users::name_color_mode(&state.db).await,
+        role_color.as_deref(),
+        name_color.as_deref(),
+    );
+    let pk = pubkey.to_string();
+    let crest = crate::routes::crest::worn_crests(state, std::slice::from_ref(&pk))
+        .await
+        .remove(&pk);
+    let json: std::sync::Arc<str> = std::sync::Arc::from(
+        serde_json::to_string(
+            &crate::routes::chat_models::WsServerMessage::MemberUpdated {
+                public_key: pk.clone(),
+                display_name,
+                avatar,
+                name_color,
+                crest,
+            },
+        )
+        .unwrap_or_default()
+        .as_str(),
+    );
+    let _ = state.chat_tx.send((
+        crate::routes::chat_models::ChatEvent::MemberUpdated { public_key: pk },
+        json,
+    ));
+}
+
 async fn fetch_user_roles(
     db: &sqlx::PgPool,
     public_key: &str,
