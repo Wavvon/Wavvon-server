@@ -865,8 +865,8 @@ pub async fn worn_crests(state: &AppState, pubkeys: &[String]) -> HashMap<String
     if policy.policy == "none" {
         return out;
     }
-    let rows: Vec<(String, String, i32, bool, serde_json::Value)> = sqlx::query_as(
-        "SELECT u.public_key, u.crest_hub_url, u.crest_level, u.crest_verified, r.def
+    let rows: Vec<(String, String, i32, bool, serde_json::Value, bool)> = sqlx::query_as(
+        "SELECT u.public_key, u.crest_hub_url, u.crest_level, u.crest_verified, r.def, r.is_self
          FROM users u JOIN crest_remote r ON r.hub_url = u.crest_hub_url
          WHERE u.public_key = ANY($1) AND u.crest_level IS NOT NULL",
     )
@@ -886,9 +886,11 @@ pub async fn worn_crests(state: &AppState, pubkeys: &[String]) -> HashMap<String
     } else {
         Vec::new()
     };
-    for (pk, url, level, verified, def) in rows {
+    for (pk, url, level, verified, def, is_self) in rows {
+        // This hub's own crest is always one of "allies", hub_url or not.
+        let own_crest = is_self || url == own;
         if policy.blocklist.contains(&url)
-            || (policy.policy == "allies" && url != own && !allies.contains(&url))
+            || (policy.policy == "allies" && !own_crest && !allies.contains(&url))
         {
             continue;
         }

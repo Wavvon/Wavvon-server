@@ -243,6 +243,29 @@ async fn a_worn_crest_shows_with_the_member_as_policy_allows() {
         .json();
     assert_eq!(crest_of(users)["text"], "NEW1");
 
+    // With "allies", this hub's own crest still shows, with or without hub_url.
+    server
+        .put("/admin/crest/policy")
+        .authorization_bearer(&owner)
+        .json(&json!({ "policy": "allies" }))
+        .await
+        .assert_status_ok();
+    sqlx::query("DELETE FROM hub_settings WHERE key = 'hub_url'")
+        .execute(&server.state().db)
+        .await
+        .unwrap();
+    let users: serde_json::Value = server
+        .get("/users")
+        .authorization_bearer(&owner)
+        .await
+        .json();
+    assert_eq!(crest_of(users)["text"], "NEW1");
+    sqlx::query("INSERT INTO hub_settings (key, value) VALUES ('hub_url', $1)")
+        .bind(HUB_URL)
+        .execute(&server.state().db)
+        .await
+        .unwrap();
+
     for policy in [
         json!({ "policy": "none" }),
         json!({ "policy": "all", "blocklist": [HUB_URL] }),
