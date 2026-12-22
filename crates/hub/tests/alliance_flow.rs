@@ -1323,6 +1323,25 @@ async fn a_member_of_an_allied_hub_is_admitted_as_a_voice_visitor() {
         "a visitor must be able to take a socket ticket"
     );
 
+    // The room's raised hands and stage, which every participant sees: in its
+    // own room, not in another (Wavvon-clients#1064).
+    for path in ["raise-hands", "voice-pins"] {
+        let own = client
+            .get(format!("{hub_a_url}/channels/{channel_id}/{path}"))
+            .bearer_auth(&visitor_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(own.status(), 200, "{path} of the visited room");
+        let other = client
+            .get(format!("{hub_a_url}/channels/not-this-room/{path}"))
+            .bearer_auth(&visitor_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(other.status(), 403, "{path} of another room");
+    }
+
     for path in ["/users", "/channels", "/conversations", "/me"] {
         let resp = client
             .get(format!("{hub_a_url}{path}"))
