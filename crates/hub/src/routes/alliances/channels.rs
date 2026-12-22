@@ -76,7 +76,7 @@ pub(super) async fn owning_member(
     if last_owner.is_some() {
         return Err((
             StatusCode::BAD_GATEWAY,
-            "alliance_owner_unreachable: the hub that owns this channel did not answer".to_string(),
+            "The hub that owns this alliance channel did not answer".to_string(),
         ));
     }
     Ok(None)

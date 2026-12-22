@@ -4290,11 +4290,10 @@ async fn an_owner_hub_that_does_not_answer_is_unreachable_not_gone() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 502);
-    assert!(resp
-        .text()
-        .await
-        .unwrap()
-        .starts_with("alliance_owner_unreachable"));
+    assert_eq!(
+        resp.headers()["x-wavvon-error-code"].to_str().unwrap(),
+        "alliance_owner_unreachable"
+    );
 
     // A channel nobody ever listed is still simply not found.
     let resp = client
