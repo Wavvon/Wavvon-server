@@ -121,9 +121,10 @@ async fn post_poll_card(
     state: &AppState,
     channel_id: &str,
     sender: &str,
+    label: Option<&str>,
     poll: &PollResponse,
 ) -> Result<(), (StatusCode, String)> {
-    let content = format!("**Poll:** {}", poll.question);
+    let content = format!("{}**Poll:** {}", label.unwrap_or(""), poll.question);
     let msg_id = Uuid::new_v4().to_string();
     let now = crate::auth::handlers::unix_timestamp_ms();
 
@@ -190,20 +191,29 @@ pub async fn create_poll(
     // permission applies, so a read-only channel stays read-only.
     let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
     perms.require(permissions::MESSAGES_SEND)?;
-    let poll = insert_poll(&state, &channel_id, &user.public_key, &user.public_key, req).await?;
+    let poll = insert_poll(
+        &state,
+        &channel_id,
+        &user.public_key,
+        &user.public_key,
+        None,
+        req,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(poll)))
 }
 
 /// Stores a poll by `creator` (whose permission the caller checked) and posts
 /// its card into the channel as `card_sender`. Shared by a member's own
 /// request and one an allied hub relays for its member: that member has no
-/// users row here, so the card goes out under the relaying hub, as an alliance
-/// message does.
+/// users row here, so the card goes out under the relaying hub, headed by the
+/// member's name as that hub gave it (`card_label`), as an alliance message is.
 pub(crate) async fn insert_poll(
     state: &AppState,
     channel_id: &str,
     creator: &str,
     card_sender: &str,
+    card_label: Option<&str>,
     req: CreatePollRequest,
 ) -> Result<PollResponse, (StatusCode, String)> {
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM channels WHERE id = $1")
@@ -268,7 +278,7 @@ pub(crate) async fn insert_poll(
         created_at: now,
     };
 
-    post_poll_card(state, channel_id, card_sender, &poll).await?;
+    post_poll_card(state, channel_id, card_sender, card_label, &poll).await?;
     Ok(poll)
 }
 

@@ -3487,6 +3487,23 @@ async fn a_poll_in_a_shared_channel_is_created_and_voted_from_an_allied_hub() {
     let b_key = poll["creator_pubkey"].as_str().unwrap().to_string();
     assert_ne!(b_key, user_a.public_key_hex());
 
+    // Its card names the person, as a relayed message does.
+    let cards: serde_json::Value = client
+        .get(format!("{hub_a_url}/channels/{}/messages", text.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        cards.as_array().unwrap().iter().any(|m| m["content"]
+            .as_str()
+            .is_some_and(|c| c.starts_with('[') && c.ends_with("] **Poll:** Sabato o domenica?"))),
+        "no named card in {cards}"
+    );
+
     // The owner votes at home, the ally through hub B.
     let resp = client
         .post(format!("{hub_a_url}/polls/{poll_id}/vote"))
@@ -3594,7 +3611,31 @@ async fn an_event_in_a_shared_channel_is_created_and_answered_from_an_allied_hub
             .send()
     };
 
-    // Creating an event is the channel's to grant.
+    // A share lets the allies make events, as a member at home may.
+    let resp = create().await.unwrap();
+    assert_eq!(resp.status(), 201);
+    let event: serde_json::Value = resp.json().await.unwrap();
+
+    // Its card names the person, as a relayed message does.
+    let cards: serde_json::Value = client
+        .get(format!("{hub_a_url}/channels/{}/messages", text.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        cards.as_array().unwrap().iter().any(|m| m["content"]
+            .as_str()
+            .is_some_and(|c| c.starts_with('[')
+                && c.contains(" via ")
+                && c.contains("**Torneo comune**"))),
+        "no named card in {cards}"
+    );
+
+    // And withholding it is the channel's to do.
     assert_eq!(
         set_channel_grant(
             &client,
@@ -3610,23 +3651,6 @@ async fn an_event_in_a_shared_channel_is_created_and_answered_from_an_allied_hub
         200
     );
     assert_eq!(create().await.unwrap().status(), 403);
-    assert_eq!(
-        set_channel_grant(
-            &client,
-            &hub_a_url,
-            &token_a,
-            &text.id,
-            &base,
-            &["messages.read", "events.create"],
-            &[]
-        )
-        .await
-        .status(),
-        200
-    );
-    let resp = create().await.unwrap();
-    assert_eq!(resp.status(), 201);
-    let event: serde_json::Value = resp.json().await.unwrap();
     let event_id = event["id"].as_str().unwrap().to_string();
     assert_eq!(
         event["hub_wide"], false,

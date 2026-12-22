@@ -350,10 +350,10 @@ async fn post_event_card(
     // Format starts_at as a simple UTC string for the card content.
     // We avoid pulling in chrono — a direct conversion is fine for display.
     let dt = format_unix_utc(event.starts_at);
-    let content = format!("**{}** — {}", event.title, dt);
     let targets =
         propagation_targets(&state.db, &event.channel_id, event.propagate_to_children).await?;
-    let sender = card_sender(state, event).await?;
+    let (sender, label) = card_sender(state, event).await?;
+    let content = format!("{label}**{}** — {}", event.title, dt);
     for channel_id in targets {
         post_card_message(state, &channel_id, &sender, content.clone()).await?;
     }
@@ -362,19 +362,22 @@ async fn post_event_card(
 
 /// Who an event's cards are posted as: its creator, or for an event an
 /// allied hub created for its member (who has no users row here) that hub,
-/// as an alliance message is.
+/// as an alliance message is, with the member's name at the head of the card.
 async fn card_sender(
     state: &AppState,
     event: &EventResponse,
-) -> Result<String, (StatusCode, String)> {
-    let relayed_by: Option<String> =
-        sqlx::query_scalar("SELECT relayed_by FROM hub_events WHERE id = $1")
+) -> Result<(String, String), (StatusCode, String)> {
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT relayed_by, relayed_label FROM hub_events WHERE id = $1")
             .bind(&event.id)
             .fetch_optional(&state.db)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
-            .flatten();
-    Ok(relayed_by.unwrap_or_else(|| event.creator_pubkey.clone()))
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let (relayed_by, label) = row.unwrap_or_default();
+    Ok((
+        relayed_by.unwrap_or_else(|| event.creator_pubkey.clone()),
+        label.unwrap_or_default(),
+    ))
 }
 
 /// Reminder card (events.md §3): posted by the reminder worker when
@@ -386,13 +389,13 @@ pub(crate) async fn post_event_reminder_card(
     event: &EventResponse,
     reminder_minutes: i64,
 ) -> Result<(), (StatusCode, String)> {
-    let content = format!(
-        "**{}** — starts in {} minutes",
-        event.title, reminder_minutes
-    );
     let targets =
         propagation_targets(&state.db, &event.channel_id, event.propagate_to_children).await?;
-    let sender = card_sender(state, event).await?;
+    let (sender, label) = card_sender(state, event).await?;
+    let content = format!(
+        "{label}**{}** — starts in {} minutes",
+        event.title, reminder_minutes
+    );
     for channel_id in targets {
         post_card_message(state, &channel_id, &sender, content.clone()).await?;
     }
@@ -565,12 +568,13 @@ pub async fn create_event(
 
 /// Stores an event by `creator` (whose permission the caller checked) and
 /// posts its card. `relayed_by` is the allied hub that created it for its
-/// member, whose cards go out under that hub.
+/// member, with the name it gave them: the cards go out under that hub,
+/// headed by that name.
 pub(crate) async fn insert_event(
     state: &AppState,
     req: CreateEventRequest,
     creator: &str,
-    relayed_by: Option<&str>,
+    relayed_by: Option<(&str, Option<&str>)>,
 ) -> Result<EventResponse, (StatusCode, String)> {
     if req.title.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "title is required".to_string()));
@@ -587,8 +591,8 @@ pub(crate) async fn insert_event(
     let description = req.description.unwrap_or_default();
 
     sqlx::query(
-        "INSERT INTO hub_events (id, channel_id, creator_pubkey, title, description, starts_at, ends_at, location, created_at, reminder_minutes, hub_wide, propagate_to_children, relayed_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+        "INSERT INTO hub_events (id, channel_id, creator_pubkey, title, description, starts_at, ends_at, location, created_at, reminder_minutes, hub_wide, propagate_to_children, relayed_by, relayed_label)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
     )
     .bind(&id)
     .bind(&req.channel_id)
@@ -602,7 +606,8 @@ pub(crate) async fn insert_event(
     .bind(req.reminder_minutes)
     .bind(req.hub_wide)
     .bind(req.propagate_to_children)
-    .bind(relayed_by)
+    .bind(relayed_by.map(|(hub, _)| hub))
+    .bind(relayed_by.and_then(|(_, label)| label))
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;

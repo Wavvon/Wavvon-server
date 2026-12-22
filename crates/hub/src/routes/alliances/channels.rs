@@ -234,6 +234,7 @@ pub async fn share_channel(
             permissions::MESSAGES_READ.to_string(),
             permissions::MESSAGES_SEND.to_string(),
             permissions::VOICE_JOIN.to_string(),
+            permissions::EVENTS_CREATE.to_string(),
         ];
         sqlx::query(
             "INSERT INTO channel_alliance_overwrites
@@ -489,21 +490,11 @@ pub async fn post_alliance_channel_message(
         ));
     };
 
-    // Found the owner. Prefix the user's name so attribution survives the
-    // hub-as-sender hop. e.g. "[alice via wavvon.example] hello".
-    let user_label: Option<String> =
-        sqlx::query_scalar("SELECT display_name FROM users WHERE public_key = $1")
-            .bind(&user.public_key)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
-    let local_hub_name = crate::routes::hub::current_hub_name(&state).await;
-    let prefix = match user_label {
-        Some(name) => format!("[{name} via {}] ", local_hub_name),
-        None => format!("[{} via {}] ", &user.public_key[..16], local_hub_name),
-    };
-    let prefixed = format!("{prefix}{}", req.content);
+    let prefixed = format!(
+        "{}{}",
+        relay_label(&state, &user.public_key).await,
+        req.content
+    );
 
     let roles = super::vouch_roles(&state.db, &alliance_id, &user.public_key).await?;
     state
@@ -1290,6 +1281,32 @@ async fn shared_channel_permissions(
     } else {
         crate::permissions::channel_permissions(&state.db, public_key, channel_id).await
     }
+}
+
+/// The head of what an allied hub posts for its member, so attribution
+/// survives the hub-as-sender hop: "[alice via wavvon.example] ".
+pub(crate) async fn relay_label(state: &AppState, member: &str) -> String {
+    let name: Option<String> =
+        sqlx::query_scalar("SELECT display_name FROM users WHERE public_key = $1")
+            .bind(member)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+    let hub = crate::routes::hub::current_hub_name(state).await;
+    let who = name.unwrap_or_else(|| member.chars().take(16).collect());
+    format!("[{who} via {hub}] ")
+}
+
+/// A label a peer hub sent, kept to one short line: it heads a card here.
+pub(crate) fn peer_label(label: Option<String>) -> Option<String> {
+    let line: String = label?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    let line = line.trim();
+    (!line.is_empty()).then(|| format!("{line} "))
 }
 
 /// A relayed call that failed: the owning hub's own refusal is passed on to the

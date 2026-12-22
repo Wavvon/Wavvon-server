@@ -36,6 +36,9 @@ pub struct AllianceEventsQuery {
 #[derive(Deserialize, Serialize)]
 pub struct FederatedCreateEvent {
     pub creator_pubkey: String,
+    /// The author as their hub names them, heading the event's cards.
+    #[serde(default)]
+    pub creator_label: Option<String>,
     #[serde(flatten)]
     pub event: CreateEventRequest,
 }
@@ -166,6 +169,7 @@ pub async fn create_alliance_event(
             &channel_id,
             &FederatedCreateEvent {
                 creator_pubkey: user.public_key.clone(),
+                creator_label: Some(super::channels::relay_label(&state, &user.public_key).await),
                 event: req,
             },
         )
@@ -243,7 +247,10 @@ pub async fn federated_create_event(
         &state,
         confined(req.event, &channel_id),
         &creator,
-        Some(&peer.public_key),
+        Some((
+            &peer.public_key,
+            super::channels::peer_label(req.creator_label).as_deref(),
+        )),
     )
     .await?;
     Ok((StatusCode::CREATED, Json(event)))

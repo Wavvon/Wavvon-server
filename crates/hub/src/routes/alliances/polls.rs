@@ -30,6 +30,9 @@ use crate::state::AppState;
 #[derive(Deserialize, Serialize)]
 pub struct FederatedCreatePoll {
     pub creator_pubkey: String,
+    /// The author as their hub names them, heading the poll's card.
+    #[serde(default)]
+    pub creator_label: Option<String>,
     #[serde(flatten)]
     pub poll: CreatePollRequest,
 }
@@ -140,6 +143,7 @@ pub async fn create_alliance_poll(
             &channel_id,
             &FederatedCreatePoll {
                 creator_pubkey: user.public_key.clone(),
+                creator_label: Some(super::channels::relay_label(&state, &user.public_key).await),
                 poll: req,
             },
         )
@@ -208,8 +212,16 @@ pub async fn federated_create_poll(
         ));
     }
     crate::routes::posts::refuse_local_author(&state, &creator).await?;
-    let poll =
-        polls::insert_poll(&state, &channel_id, &creator, &peer.public_key, req.poll).await?;
+    let label = super::channels::peer_label(req.creator_label);
+    let poll = polls::insert_poll(
+        &state,
+        &channel_id,
+        &creator,
+        &peer.public_key,
+        label.as_deref(),
+        req.poll,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(poll)))
 }
 
