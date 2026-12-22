@@ -242,6 +242,11 @@ async fn a_worn_crest_shows_with_the_member_as_policy_allows() {
         .await
         .json();
     assert_eq!(crest_of(users)["text"], "NEW1");
+    // And open clients are told, without the member doing anything (#699).
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let redrawn = member_updated();
+    assert_eq!(redrawn["public_key"], pk);
+    assert_eq!(redrawn["crest"]["text"], "NEW1");
 
     // With "allies", this hub's own crest still shows, with or without hub_url.
     server
