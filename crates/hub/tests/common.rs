@@ -627,6 +627,25 @@ impl Owner {
         }
     }
 
+    /// Saving guardians: the same device moves to a fresh controller key, and
+    /// the record carries `records` by hash.
+    pub fn anchor(&mut self, records: Vec<String>) {
+        let controller = wavvon_identity::ControllerKey::generate();
+        let device = self.master_device.public_key_hex();
+        let record = wavvon_identity::ControlRecord::transfer(
+            self.chain.head(),
+            &self.controller,
+            &controller.public_key_hex(),
+            &device,
+            vec![device.clone()],
+            records,
+            T0 + 1,
+        )
+        .unwrap();
+        self.chain.push(record).unwrap();
+        self.controller = controller;
+    }
+
     pub fn master_cert(&self) -> wavvon_identity::SubkeyCert {
         self.cert_for(&self.master_device.public_key_hex(), "master")
     }
@@ -634,6 +653,31 @@ impl Owner {
     pub fn sign_hex(&self, message: &[u8]) -> String {
         self.controller.sign_hex(message)
     }
+}
+
+/// [`join`] that may be refused: the raw answer of `/auth/verify`.
+#[allow(dead_code)]
+pub async fn try_join(server: &TestServer, owner: &Owner) -> wavvon_test_server::TestResponse {
+    let pub_key = owner.master_device.pubkey();
+    let resp = server
+        .post("/auth/challenge")
+        .json(&json!({ "public_key": pub_key }))
+        .await;
+    let challenge: ChallengeResponse = resp.json();
+    let signature = owner.master_device.sign_hex(
+        &wavvon_identity::auth_challenge_signing_bytes(&hex::decode(&challenge.challenge).unwrap())
+            .unwrap(),
+    );
+    server
+        .post("/auth/verify")
+        .json(&json!({
+            "public_key": pub_key,
+            "challenge": challenge.challenge,
+            "signature": signature,
+            "subkey_cert": owner.master_cert(),
+            "control_chain": owner.records(),
+        }))
+        .await
 }
 
 /// Signs in as `device`, presenting `cert` and the chain `records`.

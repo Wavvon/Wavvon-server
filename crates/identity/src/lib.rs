@@ -59,17 +59,17 @@ pub fn restrict_secret(path: impl AsRef<Path>) {
     let _ = path;
 }
 pub use control::{
-    create_identity, fork_winner, longest_chain, verify_control_chain, ControlChain, ControlKind,
+    create_identity, fork_winner, preferred_chain, verify_control_chain, ControlChain, ControlKind,
     ControlPin, ControlRecord, ControllerCandidate, ForkOutcome, NewIdentity, PinVerdict,
 };
 pub use controller::ControllerKey;
 pub use device::{is_valid_device_id, DeviceIdlePolicy, DeviceKeyRecord, DeviceKeyRetirement};
 pub use pow::{compute_security_level, leading_zero_bits, verify_security_level};
 pub use recovery::{
-    friend_commitment, phrase_proof_signing_bytes, Factor, FactorAttestation, FactorKind,
-    FactorProof, GuardianAcceptance, GuardianApproval, PolicyHub, RecoveryCancel, RecoveryEvidence,
-    RecoveryPhrase, RecoveryPolicy, RecoveryRequest, RecoveryVouch, MAX_OPEN_REQUESTS,
-    MIN_WAIT_SECONDS, REQUEST_EXPIRY_SECONDS,
+    friend_commitment, phrase_proof_signing_bytes, totp_code_signing_bytes, Factor,
+    FactorAttestation, FactorKind, FactorProof, GuardianAcceptance, GuardianApproval, PolicyHub,
+    RecoveryCancel, RecoveryEvidence, RecoveryPhrase, RecoveryPolicy, RecoveryRequest,
+    RecoveryVouch, MAX_OPEN_REQUESTS, MIN_WAIT_SECONDS, REQUEST_EXPIRY_SECONDS,
 };
 pub use subkey::DeviceSubkey;
 pub use voice::{

@@ -22,8 +22,9 @@ pub enum Accepted {
     Unchanged,
     /// The head moved forward.
     Advanced,
-    /// A fork at the same sequence settled in favour of the incoming record
-    /// (a recovery with the lower hash): the stored tail was replaced.
+    /// A fork settled in favour of the incoming record (a recovery over a
+    /// transfer, or over a recovery with a higher hash): the stored tail was
+    /// replaced.
     Replaced,
     /// Two valid transfers extend one head: an identity conflict. The hub
     /// keeps what it had.
@@ -120,8 +121,9 @@ pub async fn assemble(
     verify_submitted(identity_id, &stored)
 }
 
-/// Stores a verified chain: appends what is new, settles a fork by the lower
-/// record hash when either side is a recovery, and never moves backwards.
+/// Stores a verified chain: appends what is new, settles a fork by
+/// [`fork_winner`], and never moves backwards. Only the storage step:
+/// `routes::identity::adopt_chain` is what a chain from outside goes through.
 pub async fn accept_chain(
     db: &PgPool,
     chain: &ControlChain,

@@ -10,6 +10,7 @@
 
 use axum::http::StatusCode;
 
+use crate::recovery_way_back as way_back;
 use crate::state::AppState;
 
 /// How a membership ended, as recorded in `users.exit_kind`.
@@ -41,6 +42,9 @@ pub async fn end_membership_records(
     by: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     let now = crate::auth::handlers::unix_timestamp();
+    let keys: Vec<&str> = std::iter::once(target).chain(master).collect();
+    let protocol = |(_, m): (StatusCode, String)| sqlx::Error::Protocol(m);
+    let kept = way_back::keep_all(db, &keys).await.map_err(protocol)?;
     let mut tx = db.begin().await?;
 
     // 'left' makes a return a fresh join: approval again where the hub has it.
@@ -107,7 +111,6 @@ pub async fn end_membership_records(
     }
 
     // Home-hub services: a hub that ended the membership is no home.
-    let keys: Vec<&str> = std::iter::once(target).chain(master).collect();
     for sql in [
         "DELETE FROM prefs_blobs WHERE identity_id = ANY($1)",
         "DELETE FROM home_hub_designations WHERE identity_id = ANY($1)",
@@ -116,10 +119,23 @@ pub async fn end_membership_records(
         "DELETE FROM pairing_offers WHERE identity_id = ANY($1)",
         "DELETE FROM device_keys WHERE identity_id = ANY($1)",
         "DELETE FROM device_retirements WHERE identity_id = ANY($1)",
-        "DELETE FROM identity_control WHERE identity_id = ANY($1)",
         "DELETE FROM controller_candidates WHERE identity_id = ANY($1)",
         "DELETE FROM recovery_phrase_keys WHERE identity_id = ANY($1)",
         "DELETE FROM recovery_policies WHERE identity_id = ANY($1)",
+        "DELETE FROM recovery_passkey_registrations WHERE identity_id = ANY($1)",
+        "DELETE FROM recovery_friend_guardians WHERE identity_id = ANY($1)",
+    ] {
+        sqlx::query(sql).bind(&keys).execute(&mut *tx).await?;
+    }
+    // What a recovery needs stays for the
+    // 30 days of a way back, and the recovery worker clears it after.
+    let gone: Vec<&str> = keys
+        .iter()
+        .copied()
+        .filter(|k| !kept.contains(&k.to_string()))
+        .collect();
+    for sql in [
+        "DELETE FROM identity_control WHERE identity_id = ANY($1)",
         "DELETE FROM recovery_proofs WHERE request_hash IN
             (SELECT request_hash FROM recovery_requests WHERE identity_id = ANY($1))",
         "DELETE FROM recovery_vouches WHERE request_hash IN
@@ -132,13 +148,16 @@ pub async fn end_membership_records(
             (SELECT request_hash FROM recovery_requests)",
         "DELETE FROM recovery_totp WHERE identity_id = ANY($1)",
         "DELETE FROM recovery_passkeys WHERE identity_id = ANY($1)",
-        "DELETE FROM recovery_passkey_registrations WHERE identity_id = ANY($1)",
-        "DELETE FROM recovery_friend_guardians WHERE identity_id = ANY($1)",
     ] {
-        sqlx::query(sql).bind(&keys).execute(&mut *tx).await?;
+        sqlx::query(sql).bind(&gone).execute(&mut *tx).await?;
     }
 
     tx.commit().await?;
+    for id in &kept {
+        crate::identity_recovery::void_stale(db, id, None)
+            .await
+            .map_err(protocol)?;
+    }
     crate::routes::certs::revoke_issuances(db, target, now).await
 }
 

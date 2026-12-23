@@ -243,9 +243,9 @@ pub enum ForkOutcome {
     Conflict,
 }
 
-/// The fork rule (identity-control.md §6): when either record is a recovery,
-/// the lower record hash wins everywhere; two transfers are an identity
-/// conflict. Both must extend the same head.
+/// The fork rule (identity-control.md §6): a recovery wins over a transfer,
+/// two recoveries go to the lower record hash, and two transfers are an
+/// identity conflict. Both must extend the same head.
 pub fn fork_winner(a: &ControlRecord, b: &ControlRecord) -> Result<ForkOutcome> {
     if a.identity_id != b.identity_id || a.sequence != b.sequence || a.prev_hash != b.prev_hash {
         bail!("records do not extend the same head");
@@ -254,13 +254,13 @@ pub fn fork_winner(a: &ControlRecord, b: &ControlRecord) -> Result<ForkOutcome> 
     if ha == hb {
         return Ok(ForkOutcome::Same);
     }
-    if a.kind != ControlKind::Recovery && b.kind != ControlKind::Recovery {
-        return Ok(ForkOutcome::Conflict);
-    }
-    Ok(if ha < hb {
-        ForkOutcome::KeepFirst
-    } else {
-        ForkOutcome::KeepSecond
+    let recovery = |r: &ControlRecord| r.kind == ControlKind::Recovery;
+    Ok(match (recovery(a), recovery(b)) {
+        (false, false) => ForkOutcome::Conflict,
+        (true, false) => ForkOutcome::KeepFirst,
+        (false, true) => ForkOutcome::KeepSecond,
+        (true, true) if ha < hb => ForkOutcome::KeepFirst,
+        (true, true) => ForkOutcome::KeepSecond,
     })
 }
 
@@ -443,6 +443,13 @@ impl ControlChain {
         control_seq == head.sequence || head.carried_records.iter().any(|h| h == record_hash)
     }
 
+    /// The policy a recovery off this chain may use: one the head carries by
+    /// hash. A policy that is only signed in the current era does not count,
+    /// since whoever holds the controller key can sign one at any time.
+    pub fn anchors_policy(&self, policy_hash: &str) -> bool {
+        self.head().carried_records.iter().any(|h| h == policy_hash)
+    }
+
     pub fn is_live_subkey(&self, control_seq: u64, subkey_pubkey: &str) -> bool {
         let head = self.head();
         control_seq == head.sequence || head.carried_subkeys.iter().any(|s| s == subkey_pubkey)
@@ -504,12 +511,24 @@ impl ControlChain {
     }
 }
 
-/// The longest chain among those read from several home hubs. The caller has
-/// verified each; ties keep the first.
-pub fn longest_chain(chains: Vec<ControlChain>) -> Option<ControlChain> {
-    chains
-        .into_iter()
-        .reduce(|a, b| if b.sequence() > a.sequence() { b } else { a })
+/// Which of two verified chains of one identity to act under: the longer one
+/// when one extends the other, else what [`fork_winner`] says where they part,
+/// whatever their length. On a conflict the first stays.
+pub fn preferred_chain(held: ControlChain, other: ControlChain) -> ControlChain {
+    let split = held
+        .records
+        .iter()
+        .zip(&other.records)
+        .find(|(a, b)| a.hash().ok() != b.hash().ok());
+    let take_other = match split {
+        Some((a, b)) => matches!(fork_winner(a, b), Ok(ForkOutcome::KeepSecond)),
+        None => other.sequence() > held.sequence(),
+    };
+    if take_other {
+        other
+    } else {
+        held
+    }
 }
 
 /// What a peer remembers of an identity: the highest control sequence seen
@@ -525,7 +544,7 @@ pub struct ControlPin {
 pub enum PinVerdict {
     Same,
     Advances,
-    /// Same sequence, another head: a fork to settle with [`fork_winner`].
+    /// Not a continuation of the pinned head: settle it with [`preferred_chain`].
     Fork,
 }
 
@@ -538,26 +557,35 @@ impl ControlPin {
         })
     }
 
-    /// Refuses a chain below the pinned sequence (a hub behind or hiding).
+    /// Refuses a chain below the pinned sequence (a hub behind or hiding),
+    /// unless it holds a recovery: that one may have replaced a longer branch,
+    /// so it is a fork to settle against the chain the pin was taken from.
     pub fn check(&self, chain: &ControlChain) -> Result<PinVerdict> {
         if chain.identity_id != self.identity_id {
             bail!("chain is for another identity");
         }
         let seq = chain.sequence();
         if seq < self.sequence {
+            if chain
+                .records
+                .iter()
+                .any(|r| r.kind == ControlKind::Recovery)
+            {
+                return Ok(PinVerdict::Fork);
+            }
             bail!(
                 "rollback: head {} is below the pinned {}",
                 seq,
                 self.sequence
             );
         }
-        if seq > self.sequence {
-            return Ok(PinVerdict::Advances);
+        if chain.records[self.sequence as usize].hash()? != self.head_hash {
+            return Ok(PinVerdict::Fork);
         }
-        Ok(if chain.head_hash()? == self.head_hash {
-            PinVerdict::Same
+        Ok(if seq > self.sequence {
+            PinVerdict::Advances
         } else {
-            PinVerdict::Fork
+            PinVerdict::Same
         })
     }
 }

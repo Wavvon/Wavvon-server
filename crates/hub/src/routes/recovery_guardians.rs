@@ -20,6 +20,7 @@ use crate::auth::middleware::{AuthUser, PeerHub};
 use crate::identity_chain;
 use crate::identity_recovery::{self as recovery, ApiErr, StoredRequest};
 use crate::permissions::{self, IDENTITY_RECOVERY_APPROVE};
+use crate::recovery_way_back as way_back;
 use crate::routes::recovery_requests::prove;
 use crate::routes::recovery_totp::{self, TotpStatus};
 use crate::state::AppState;
@@ -145,6 +146,9 @@ pub async fn put_friends(
         rows.push((commitment, f));
     }
 
+    if let Some(held) = way_back::current(&state.db, &identity_id).await? {
+        way_back::remember(&state.db, &identity_id, &held, unix_timestamp()).await?;
+    }
     let mut tx = state.db.begin().await.map_err(db_err)?;
     sqlx::query("DELETE FROM recovery_friend_guardians WHERE identity_id = $1")
         .bind(&identity_id)
@@ -419,8 +423,7 @@ pub async fn admin_queue(
         let Some(stored) = recovery::load_request_by_hash(&state.db, &hash).await? else {
             continue;
         };
-        let Some(policy) = recovery::load_policy(&state.db, &stored.request.identity_id).await?
-        else {
+        let Some(policy) = way_back::policy_of(&state.db, &stored.request).await? else {
             continue;
         };
         let proven: Vec<String> = recovery::load_proofs(&state.db, &hash)
@@ -497,7 +500,7 @@ pub async fn admin_decide(
         ));
     }
     let identity_id = stored.request.identity_id.clone();
-    let policy = recovery::load_policy(&state.db, &identity_id)
+    let policy = way_back::policy_of(&state.db, &stored.request)
         .await?
         .ok_or((StatusCode::NOT_FOUND, "No recovery policy".to_string()))?;
     let own = state.hub_identity.public_key_hex();
@@ -652,7 +655,7 @@ async fn friend_hubs(state: &AppState, friend_id: &str, hints: &[String]) -> Vec
 /// A socket event and a push; nothing when the policy names no admin here.
 pub async fn notify_admins(state: &Arc<AppState>, stored: &StoredRequest) {
     let identity_id = &stored.request.identity_id;
-    let Ok(Some(policy)) = recovery::load_policy(&state.db, identity_id).await else {
+    let Ok(Some(policy)) = way_back::policy_of(&state.db, &stored.request).await else {
         return;
     };
     let own = state.hub_identity.public_key_hex();
@@ -703,7 +706,7 @@ pub async fn notify_admins(state: &Arc<AppState>, stored: &StoredRequest) {
 
 pub async fn notify_friends(state: &Arc<AppState>, stored: &StoredRequest) {
     let identity_id = &stored.request.identity_id;
-    let Ok(Some(policy)) = recovery::load_policy(&state.db, identity_id).await else {
+    let Ok(Some(policy)) = way_back::policy_of(&state.db, &stored.request).await else {
         return;
     };
     let own_url = state.public_url().await;
@@ -712,25 +715,19 @@ pub async fn notify_friends(state: &Arc<AppState>, stored: &StoredRequest) {
         .iter()
         .filter(|f| f.kind == FactorKind::Friend)
     {
-        let row = sqlx::query(
-            "SELECT friend_id, salt, friend_hubs_json FROM recovery_friend_guardians
-              WHERE identity_id = $1 AND commitment = $2",
-        )
-        .bind(identity_id)
-        .bind(&f.public_data[0])
-        .fetch_optional(&state.db)
-        .await;
-        let Ok(Some(row)) = row else { continue };
-        let friend_id: String = row.get("friend_id");
-        let hints: Vec<String> =
-            serde_json::from_str(&row.get::<String, _>("friend_hubs_json")).unwrap_or_default();
+        let Ok(Some(row)) = way_back::friend(&state.db, identity_id, &f.public_data[0]).await
+        else {
+            continue;
+        };
+        let friend_id = row.friend_id;
+        let hints: Vec<String> = serde_json::from_str(&row.friend_hubs_json).unwrap_or_default();
         let msg = ApprovalRequest {
             friend_id: friend_id.clone(),
             identity_id: identity_id.clone(),
             request_id: stored.request.request_id.clone(),
             request_hash: stored.request_hash.clone(),
             factor_id: f.factor_id.clone(),
-            salt: row.get("salt"),
+            salt: row.salt,
             running_hub_url: own_url.clone(),
             device_label: stored.request.device_label.clone(),
             opened_at: stored.request.opened_at,

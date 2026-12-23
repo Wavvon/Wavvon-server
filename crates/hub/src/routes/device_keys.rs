@@ -19,7 +19,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use wavvon_identity::{
-    longest_chain, ControlChain, ControlRecord, DeviceIdlePolicy, DeviceKeyRecord,
+    preferred_chain, ControlChain, ControlRecord, DeviceIdlePolicy, DeviceKeyRecord,
     DeviceKeyRetirement,
 };
 
@@ -244,7 +244,10 @@ pub async fn verify_voice_record(
         ),
         _ => None,
     };
-    let chain = longest_chain(stored.into_iter().chain(submitted).collect())
+    let chain = stored
+        .into_iter()
+        .chain(submitted)
+        .reduce(preferred_chain)
         .ok_or_else(|| "This hub holds no control chain for that identity".to_string())?;
     record
         .verify(&chain)
@@ -821,18 +824,16 @@ async fn remote_list(
             "No home hub of that master could be reached".to_string(),
         ));
     }
-    // The longest chain any hub shows, each verified here. A hub that hides a
+    // The furthest chain any hub shows, each verified here. A hub that hides a
     // newer head cannot make the others' devices look dead, only its own view.
-    let chain = longest_chain(
-        answers
-            .iter()
-            .filter_map(|a| wavvon_identity::verify_control_chain(master, &a.control).ok())
-            .collect(),
-    )
-    .ok_or((
-        StatusCode::BAD_GATEWAY,
-        "No home hub showed a valid control chain".to_string(),
-    ))?;
+    let chain = answers
+        .iter()
+        .filter_map(|a| wavvon_identity::verify_control_chain(master, &a.control).ok())
+        .reduce(preferred_chain)
+        .ok_or((
+            StatusCode::BAD_GATEWAY,
+            "No home hub showed a valid control chain".to_string(),
+        ))?;
     let mut merged = DeviceKeysResponse {
         control: chain.records().to_vec(),
         ..Default::default()

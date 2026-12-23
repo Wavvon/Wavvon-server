@@ -13,6 +13,7 @@ use wavvon_identity::{
 use crate::auth::handlers::unix_timestamp;
 use crate::auth::middleware::AuthUser;
 use crate::identity_chain::{self, Accepted};
+use crate::recovery_way_back as way_back;
 use crate::state::AppState;
 
 pub(crate) fn bad(msg: impl Into<String>) -> (StatusCode, String) {
@@ -84,6 +85,30 @@ pub(crate) async fn accept_control(
             "This hub has no member linked to that identity".to_string(),
         ));
     }
+    let (outcome, stored) = adopt_chain(state, &chain).await?;
+    Ok(ControlAnswer {
+        sequence: stored.sequence(),
+        head_hash: stored
+            .head_hash()
+            .map_err(|e| db_err(format!("head hash: {e}")))?,
+        outcome: match outcome {
+            Accepted::Unchanged => "unchanged",
+            Accepted::Advanced => "advanced",
+            Accepted::Replaced => "replaced",
+            Accepted::Conflict => "conflict",
+        },
+    })
+}
+
+/// The one way a verified chain from outside gets in, whoever brought it (this
+/// route, a sign-in, another home hub): what a running recovery protects is
+/// checked first, what the change replaces is kept as a way back, and a new
+/// head has its effects. Answers the outcome and the chain now held.
+pub(crate) async fn adopt_chain(
+    state: &Arc<AppState>,
+    chain: &ControlChain,
+) -> Result<(Accepted, ControlChain), (StatusCode, String)> {
+    let identity_id = chain.identity_id();
     let held: std::collections::HashSet<String> =
         identity_chain::load_records(&state.db, identity_id)
             .await?
@@ -97,24 +122,17 @@ pub(crate) async fn accept_control(
         .cloned()
         .collect();
     crate::identity_recovery::check_incoming_records(&state.db, identity_id, &incoming).await?;
-    let outcome = identity_chain::accept_chain(&state.db, &chain).await?;
+    let before = way_back::current(&state.db, identity_id).await?;
+    let outcome = identity_chain::accept_chain(&state.db, chain).await?;
     let stored = identity_chain::require_chain(&state.db, identity_id).await?;
     if matches!(outcome, Accepted::Advanced | Accepted::Replaced) {
+        if let Some(before) = &before {
+            way_back::remember(&state.db, identity_id, before, unix_timestamp()).await?;
+        }
         crate::identity_recovery::after_head_change(state, &stored).await?;
         on_head_changed(state, &stored).await;
     }
-    Ok(ControlAnswer {
-        sequence: stored.sequence(),
-        head_hash: stored
-            .head_hash()
-            .map_err(|e| db_err(format!("head hash: {e}")))?,
-        outcome: match outcome {
-            Accepted::Unchanged => "unchanged",
-            Accepted::Advanced => "advanced",
-            Accepted::Replaced => "replaced",
-            Accepted::Conflict => "conflict",
-        },
-    })
+    Ok((outcome, stored))
 }
 
 /// What a new head sets in motion: the identity's sessions hear of it, and the
@@ -137,8 +155,8 @@ async fn on_head_changed(state: &Arc<AppState>, chain: &ControlChain) {
     });
 }
 
-/// Sends the chain to the other home hubs of the identity, as listed in the
-/// designation this hub holds. A hub that already has it answers `unchanged`
+/// Sends the chain to the other home hubs of the identity: those listed in the
+/// designation this hub holds, and for a recovery those of the policy it used. A hub that already has it answers `unchanged`
 /// and forwards nothing, so the exchange ends by itself.
 async fn forward_chain(state: &AppState, identity_id: &str, records: &[ControlRecord]) {
     let hubs_json: Option<String> =
@@ -148,13 +166,24 @@ async fn forward_chain(state: &AppState, identity_id: &str, records: &[ControlRe
             .await
             .ok()
             .flatten();
-    let Some(hubs) = hubs_json.and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok()) else {
-        return;
-    };
+    let listed = hubs_json
+        .and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok())
+        .unwrap_or_default();
+    let used: Vec<String> = records
+        .last()
+        .and_then(|r| r.evidence.as_ref())
+        .map(|e| e.policy.home_hubs.iter().map(|h| h.url.clone()).collect())
+        .unwrap_or_default();
+    let hubs: std::collections::BTreeSet<String> = listed
+        .into_iter()
+        .chain(used)
+        .map(|h| h.trim_end_matches('/').to_string())
+        .collect();
     let own = state.public_url().await;
     for hub in hubs
         .iter()
-        .filter(|h| h.trim_end_matches('/') != own.trim_end_matches('/'))
+        .filter(|h| *h != own.trim_end_matches('/'))
+        .take(2 * MAX_HOME_HUBS)
     {
         if let Err(e) = state
             .federation_client
@@ -325,6 +354,9 @@ fn unknown_identity() -> (StatusCode, String) {
     )
 }
 
+/// Every home hub is told of each change, so a list has an end.
+const MAX_HOME_HUBS: usize = 16;
+
 /// Store a controller-signed `HomeHubList`.
 ///
 /// Deliberately **unauthenticated**, which is why the gate above exists
@@ -339,6 +371,12 @@ pub async fn put_designation(
 ) -> Result<StatusCode, (StatusCode, String)> {
     if body.identity_id != identity_id {
         return Err(bad("identity_id mismatch between URL and body"));
+    }
+    if body.hubs.len() > MAX_HOME_HUBS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("An identity has at most {MAX_HOME_HUBS} home hubs"),
+        ));
     }
     if !identity_is_known_here(&state.db, &identity_id).await? {
         return Err(unknown_identity());
@@ -358,7 +396,18 @@ pub async fn put_designation(
     {
         return Ok(StatusCode::OK);
     }
-    if let Some(seq) = previous.as_ref().map(|p| p.sequence as i64) {
+    if crate::identity_recovery::has_locked_request(&state.db, &identity_id).await? {
+        return Err((
+            StatusCode::CONFLICT,
+            "A recovery that used every guardian is running: no new home hub list until it ends"
+                .to_string(),
+        ));
+    }
+    // A list the head does not carry is dead, and so is its sequence.
+    let live = previous
+        .as_ref()
+        .filter(|p| chain.verify_home_hub_list(p).is_ok());
+    if let Some(seq) = live.map(|p| p.sequence as i64) {
         if (body.sequence as i64) <= seq {
             return Err((
                 StatusCode::CONFLICT,
@@ -367,33 +416,14 @@ pub async fn put_designation(
         }
     }
 
-    let hubs_json =
-        serde_json::to_string(&body.hubs).map_err(|e| db_err(format!("serialize hubs: {e}")))?;
+    if let Some(held) = way_back::current(&state.db, &identity_id).await? {
+        way_back::remember(&state.db, &identity_id, &held, unix_timestamp()).await?;
+    }
+    crate::identity_recovery::store_designation(&state.db, &body).await?;
+    crate::identity_recovery::void_stale(&state.db, &identity_id, None).await?;
 
-    sqlx::query(
-        "INSERT INTO home_hub_designations
-            (identity_id, control_seq, hubs_json, issued_at, sequence, signature, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT(identity_id) DO UPDATE SET
-            control_seq = excluded.control_seq,
-            hubs_json = excluded.hubs_json,
-            issued_at = excluded.issued_at,
-            sequence  = excluded.sequence,
-            signature = excluded.signature,
-            updated_at = excluded.updated_at",
-    )
-    .bind(&identity_id)
-    .bind(body.control_seq as i64)
-    .bind(&hubs_json)
-    .bind(body.issued_at as i64)
-    .bind(body.sequence as i64)
-    .bind(&body.signature)
-    .bind(unix_timestamp())
-    .execute(&state.db)
-    .await
-    .map_err(db_err)?;
-
-    // A hub the new list drops forgets the identity's recovery; one it keeps
+    // A hub the new list drops lets go of the identity's recovery (what a way
+    // back needs goes after its 30 days); one it keeps
     // owes the list to each hub dropped and to every other hub it names, any
     // of which may be down right now (Wavvon-clients#1053). A hub that has
     // it already answers 409, which ends that delivery.
@@ -407,7 +437,7 @@ pub async fn put_designation(
         .as_ref()
         .is_some_and(|p| p.hubs.iter().any(|h| h.trim_end_matches('/') == own));
     if was_listed && !listed(&own) {
-        crate::identity_recovery::forget_recovery(&state.db, &identity_id).await?;
+        way_back::let_go(&state.db, &identity_id).await?;
         return Ok(StatusCode::OK);
     }
     let mut owed: Vec<String> = previous

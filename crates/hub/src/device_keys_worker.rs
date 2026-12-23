@@ -33,12 +33,12 @@ pub fn spawn(state: Arc<AppState>) {
 }
 
 /// One pass: replicate, then detach. Public for tests.
-pub async fn tick(state: &AppState) {
+pub async fn tick(state: &Arc<AppState>) {
     replicate(state).await;
     detach_idle(state).await;
 }
 
-async fn replicate(state: &AppState) {
+async fn replicate(state: &Arc<AppState>) {
     let masters: Vec<(String, String)> =
         match sqlx::query_as("SELECT identity_id, hubs_json FROM home_hub_designations")
             .fetch_all(&state.db)
@@ -72,7 +72,7 @@ async fn replicate(state: &AppState) {
 /// Pulls one master's devices from its other home hubs now: a hub that has
 /// just been named one should not wait for the next pass (hours away) to
 /// hold the keys senders will ask it for.
-pub async fn replicate_one(state: &AppState, master: &str) {
+pub async fn replicate_one(state: &Arc<AppState>, master: &str) {
     let hubs_json: Option<String> =
         sqlx::query_scalar("SELECT hubs_json FROM home_hub_designations WHERE identity_id = $1")
             .bind(master)
@@ -98,13 +98,13 @@ pub async fn replicate_one(state: &AppState, master: &str) {
     }
 }
 
-async fn pull_from(state: &AppState, master: &str, hub: &str) {
+async fn pull_from(state: &Arc<AppState>, master: &str, hub: &str) {
     if let Some(theirs) = fetch_device_keys(state, hub, master).await {
         if !theirs.control.is_empty() {
             if let Ok(chain) =
                 crate::identity_chain::assemble(&state.db, master, theirs.control.clone()).await
             {
-                let _ = crate::identity_chain::accept_chain(&state.db, &chain).await;
+                let _ = crate::routes::identity::adopt_chain(state, &chain).await;
             }
         }
         for ret in &theirs.retirements {

@@ -369,7 +369,7 @@ pub async fn get_prove_options(
     let stored = recovery::load_request(&state.db, &identity_id, &request_id)
         .await?
         .ok_or((StatusCode::NOT_FOUND, "No such request".to_string()))?;
-    let policy = recovery::load_policy(&state.db, &identity_id)
+    let policy = crate::recovery_way_back::policy_of(&state.db, &stored.request)
         .await?
         .ok_or((StatusCode::NOT_FOUND, "No recovery policy".to_string()))?;
     let own = state.hub_identity.public_key_hex();

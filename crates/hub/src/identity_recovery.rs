@@ -19,6 +19,7 @@ use wavvon_identity::{
 
 use crate::auth::handlers::unix_timestamp;
 use crate::identity_chain;
+use crate::recovery_way_back::{self as way_back, Basis};
 use crate::state::AppState;
 
 pub type ApiErr = (StatusCode, String);
@@ -54,6 +55,8 @@ pub struct StoredRequest {
     pub wait_seconds: i64,
     pub announced: Vec<String>,
     pub attempts: i32,
+    /// A change came after it: it needs every guardian for good.
+    pub earlier: bool,
 }
 
 impl StoredRequest {
@@ -89,11 +92,12 @@ fn stored_from_row(row: &sqlx::postgres::PgRow) -> Result<StoredRequest, ApiErr>
         wait_seconds: row.get("wait_seconds"),
         announced,
         attempts: row.get("announce_attempts"),
+        earlier: row.get("earlier"),
     })
 }
 
 const REQUEST_COLUMNS: &str = "request_hash, request_json, state, locked, clock_started_at,
-     wait_seconds, announced_json, announce_attempts";
+     wait_seconds, announced_json, announce_attempts, earlier";
 
 pub async fn load_request(
     db: &PgPool,
@@ -216,24 +220,93 @@ pub fn other_hubs(state: &AppState, policy: &RecoveryPolicy) -> Vec<String> {
         .collect()
 }
 
-/// Closes every open request of the identity except `keep`. Used when the head
-/// moves or the policy changes: each such request was made against what no
-/// longer holds.
-pub async fn void_open(db: &PgPool, identity_id: &str, keep: Option<&str>) -> Result<(), ApiErr> {
+async fn void(db: &PgPool, request_hash: &str) -> Result<(), ApiErr> {
     sqlx::query(
-        "UPDATE recovery_requests SET state = 'void'
-          WHERE identity_id = $1 AND state = 'open' AND request_hash <> $2",
+        "UPDATE recovery_requests SET state = 'void' WHERE request_hash = $1 AND state = 'open'",
     )
-    .bind(identity_id)
-    .bind(keep.unwrap_or(""))
+    .bind(request_hash)
     .execute(db)
     .await
     .map_err(db_err)?;
     Ok(())
 }
 
-/// Is a locked request open for the identity? A hub then refuses a new policy
-/// and a transfer: either would void the request by the back door.
+/// What an opened request is judged by, or `None` when nothing here answers for
+/// it any more. A request that was once from before a change stays one, even if
+/// the settings it was made against are saved again.
+pub async fn basis_of(
+    db: &PgPool,
+    stored: &StoredRequest,
+    chain: &ControlChain,
+) -> Result<Option<Basis>, ApiErr> {
+    let basis = way_back::resolve(db, &stored.request, chain, None).await?;
+    Ok(basis.map(|b| Basis {
+        earlier: b.earlier || stored.earlier,
+        ..b
+    }))
+}
+
+/// Closes every open request of the identity that nothing here answers for any
+/// more, except `keep`. Used when the head, the policy or the home hub list
+/// changes: a
+/// request made before the change goes on through the way back, and from then on
+/// needs every guardian.
+pub async fn void_stale(db: &PgPool, identity_id: &str, keep: Option<&str>) -> Result<(), ApiErr> {
+    let chain = identity_chain::load_chain(db, identity_id).await?;
+    for stored in list_open(db, identity_id).await? {
+        if keep == Some(stored.request_hash.as_str()) {
+            continue;
+        }
+        let basis = match &chain {
+            Some(chain) => basis_of(db, &stored, chain).await?,
+            None => None,
+        };
+        match basis {
+            None => void(db, &stored.request_hash).await?,
+            Some(b) if b.earlier && !stored.earlier => {
+                sqlx::query("UPDATE recovery_requests SET earlier = TRUE WHERE request_hash = $1")
+                    .bind(&stored.request_hash)
+                    .execute(db)
+                    .await
+                    .map_err(db_err)?;
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Writes a home hub list as the one this hub holds. The caller has checked it.
+pub async fn store_designation(db: &PgPool, list: &HomeHubList) -> Result<(), ApiErr> {
+    let hubs_json = serde_json::to_string(&list.hubs).map_err(db_err)?;
+    sqlx::query(
+        "INSERT INTO home_hub_designations
+            (identity_id, control_seq, hubs_json, issued_at, sequence, signature, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT(identity_id) DO UPDATE SET
+            control_seq = excluded.control_seq,
+            hubs_json = excluded.hubs_json,
+            issued_at = excluded.issued_at,
+            sequence  = excluded.sequence,
+            signature = excluded.signature,
+            updated_at = excluded.updated_at",
+    )
+    .bind(&list.identity_id)
+    .bind(list.control_seq as i64)
+    .bind(&hubs_json)
+    .bind(list.issued_at as i64)
+    .bind(list.sequence as i64)
+    .bind(&list.signature)
+    .bind(unix_timestamp())
+    .execute(db)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// Is a locked request open for the identity? A hub then refuses a new policy,
+/// a new home hub list and a transfer: nothing may change under a recovery that
+/// proved every guardian.
 pub async fn has_locked_request(db: &PgPool, identity_id: &str) -> Result<bool, ApiErr> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM recovery_requests
@@ -253,28 +326,17 @@ pub enum Origin {
     Forwarded,
 }
 
-/// What a request was made against must still be what the hub holds. A request
-/// that is not is voided on the spot.
+/// What a request was made against must still be what the hub holds, or a way
+/// back. A request that is neither is voided on the spot.
 pub(crate) async fn ensure_current(
     db: &PgPool,
     stored: &StoredRequest,
     chain: &ControlChain,
-    policy: &RecoveryPolicy,
-) -> Result<(), ApiErr> {
-    let current = stored.request.based_on_seq == chain.sequence()
-        && policy
-            .record_hash()
-            .is_ok_and(|h| h == stored.request.policy_hash);
-    if current {
-        return Ok(());
+) -> Result<Basis, ApiErr> {
+    if let Some(basis) = basis_of(db, stored, chain).await? {
+        return Ok(basis);
     }
-    sqlx::query(
-        "UPDATE recovery_requests SET state = 'void' WHERE request_hash = $1 AND state = 'open'",
-    )
-    .bind(&stored.request_hash)
-    .execute(db)
-    .await
-    .map_err(db_err)?;
+    void(db, &stored.request_hash).await?;
     Err((
         StatusCode::CONFLICT,
         "The request was made against a head or a policy that has since changed".to_string(),
@@ -308,9 +370,12 @@ pub async fn accept_request(
     let hash = req.request_hash().map_err(|e| db_err(e.to_string()))?;
 
     let chain = identity_chain::require_chain(&state.db, identity_id).await?;
-    let policy = load_policy(&state.db, identity_id)
-        .await?
-        .ok_or((StatusCode::NOT_FOUND, "No recovery policy".to_string()))?;
+    let now = unix_timestamp();
+    let Basis { policy, earlier } =
+        match way_back::resolve(&state.db, &req, &chain, Some(now)).await? {
+            Some(basis) => basis,
+            None => return Err(why_not_current(&state.db, &req, &chain).await?),
+        };
     let own = state.hub_identity.public_key_hex();
     if !policy.has_hub(&own) {
         return Err((
@@ -327,26 +392,6 @@ pub async fn accept_request(
         }
         _ => {}
     }
-    if req.based_on_seq != chain.sequence() {
-        return Err(conflict("The request was made against another head"));
-    }
-    let policy_hash = policy.record_hash().map_err(|e| db_err(e.to_string()))?;
-    if req.policy_hash != policy_hash {
-        return Err(conflict("The request was made against another policy"));
-    }
-    let designation = load_designation(&state.db, identity_id)
-        .await?
-        .ok_or_else(|| conflict("This hub holds no home hub list for the identity"))?;
-    if designation
-        .record_hash()
-        .map_err(|e| db_err(e.to_string()))?
-        != req.home_hubs_hash
-    {
-        return Err(conflict(
-            "The request was made against another home hub list",
-        ));
-    }
-    let now = unix_timestamp();
     if origin == Origin::Direct && (req.opened_at as i64 - now).abs() > OPEN_SKEW_SECS {
         return Err(bad("opened_at is too far from this hub's clock"));
     }
@@ -361,7 +406,9 @@ pub async fn accept_request(
     if let Some(existing) = load_request_by_hash(&state.db, &hash).await? {
         return Ok((existing, false));
     }
-    ensure_room_for_a_proven_request(&state.db, identity_id).await?;
+    if !earlier {
+        ensure_room_for_a_proven_request(&state.db, &req).await?;
+    }
 
     let cancelled: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM recovery_cancels WHERE request_hash = $1)",
@@ -376,8 +423,8 @@ pub async fn accept_request(
     let inserted = sqlx::query(
         "INSERT INTO recovery_requests
             (request_hash, identity_id, request_id, request_json, running_hub, based_on_seq,
-             policy_hash, opened_at, wait_seconds, received_at, clock_started_at, state)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             policy_hash, opened_at, wait_seconds, received_at, clock_started_at, state, earlier)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT DO NOTHING",
     )
     .bind(&hash)
@@ -386,12 +433,17 @@ pub async fn accept_request(
     .bind(&json)
     .bind(&req.running_hub)
     .bind(req.based_on_seq as i64)
-    .bind(&policy_hash)
+    .bind(&req.policy_hash)
     .bind(req.opened_at as i64)
     .bind(policy.wait_seconds as i64)
     .bind(now)
     .bind(clock)
-    .bind(if cancelled { "cancelled" } else { "open" })
+    .bind(if cancelled && !earlier {
+        "cancelled"
+    } else {
+        "open"
+    })
+    .bind(earlier)
     .execute(&state.db)
     .await
     .map_err(db_err)?
@@ -405,21 +457,54 @@ pub async fn accept_request(
     Ok((stored, true))
 }
 
+/// Why a request that nothing here answers for is refused.
+async fn why_not_current(
+    db: &PgPool,
+    req: &RecoveryRequest,
+    chain: &ControlChain,
+) -> Result<ApiErr, ApiErr> {
+    let conflict = |m: &str| (StatusCode::CONFLICT, m.to_string());
+    let Some(policy) = load_policy(db, &req.identity_id).await? else {
+        return Ok((StatusCode::NOT_FOUND, "No recovery policy".to_string()));
+    };
+    if req.based_on_seq != chain.sequence() {
+        return Ok(conflict("The request was made against another head"));
+    }
+    if policy.record_hash().ok().as_deref() != Some(req.policy_hash.as_str()) {
+        return Ok(conflict("The request was made against another policy"));
+    }
+    if !chain.anchors_policy(&req.policy_hash) {
+        return Ok(conflict(
+            "The control chain does not carry the recovery policy: save the guardians again",
+        ));
+    }
+    Ok(match load_designation(db, &req.identity_id).await? {
+        None => conflict("This hub holds no home hub list for the identity"),
+        Some(_) => conflict("The request was made against another home hub list"),
+    })
+}
+
 /// Refuses when the identity already has `MAX_OPEN_REQUESTS` open requests
-/// that passed a proof. A request with no proof yet holds no place: anyone can
+/// that passed a proof under the same policy and record: requests under
+/// another policy never take the place of these. One that starts before the
+/// last change is not counted at all: nobody can cancel it, so a few of them
+/// must not hold up the one that proves every guardian. A request with no proof yet holds no place: anyone can
 /// open one, and nobody but the owner can prove one, so junk cannot fill the
 /// cap (decisions.md, "A recovery request counts toward the cap after its
 /// first proof").
 async fn ensure_room_for_a_proven_request(
     db: &sqlx::PgPool,
-    identity_id: &str,
+    req: &RecoveryRequest,
 ) -> Result<(), ApiErr> {
     let proven: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM recovery_requests r
           WHERE r.identity_id = $1 AND r.state = 'open'
+            AND r.policy_hash = $2 AND r.based_on_seq = $3
             AND EXISTS (SELECT 1 FROM recovery_proofs p WHERE p.request_hash = r.request_hash)",
     )
-    .bind(identity_id)
+    .bind(&req.identity_id)
+    .bind(&req.policy_hash)
+    .bind(req.based_on_seq as i64)
     .fetch_one(db)
     .await
     .map_err(db_err)?;
@@ -458,10 +543,7 @@ pub async fn accept_proof(
         ));
     }
     let chain = identity_chain::require_chain(&state.db, identity_id).await?;
-    let policy = load_policy(&state.db, identity_id)
-        .await?
-        .ok_or((StatusCode::NOT_FOUND, "No recovery policy".to_string()))?;
-    ensure_current(&state.db, &stored, &chain, &policy).await?;
+    let Basis { policy, earlier } = ensure_current(&state.db, &stored, &chain).await?;
     proof
         .verify(
             &stored.request,
@@ -479,8 +561,8 @@ pub async fn accept_proof(
     .fetch_one(&state.db)
     .await
     .map_err(db_err)?;
-    if first {
-        ensure_room_for_a_proven_request(&state.db, identity_id).await?;
+    if first && !earlier {
+        ensure_room_for_a_proven_request(&state.db, &stored.request).await?;
     }
 
     let json = serde_json::to_string(&proof).map_err(|e| db_err(e.to_string()))?;
@@ -521,7 +603,8 @@ pub async fn accept_proof(
 }
 
 /// Verifies and stores a cancel. Returns whether it was new here. A locked
-/// request refuses it; a cancel for a request this hub has not heard of yet is
+/// request refuses it, and so does one that starts before the last change: it
+/// needs every guardian, and the key made since has no say on it; a cancel for a request this hub has not heard of yet is
 /// kept, so the request is born cancelled when the announcement arrives.
 pub async fn accept_cancel(
     state: &AppState,
@@ -559,6 +642,17 @@ pub async fn accept_cancel(
             return Err((
                 StatusCode::CONFLICT,
                 "This recovery used all your guardians and cannot be cancelled".to_string(),
+            ));
+        }
+        if stored.is_open()
+            && basis_of(&state.db, &stored, &chain)
+                .await?
+                .is_some_and(|b| b.earlier)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "This recovery uses the guardians from before the last change and cannot be cancelled"
+                    .to_string(),
             ));
         }
     }
@@ -618,8 +712,15 @@ pub async fn check_incoming_records(
                     .request
                     .request_hash()
                     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                // Every guardian proved it: a cancel that got here before the
+                // last proof does not stop it.
+                let proven: std::collections::HashSet<&str> =
+                    evidence.proofs.iter().map(|p| p.factor_id()).collect();
+                if proven.len() >= evidence.policy.factors.len() {
+                    continue;
+                }
                 if let Some(stored) = load_request_by_hash(db, &hash).await? {
-                    if !matches!(stored.state.as_str(), "open" | "completed") {
+                    if matches!(stored.state.as_str(), "cancelled" | "void") {
                         return Err((
                             StatusCode::CONFLICT,
                             format!("That recovery request is {} here", stored.state),
@@ -634,7 +735,8 @@ pub async fn check_incoming_records(
 }
 
 /// What a new head does here: the request that completed is marked, every
-/// other open request is void, and a recovery unlinks every device (their
+/// open request that no longer stands is void, and a recovery puts back the
+/// policy and the home hub list it carries and unlinks every device (their
 /// sessions and certs go; the new master links again what it wants).
 pub async fn after_head_change(state: &AppState, chain: &ControlChain) -> Result<(), ApiErr> {
     let id = chain.identity_id();
@@ -646,14 +748,17 @@ pub async fn after_head_change(state: &AppState, chain: &ControlChain) -> Result
     if let Some(hash) = &completed {
         sqlx::query(
             "UPDATE recovery_requests SET state = 'completed'
-              WHERE request_hash = $1 AND state = 'open'",
+              WHERE request_hash = $1",
         )
         .bind(hash)
         .execute(&state.db)
         .await
         .map_err(db_err)?;
     }
-    void_open(&state.db, id, completed.as_deref()).await?;
+    if head.kind == ControlKind::Recovery {
+        way_back::restore(state, chain).await?;
+    }
+    void_stale(&state.db, id, completed.as_deref()).await?;
 
     if head.kind == ControlKind::Recovery {
         let certs = sqlx::query_scalar::<_, String>(
@@ -697,7 +802,11 @@ pub struct RequestView {
     pub state: String,
     /// Every guardian is proven: nobody can cancel it any more.
     pub locked: bool,
+    /// How many guardians this request needs: all of them when `earlier`.
     pub threshold: u32,
+    /// The request starts before the last change of the head, the policy or the
+    /// home hub list.
+    pub earlier: bool,
     pub factor_count: usize,
     pub wait_seconds: u64,
     pub clock_started_at: Option<u64>,
@@ -714,15 +823,28 @@ pub struct RequestView {
 }
 
 pub async fn view(db: &PgPool, stored: StoredRequest) -> Result<RequestView, ApiErr> {
-    let policy = load_policy(db, &stored.request.identity_id).await?;
+    let basis = match identity_chain::load_chain(db, &stored.request.identity_id).await? {
+        Some(chain) if stored.is_open() => basis_of(db, &stored, &chain).await?,
+        _ => None,
+    };
+    let basis = match basis {
+        Some(b) => Some(b),
+        None => way_back::policy_of(db, &stored.request)
+            .await?
+            .map(|policy| Basis {
+                policy,
+                earlier: false,
+            }),
+    };
     let proofs = load_proofs(db, &stored.request_hash).await?;
     let vouch = load_vouch(db, &stored.request_hash).await?;
     Ok(RequestView {
         request_hash: stored.request_hash.clone(),
         state: stored.state.clone(),
         locked: stored.locked,
-        threshold: policy.as_ref().map_or(0, |p| p.threshold),
-        factor_count: policy.as_ref().map_or(0, |p| p.factors.len()),
+        threshold: basis.as_ref().map_or(0, |b| b.needed() as u32),
+        earlier: basis.as_ref().is_some_and(|b| b.earlier),
+        factor_count: basis.as_ref().map_or(0, |b| b.policy.factors.len()),
         wait_seconds: stored.wait_seconds as u64,
         clock_started_at: stored.clock_started_at.map(|t| t as u64),
         wait_ends_at: stored.wait_ends_at().map(|t| t as u64),
@@ -763,7 +885,7 @@ pub async fn announce(state: &Arc<AppState>, request_hash: &str) {
         Ok(Some(s)) if s.is_open() && s.clock_started_at.is_none() => s,
         _ => return,
     };
-    let Ok(Some(policy)) = load_policy(&state.db, &stored.request.identity_id).await else {
+    let Ok(Some(policy)) = way_back::policy_of(&state.db, &stored.request).await else {
         return;
     };
     let mut announced = stored.announced.clone();

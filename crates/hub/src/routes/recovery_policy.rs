@@ -14,6 +14,7 @@ use wavvon_identity::{FactorKind, RecoveryPolicy};
 use crate::auth::handlers::unix_timestamp;
 use crate::identity_chain;
 use crate::identity_recovery::{self as recovery, ApiErr};
+use crate::recovery_way_back as way_back;
 use crate::state::AppState;
 
 fn bad(msg: impl Into<String>) -> ApiErr {
@@ -36,14 +37,18 @@ pub async fn get_policy(
         .ok_or((StatusCode::NOT_FOUND, "No recovery policy".to_string()))
 }
 
+/// The longest wait a policy may ask for: a request holds its place until the
+/// wait is over.
+const MAX_WAIT_SECONDS: u64 = 90 * 86_400;
+
 fn normalized(url: &str) -> &str {
     url.trim_end_matches('/')
 }
 
 /// The checks every home hub applies to a policy: its own shape (at least two
-/// guardians, K in range, a wait of a day, no single hub able to reach K), the
-/// controller's signature in a live era, and the home hubs matching the
-/// designation this hub holds.
+/// guardians, K in range, a wait of 1 to 90 days, no single hub able to reach K), the
+/// controller's signature, the head of the chain carrying it, and the home hubs
+/// matching the designation this hub holds.
 pub async fn check_policy(
     state: &AppState,
     identity_id: &str,
@@ -58,6 +63,12 @@ pub async fn check_policy(
             format!("Refused policy: {e}"),
         )
     })?;
+    if policy.wait_seconds > MAX_WAIT_SECONDS {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("The wait is at most {} days", MAX_WAIT_SECONDS / 86_400),
+        ));
+    }
     let chain = identity_chain::require_chain(&state.db, identity_id).await?;
     let hash = policy.record_hash().map_err(|e| bad(e.to_string()))?;
     chain
@@ -68,6 +79,13 @@ pub async fn check_policy(
             &hash,
         )
         .map_err(|e| bad(format!("Bad policy: {e}")))?;
+    if !chain.anchors_policy(&hash) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The control chain does not carry that policy: transfer to a new controller key that does"
+                .to_string(),
+        ));
+    }
 
     let designation = recovery::load_designation(&state.db, identity_id)
         .await?
@@ -101,14 +119,13 @@ pub async fn check_policy(
 /// `PUT /identity/{id}/recovery-policy`: store a controller-signed policy.
 /// Unauthenticated like every personal-axis write (the master writes to every
 /// home hub and holds a session with at most one); the signature is the proof.
-/// A higher `sequence` replaces the stored one and voids every open request,
-/// and a locked request (every guardian proven) refuses it.
+/// A higher `sequence` replaces the stored one, which stays a way back for 30
+/// days, and a locked request (every guardian proven) refuses it.
 pub async fn put_policy(
     State(state): State<Arc<AppState>>,
     Path(identity_id): Path<String>,
     Json(policy): Json<RecoveryPolicy>,
 ) -> Result<StatusCode, ApiErr> {
-    check_policy(&state, &identity_id, &policy).await?;
     if recovery::has_locked_request(&state.db, &identity_id).await? {
         return Err((
             StatusCode::CONFLICT,
@@ -116,14 +133,11 @@ pub async fn put_policy(
                 .to_string(),
         ));
     }
-    let current: Option<i64> =
-        sqlx::query_scalar("SELECT sequence FROM recovery_policies WHERE identity_id = $1")
-            .bind(&identity_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(db_err)?;
-    if let Some(seq) = current {
-        if policy.sequence as i64 <= seq {
+    check_policy(&state, &identity_id, &policy).await?;
+    // A policy the head no longer carries is dead, and so is its sequence.
+    let held = way_back::current(&state.db, &identity_id).await?;
+    if let Some(seq) = held.as_ref().map(|h| h.policy.sequence) {
+        if policy.sequence <= seq {
             return Err((
                 StatusCode::CONFLICT,
                 format!("sequence must exceed current ({seq})"),
@@ -132,8 +146,11 @@ pub async fn put_policy(
     }
     crate::routes::recovery_guardians::check_factors_enrolled(&state, &identity_id, &policy)
         .await?;
+    if let Some(held) = &held {
+        way_back::remember(&state.db, &identity_id, held, unix_timestamp()).await?;
+    }
     store_policy(&state, &identity_id, &policy).await?;
-    recovery::void_open(&state.db, &identity_id, None).await?;
+    recovery::void_stale(&state.db, &identity_id, None).await?;
     Ok(StatusCode::OK)
 }
 
@@ -199,7 +216,7 @@ pub struct LookupHit {
 }
 
 /// `GET /identity/recovery-lookup?phrase_pubkey=`: the identities whose policy
-/// names this recovery-phrase key, for a device that holds only the words
+/// names this recovery-phrase key, or did up to 30 days ago, for a device that holds only the words
 /// (identity-recovery-flow.md §1, step 1). The policy is public already.
 pub async fn lookup(
     State(state): State<Arc<AppState>>,
@@ -209,11 +226,17 @@ pub async fn lookup(
         return Err(bad("phrase_pubkey must be 64 hex characters"));
     }
     let rows: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT k.identity_id, p.sequence FROM recovery_phrase_keys k
-           JOIN recovery_policies p ON p.identity_id = k.identity_id
-          WHERE k.phrase_pubkey = $1 ORDER BY k.identity_id LIMIT 20",
+        "SELECT identity_id, MAX(sequence) FROM (
+             SELECT k.identity_id, p.sequence FROM recovery_phrase_keys k
+               JOIN recovery_policies p ON p.identity_id = k.identity_id
+              WHERE k.phrase_pubkey = $1
+             UNION ALL
+             SELECT identity_id, (policy_json::jsonb->>'sequence')::BIGINT
+               FROM recovery_way_backs WHERE $1 = ANY(phrase_keys) AND until > $2
+         ) t GROUP BY identity_id ORDER BY identity_id LIMIT 20",
     )
     .bind(q.phrase_pubkey.to_ascii_lowercase())
+    .bind(unix_timestamp())
     .fetch_all(&state.db)
     .await
     .map_err(db_err)?;

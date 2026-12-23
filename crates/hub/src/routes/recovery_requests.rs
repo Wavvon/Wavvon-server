@@ -11,10 +11,12 @@ use serde::Serialize;
 use wavvon_identity::{FactorProof, RecoveryCancel, RecoveryRequest};
 
 use crate::identity_recovery::{self as recovery, ApiErr, Origin, RequestView};
+use crate::recovery_way_back as way_back;
 use crate::state::AppState;
 
-async fn hubs_to_inform(state: &AppState, identity_id: &str) -> Vec<String> {
-    match recovery::load_policy(&state.db, identity_id).await {
+/// The other home hubs of the policy a request was made against.
+async fn hubs_to_inform(state: &AppState, req: &RecoveryRequest) -> Vec<String> {
+    match way_back::policy_of(&state.db, req).await {
         Ok(Some(policy)) => recovery::other_hubs(state, &policy),
         _ => Vec::new(),
     }
@@ -63,6 +65,17 @@ pub async fn post_federated_request(
     open(&state, &identity_id, req, Origin::Forwarded).await
 }
 
+/// `GET /identity/{id}/recovery/earlier`: the policies a recovery may still
+/// start from after a change, newest first. Public like the policy itself: a
+/// recovering device has no session.
+pub async fn list_earlier(
+    State(state): State<Arc<AppState>>,
+    Path(identity_id): Path<String>,
+) -> Result<Json<Vec<way_back::EarlierView>>, ApiErr> {
+    let now = crate::auth::handlers::unix_timestamp();
+    Ok(Json(way_back::usable(&state.db, &identity_id, now).await?))
+}
+
 /// `GET /identity/{id}/recovery/requests`: the requests still open here.
 pub async fn list_requests(
     State(state): State<Arc<AppState>>,
@@ -100,7 +113,7 @@ pub(crate) async fn prove(
     if outcome.stored {
         recovery::forward_proof(
             state,
-            hubs_to_inform(state, identity_id).await,
+            hubs_to_inform(state, &stored.request).await,
             identity_id.to_string(),
             request_id.to_string(),
             proof,
@@ -147,12 +160,13 @@ async fn cancel(
 ) -> Result<Json<CancelAnswer>, ApiErr> {
     let changed = recovery::accept_cancel(state, identity_id, &cancel).await?;
     if changed {
-        recovery::forward_cancel(
-            state,
-            hubs_to_inform(state, identity_id).await,
-            identity_id.to_string(),
-            cancel,
-        );
+        let known = recovery::load_request_by_hash(&state.db, &cancel.request_hash).await?;
+        let hubs = match (&known, recovery::load_policy(&state.db, identity_id).await?) {
+            (Some(stored), _) => hubs_to_inform(state, &stored.request).await,
+            (None, Some(policy)) => recovery::other_hubs(state, &policy),
+            (None, None) => Vec::new(),
+        };
+        recovery::forward_cancel(state, hubs, identity_id.to_string(), cancel);
     }
     Ok(Json(CancelAnswer {
         outcome: if changed { "stored" } else { "unchanged" },

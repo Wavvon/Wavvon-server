@@ -590,6 +590,186 @@ async fn verify_with_a_subkey_cert_speaks_for_the_master() {
     assert_eq!(stored.as_deref(), Some(master.id.as_str()));
 }
 
+/// A recovery of `chain` under a policy its head carries, two phrases and a hub.
+fn recovery_on(
+    chain: &wavvon_identity::ControlChain,
+    policy: wavvon_identity::RecoveryPolicy,
+    phrases: &[wavvon_identity::RecoveryPhrase; 2],
+    hub: &Identity,
+) -> wavvon_identity::ControlRecord {
+    use wavvon_identity::{
+        ControlRecord, ControllerKey, RecoveryEvidence, RecoveryRequest, RecoveryVouch,
+    };
+    let controller = ControllerKey::generate();
+    let subkey = Identity::generate().public_key_hex();
+    let (id, key) = (chain.identity_id().to_string(), hub.public_key_hex());
+    let policy_hash = policy.record_hash().unwrap();
+    let list = "ab".repeat(32);
+    let opened_at = 1_700_001_000;
+    let bytes = RecoveryRequest::signing_bytes(
+        &id,
+        "r",
+        &key,
+        chain.sequence(),
+        &policy_hash,
+        &list,
+        &controller.public_key_hex(),
+        &subkey,
+        "new",
+        opened_at,
+    );
+    let request = RecoveryRequest {
+        identity_id: id,
+        request_id: "r".into(),
+        running_hub: key.clone(),
+        based_on_seq: chain.sequence(),
+        policy_hash,
+        home_hubs_hash: list,
+        new_controller: controller.public_key_hex(),
+        new_subkey: subkey.clone(),
+        device_label: "new".into(),
+        opened_at,
+        signature: controller.sign_hex(&bytes),
+    };
+    let request_hash = request.request_hash().unwrap();
+    let factor_ids = vec!["p0".to_string(), "p1".to_string()];
+    let vouched_at = opened_at + 86_400;
+    let signature = hex::encode(
+        hub.sign(&RecoveryVouch::signing_bytes(
+            &key,
+            &request_hash,
+            &factor_ids,
+            opened_at,
+            vouched_at,
+        ))
+        .to_bytes(),
+    );
+    let proofs = vec![
+        phrases[0].prove(&request_hash, "p0"),
+        phrases[1].prove(&request_hash, "p1"),
+    ];
+    let evidence = RecoveryEvidence {
+        request,
+        policy,
+        proofs,
+        vouch: RecoveryVouch {
+            hub_pubkey: key,
+            request_hash,
+            factor_ids,
+            opened_at,
+            vouched_at,
+            signature,
+        },
+    };
+    ControlRecord::recovery(chain.head(), &controller, &subkey, evidence, vouched_at + 1).unwrap()
+}
+
+/// A recovery and a longer branch of transfers off the same record: the farm
+/// ends on the recovery, and the sessions opened before it are over.
+#[tokio::test]
+async fn a_recovery_replaces_a_transfer_and_ends_its_sessions() {
+    use wavvon_identity::{
+        ControlChain, ControlRecord, ControllerKey, Factor, FactorKind, PolicyHub, RecoveryPhrase,
+        RecoveryPolicy,
+    };
+    let owner = Owner::new();
+    let id = owner.id.clone();
+    let device = owner.new.subkey.public_key_hex();
+    let hub = Identity::generate();
+    let phrases = [RecoveryPhrase::generate(), RecoveryPhrase::generate()];
+    let mut policy = RecoveryPolicy {
+        identity_id: id.clone(),
+        control_seq: 0,
+        sequence: 1,
+        threshold: 2,
+        wait_seconds: 86_400,
+        home_hubs: vec![PolicyHub {
+            url: "http://hub.test".into(),
+            hub_pubkey: hub.public_key_hex(),
+        }],
+        factors: phrases
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Factor {
+                factor_id: format!("p{i}"),
+                kind: FactorKind::Phrase,
+                admin_hub: None,
+                public_data: vec![p.public_key_hex(), p.dh_public_key_hex()],
+            })
+            .collect(),
+        issued_at: 1_700_000_001,
+        signature: String::new(),
+    };
+    policy.signature = owner
+        .new
+        .controller
+        .sign_hex(&RecoveryPolicy::signing_bytes(
+            &id,
+            0,
+            1,
+            2,
+            86_400,
+            &policy.home_hubs,
+            &policy.factors,
+            policy.issued_at,
+        ));
+    let transfer = |from: &ControlChain, key: &ControllerKey, carried: Vec<String>| {
+        let next = ControllerKey::generate();
+        let record = ControlRecord::transfer(
+            from.head(),
+            key,
+            &next.public_key_hex(),
+            &device,
+            vec![device.clone()],
+            carried,
+            1_700_000_002,
+        )
+        .unwrap();
+        let mut chain = from.clone();
+        chain.push(record).unwrap();
+        (chain, next)
+    };
+    let genesis = ControlChain::from_genesis(owner.new.genesis.clone()).unwrap();
+    let (saved, key) = transfer(
+        &genesis,
+        &owner.new.controller,
+        vec![policy.record_hash().unwrap()],
+    );
+    let (moved, key) = transfer(&saved, &key, vec![]);
+    let (moved, _) = transfer(&moved, &key, vec![]);
+    let mut back = saved.clone();
+    back.push(recovery_on(&saved, policy, &phrases, &hub))
+        .unwrap();
+
+    let (_, state, _guard) = setup().await;
+    sqlx::query("INSERT INTO farm_users (public_key, master_pubkey, first_seen_at, last_seen_at) VALUES ('old', $1, 0, 0)")
+        .bind(&id).execute(&state.db).await.unwrap();
+    sqlx::query("INSERT INTO farm_sessions (jti, public_key, issued_at, expires_at) VALUES ('j', 'old', 0, 9999999999)")
+        .execute(&state.db).await.unwrap();
+    let judge = |chain: &ControlChain| {
+        let (db, id, records) = (state.db.clone(), id.clone(), chain.records().to_vec());
+        async move {
+            wavvon_farm::routes::revoke::judge_chain(&db, &id, Some(&records))
+                .await
+                .unwrap()
+                .head()
+                .clone()
+        }
+    };
+    let ended = || async {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT revoked_at FROM farm_sessions WHERE jti = 'j'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap()
+            .is_some()
+    };
+    assert_eq!(&judge(&moved).await, moved.head());
+    assert!(!ended().await);
+    assert_eq!(&judge(&back).await, back.head());
+    assert!(ended().await);
+    assert_eq!(&judge(&moved).await, back.head());
+}
+
 #[tokio::test]
 async fn verify_rejects_a_cert_issued_for_another_key() {
     let (server, _, _guard) = setup().await;
