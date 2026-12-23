@@ -2240,6 +2240,10 @@
     "template": "This hub does not hold the authenticator secret of that factor"
   },
   {
+    "code": "this_hub_does_not_know_where_to_deliver",
+    "template": "This hub does not know where to deliver to this person"
+  },
+  {
     "code": "this_hub_does_not_publish_its",
     "template": "This hub does not publish its ban list"
   },

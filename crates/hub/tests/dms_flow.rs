@@ -414,6 +414,80 @@ async fn dm_delivered_across_hubs() {
     assert_eq!(arr[0]["sender"], alice.public_key_hex());
 }
 
+async fn member_hub(
+    state: &wavvon_hub::state::AppState,
+    conversation_id: &str,
+    key: &str,
+) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT hub_url FROM conversation_members WHERE conversation_id = $1 AND public_key = $2",
+    )
+    .bind(conversation_id)
+    .bind(key)
+    .fetch_one(&state.db)
+    .await
+    .unwrap()
+}
+
+/// Wavvon-server#738: Alice meets Bob on hub B, but Bob's home hub is C. Her hub
+/// has never seen him, and asks B, where he published his list.
+#[tokio::test]
+async fn a_first_dm_goes_to_the_home_hub_published_where_they_met() {
+    let (hub_a, hub_a_state, _a_guard) = start_real_hub("hub-a").await;
+    let (hub_b, hub_b_state, _b_guard) = start_real_hub("hub-b").await;
+    let (hub_c, hub_c_state, _c_guard) = start_real_hub("hub-c").await;
+    *hub_a_state.canonical_url.write().await = Some(hub_a.clone());
+    let client = reqwest::Client::new();
+
+    use crate::device_keys_flow::{http_device_token, join_and_designate, Owner};
+    let alice = Identity::generate();
+    let alice_token = authenticate_http(&hub_a, &alice).await;
+    let bob = Owner::new();
+    for hub in [&hub_b, &hub_c] {
+        join_and_designate(hub, &bob, std::slice::from_ref(&hub_c)).await;
+    }
+
+    let conv: ConversationResponse = client
+        .post(format!("{hub_a}/conversations"))
+        .bearer_auth(&alice_token)
+        .json(&json!({ "members": [bob.id], "member_hubs": { bob.id.clone(): hub_b } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let body = common::signed_dm_body(&alice, &conv.id, &conv.conv_type, "hi", &conv.members);
+    let sent = client
+        .post(format!("{hub_a}/conversations/{}/messages", conv.id))
+        .bearer_auth(&alice_token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), reqwest::StatusCode::CREATED);
+
+    let bob_token = http_device_token(
+        &hub_c,
+        &bob.master_device,
+        &bob.master_cert(),
+        &bob.records(),
+    )
+    .await;
+    let got = wait_for_federated_dms(&client, &hub_a_state, &hub_c, &bob_token, &conv.id, 1).await;
+    assert_eq!(got[0]["content"], "hi");
+    // Bob's hub knows where to answer, and B never saw the message.
+    assert_eq!(
+        member_hub(&hub_c_state, &conv.id, &alice.public_key_hex()).await,
+        Some(hub_a.clone())
+    );
+    let on_b: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dm_messages")
+        .fetch_one(&hub_b_state.db)
+        .await
+        .unwrap();
+    assert_eq!(on_b, 0);
+}
+
 /// Wavvon-server#738: with no address for someone who is not here, the sender is
 /// told; opening the conversation again with the address repairs it.
 #[tokio::test]
@@ -1395,7 +1469,8 @@ async fn federated_dm_accepts_registered_peer_hub() {
 async fn an_accepting_hub_mirrors_a_dm_to_the_other_home_hubs() {
     let (hub_a, hub_a_state, _hub_a_guard) = start_real_hub("hub-a").await;
     let (hub_b, hub_b_state, _hub_b_guard) = start_real_hub("hub-b").await;
-    let (hub_c, _hub_c_state, _hub_c_guard) = start_real_hub("hub-c").await;
+    let (hub_c, hub_c_state, _hub_c_guard) = start_real_hub("hub-c").await;
+    *hub_a_state.canonical_url.write().await = Some(hub_a.clone());
     let client = reqwest::Client::new();
 
     use crate::device_keys_flow::{http_device_token, join_and_designate, Owner};
@@ -1430,6 +1505,18 @@ async fn an_accepting_hub_mirrors_a_dm_to_the_other_home_hubs() {
         .unwrap();
     assert!(resp.status().is_success());
     let conv: ConversationResponse = resp.json().await.unwrap();
+    // The list her hub holds is an old one with B alone: with the current one
+    // it would deliver to both hubs itself.
+    sqlx::query(
+        "INSERT INTO home_hub_designations
+         (identity_id, hubs_json, issued_at, sequence, signature, updated_at)
+         VALUES ($1, $2, 1, 1, 'test', 1)",
+    )
+    .bind(&bob.id)
+    .bind(serde_json::to_string(&vec![hub_b.clone()]).unwrap())
+    .execute(&hub_a_state.db)
+    .await
+    .unwrap();
 
     let content = "you should see this on either hub";
     let sig = common::signed_dm_body(&alice, &conv.id, &conv.conv_type, content, &conv.members);
@@ -1463,6 +1550,12 @@ async fn an_accepting_hub_mirrors_a_dm_to_the_other_home_hubs() {
         "the other home hub should have the message too"
     );
     assert_eq!(arr[0]["content"], content);
+
+    // The copy says where Alice is reached, not where the copy came from.
+    assert_eq!(
+        member_hub(&hub_c_state, &conv.id, &alice.public_key_hex()).await,
+        Some(hub_a.clone())
+    );
 
     // And C does not forward it onward: a copy is one hop, or n hubs cost n²
     // deliveries before dedupe settles.

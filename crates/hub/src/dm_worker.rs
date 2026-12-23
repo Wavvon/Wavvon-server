@@ -141,6 +141,24 @@ pub async fn tick(state: &AppState) -> Result<(), sqlx::Error> {
 
         // A copy stays a copy across retries — see the `mirror` column.
         envelope.mirror = row.mirror;
+        // A copy of someone else's message says where *they* are reached, or
+        // the hub that gets it can neither find their keys nor answer (#738).
+        if row.mirror {
+            let sender_hub: Option<String> = sqlx::query_scalar(
+                "SELECT cm.hub_url FROM conversation_members cm
+                 WHERE cm.conversation_id = $1 AND cm.public_key = $2
+                   AND NOT EXISTS (SELECT 1 FROM users u
+                                   WHERE u.public_key = cm.public_key AND u.is_member)",
+            )
+            .bind(&envelope.conversation_id)
+            .bind(&envelope.sender)
+            .fetch_optional(&state.db)
+            .await?
+            .flatten();
+            if sender_hub.is_some() {
+                envelope.sender_hub_url = sender_hub;
+            }
+        }
 
         match super::routes::dms::deliver_federated_dm_public(
             state,

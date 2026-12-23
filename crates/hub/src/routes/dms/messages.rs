@@ -975,9 +975,9 @@ async fn queue_sender_mirrors(state: &AppState, sender: &str, message_id: &str, 
     }
 }
 
-/// Where the sender lives, for looking up its devices later (#704): an
-/// original delivery comes from the sender's own hub. A mirror comes from the
-/// recipient's other home hub, which says nothing about the sender.
+/// Where the sender lives, for looking up its devices and answering (#704). A
+/// mirror passes on the address the forwarding hub had, so it only fills a gap
+/// and never one for a person who is a member here (#738).
 async fn record_sender_hub(
     state: &AppState,
     req: &FederatedDmRequest,
@@ -985,16 +985,16 @@ async fn record_sender_hub(
     let Some(url) = req.sender_hub_url.as_deref().filter(|u| !u.is_empty()) else {
         return Ok(());
     };
-    if req.mirror {
-        return Ok(());
-    }
     sqlx::query(
         "UPDATE conversation_members SET hub_url = $3
-          WHERE conversation_id = $1 AND public_key = $2",
+          WHERE conversation_id = $1 AND public_key = $2
+            AND (NOT $4 OR (hub_url IS NULL AND NOT EXISTS (
+                SELECT 1 FROM users WHERE public_key = $2 AND is_member)))",
     )
     .bind(&req.conversation_id)
     .bind(&req.sender)
     .bind(url.trim_end_matches('/'))
+    .bind(req.mirror)
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -1073,28 +1073,26 @@ pub(super) async fn delivery_urls(
     // mirror path uses — reading only `users.identity_id` here meant
     // a member whose cert was registered without a re-auth got mirrored
     // to but never fanned out to.
-    let identity_id: Option<String> = master_of(state, &m.public_key).await;
-
-    // Step 2: if a master is known, try the designation table.
-    let designation_urls: Option<Vec<String>> = if let Some(ref mpk) = identity_id {
-        let hubs_json: Option<String> = sqlx::query_scalar(
-            "SELECT hubs_json FROM home_hub_designations WHERE identity_id = $1",
-        )
-        .bind(mpk)
-        .fetch_optional(&state.db)
+    // Someone met on another hub has no link here at all; the key they are
+    // known by is their identity id, as it is for a friend request.
+    let identity_id = master_of(state, &m.public_key)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        .unwrap_or_else(|| m.public_key.clone());
 
-        hubs_json.and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok())
-    } else {
-        None
-    };
+    // Step 2: try the designation table.
+    let hubs_json: Option<String> =
+        sqlx::query_scalar("SELECT hubs_json FROM home_hub_designations WHERE identity_id = $1")
+            .bind(&identity_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let designation_urls = hubs_json.and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok());
 
     // A remote member's designation is not stored here; their own hub
     // is the authority, so ask it (alliance-member-discovery.md §5).
-    let designation_urls = match (designation_urls, &identity_id, &m.hub_url) {
-        (None, Some(mpk), Some(url)) => fetch_remote_designation(state, url, mpk).await,
-        (local, _, _) => local,
+    let designation_urls = match (designation_urls, &m.hub_url) {
+        (None, Some(url)) => fetch_remote_designation(state, url, &identity_id).await,
+        (local, _) => local,
     };
 
     // Step 3: use the designation list, or fall back to the stored hub_url.
