@@ -9,7 +9,9 @@ use crate::routes::dm_models::*;
 use crate::routes::paging::PageQuery;
 use crate::state::AppState;
 
-use super::models::{dm_conversation_id, ensure_user_stub, find_existing_dm, ConvRow};
+use super::models::{
+    dm_conversation_id, ensure_user_stub, find_existing_dm, members_and_names, ConvRow,
+};
 
 pub async fn create_conversation(
     State(state): State<Arc<AppState>>,
@@ -84,12 +86,17 @@ pub async fn create_conversation(
         removed: vec![],
     });
 
+    let (_, member_names) = members_and_names(&state.db, &id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
     Ok((
         StatusCode::CREATED,
         Json(ConversationResponse {
             id,
             conv_type: conv_type.to_string(),
             members: all_members,
+            member_names,
             created_at: now,
             last_activity_at: now,
         }),
@@ -123,13 +130,9 @@ pub async fn list_conversations(
 
     let mut result = Vec::new();
     for row in rows {
-        let members: Vec<String> = sqlx::query_scalar(
-            "SELECT public_key FROM conversation_members WHERE conversation_id = $1",
-        )
-        .bind(&row.id)
-        .fetch_all(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        let (members, member_names) = members_and_names(&state.db, &row.id)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
         // Last activity = most recent dm_message in this conversation, or
         // the conversation creation time if there are no messages yet.
@@ -146,6 +149,7 @@ pub async fn list_conversations(
             id: row.id,
             conv_type: row.conv_type,
             members,
+            member_names,
             created_at: row.created_at,
             last_activity_at: last_msg.unwrap_or(row.created_at),
         });
@@ -177,13 +181,9 @@ pub async fn get_conversation(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
     .ok_or((StatusCode::NOT_FOUND, "Conversation not found".to_string()))?;
 
-    let members: Vec<String> = sqlx::query_scalar(
-        "SELECT public_key FROM conversation_members WHERE conversation_id = $1",
-    )
-    .bind(&row.id)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let (members, member_names) = members_and_names(&state.db, &row.id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     let last_msg: Option<i64> =
         sqlx::query_scalar("SELECT MAX(created_at) FROM dm_messages WHERE conversation_id = $1")
@@ -197,6 +197,7 @@ pub async fn get_conversation(
         id: row.id,
         conv_type: row.conv_type,
         members,
+        member_names,
         created_at: row.created_at,
         last_activity_at: last_msg.unwrap_or(row.created_at),
     }))

@@ -16,6 +16,10 @@ pub struct ConversationResponse {
     pub id: String,
     pub conv_type: String,
     pub members: Vec<String>,
+    /// Name of each member this hub knows one for, by key: their name here,
+    /// else the one their own hub delivered with a message.
+    #[serde(default)]
+    pub member_names: HashMap<String, String>,
     pub created_at: i64,
     /// Most recent message timestamp; falls back to created_at when the
     /// conversation has no messages yet. Used by the client to sort the
@@ -93,6 +97,10 @@ pub struct FederatedDmRequest {
     pub conversation_id: String,
     pub conv_type: String,
     pub sender: String,
+    /// The sender's name on the sending hub, shown where the sender has none
+    /// of their own. A claim of that hub, not signed by the sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
     pub members: Vec<String>,
     pub content: Option<String>,
     #[serde(default)]

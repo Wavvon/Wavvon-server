@@ -13,6 +13,9 @@ const PLAINTEXT_CLOCK_SKEW_SECS: i64 = 300;
 /// replay rather than a late delivery.
 const PLAINTEXT_MAX_AGE_SECS: i64 = 30 * 24 * 3600;
 
+/// The longest sender name kept from another hub's delivery.
+const SENDER_NAME_MAX_CHARS: usize = 64;
+
 use crate::auth::middleware::{AuthUser, PeerHub};
 use crate::routes::dm_models::*;
 use crate::state::{AppState, DmEvent};
@@ -20,7 +23,8 @@ use crate::state::{AppState, DmEvent};
 use super::devices::check_slot_coverage;
 use super::keys::{check_envelope_shape, verify_envelope_sender, verify_tiered_signature};
 use super::models::{
-    ensure_user_stub, load_members, parse_dm_attachments, ConvMember, DmMessageRow,
+    ensure_user_stub, load_members, members_and_names, parse_dm_attachments, ConvMember,
+    DmMessageRow,
 };
 
 pub async fn send_dm(
@@ -345,6 +349,7 @@ pub async fn send_dm(
             conversation_id: conversation_id.clone(),
             conv_type: conv_type.clone(),
             sender: user.public_key.clone(),
+            sender_name: sender_name.clone(),
             members: member_keys.clone(),
             content: req.content.clone(),
             attachments: req.attachments.clone(),
@@ -481,7 +486,8 @@ pub async fn list_dm_messages(
     // back to ascending — the clients render oldest-first and prepend when
     // paging backwards.
     let mut rows = sqlx::query_as::<_, DmMessageRow>(
-        "SELECT m.id, m.conversation_id, m.sender, u.display_name as sender_name,
+        "SELECT m.id, m.conversation_id, m.sender,
+                COALESCE(NULLIF(u.display_name, ''), cm.display_name) AS sender_name,
                 m.content, m.attachments, m.created_at,
                 COALESCE(m.is_encrypted, FALSE) AS is_encrypted,
                 m.ciphertext_json,
@@ -491,6 +497,8 @@ pub async fn list_dm_messages(
                 ) AS delivery_failed
          FROM dm_messages m
          LEFT JOIN users u ON u.public_key = m.sender
+         LEFT JOIN conversation_members cm
+                ON cm.conversation_id = m.conversation_id AND cm.public_key = m.sender
          WHERE m.conversation_id = $1
            AND ($2::text IS NULL OR (m.created_at, m.seq) <
                 ((SELECT created_at FROM dm_messages WHERE id = $2),
@@ -738,6 +746,23 @@ pub async fn receive_federated_dm(
 
     ensure_user_stub(&state.db, &req.sender, req.created_at).await?;
     record_sender_hub(&state, &req).await?;
+    let delivered_name: Option<String> = req
+        .sender_name
+        .as_deref()
+        .map(|n| n.trim().chars().take(SENDER_NAME_MAX_CHARS).collect())
+        .filter(|n: &String| !n.is_empty());
+    if let Some(name) = &delivered_name {
+        sqlx::query(
+            "UPDATE conversation_members SET display_name = $1
+             WHERE conversation_id = $2 AND public_key = $3",
+        )
+        .bind(name)
+        .bind(&req.conversation_id)
+        .bind(&req.sender)
+        .execute(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    }
 
     if is_encrypted {
         let env = req.encrypted_envelope.as_ref().ok_or((
@@ -780,14 +805,21 @@ pub async fn receive_federated_dm(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     }
 
-    // Broadcast to any local members connected via WS.
-    let sender_name: Option<String> =
-        sqlx::query_scalar("SELECT display_name FROM users WHERE public_key = $1")
-            .bind(&req.sender)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
+    // Broadcast to any local members connected via WS. A conversation this
+    // delivery created is announced first, as create_conversation does: a
+    // connection drops the events of a conversation it does not know.
+    if conv_exists.is_none() {
+        let _ = state.dm_tx.send(DmEvent::MemberChanged {
+            conversation_id: req.conversation_id.clone(),
+            actor: req.sender.clone(),
+            added: req.members.clone(),
+            removed: vec![],
+        });
+    }
+    let sender_name = members_and_names(&state.db, &req.conversation_id)
+        .await
+        .ok()
+        .and_then(|(_, mut names)| names.remove(&req.sender));
 
     let ws_content = if is_encrypted {
         "[encrypted]".to_string()

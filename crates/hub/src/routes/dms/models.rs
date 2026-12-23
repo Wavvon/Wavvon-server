@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use axum::http::StatusCode;
 
 use crate::routes::chat_models::Attachment;
@@ -92,6 +94,28 @@ pub async fn ensure_user_stub(
     Ok(())
 }
 
+/// Every member of a conversation, and the name of each one that has one: their
+/// name on this hub, else the one their own hub delivered with a message.
+pub async fn members_and_names(
+    db: &sqlx::PgPool,
+    conversation_id: &str,
+) -> Result<(Vec<String>, HashMap<String, String>), sqlx::Error> {
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT cm.public_key, COALESCE(NULLIF(u.display_name, ''), cm.display_name)
+         FROM conversation_members cm
+         LEFT JOIN users u ON u.public_key = cm.public_key
+         WHERE cm.conversation_id = $1",
+    )
+    .bind(conversation_id)
+    .fetch_all(db)
+    .await?;
+    let names = rows
+        .iter()
+        .filter_map(|(key, name)| Some((key.clone(), name.clone()?)))
+        .collect();
+    Ok((rows.into_iter().map(|(key, _)| key).collect(), names))
+}
+
 pub async fn load_members(
     state: &AppState,
     conversation_id: &str,
@@ -150,10 +174,14 @@ pub async fn find_existing_dm(
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
+            let (_, member_names) = members_and_names(&state.db, &conv.id)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
             return Ok(Some(ConversationResponse {
                 id: conv.id,
                 conv_type: conv.conv_type,
                 members: vec![user_a.to_string(), user_b.to_string()],
+                member_names,
                 created_at: conv.created_at,
                 last_activity_at: conv.created_at,
             }));

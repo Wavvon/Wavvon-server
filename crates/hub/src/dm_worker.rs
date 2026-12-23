@@ -251,12 +251,8 @@ async fn load_envelope(
         .fetch_one(&state.db)
         .await?;
 
-    let members: Vec<String> = sqlx::query_scalar(
-        "SELECT public_key FROM conversation_members WHERE conversation_id = $1",
-    )
-    .bind(&msg.1)
-    .fetch_all(&state.db)
-    .await?;
+    let (members, mut names) = crate::routes::dms::members_and_names(&state.db, &msg.1).await?;
+    let sender_name = names.remove(&msg.2);
 
     let attachments = msg
         .4
@@ -304,6 +300,7 @@ async fn load_envelope(
         conversation_id: msg.1,
         conv_type,
         sender: msg.2,
+        sender_name,
         members,
         content: msg.3,
         attachments,

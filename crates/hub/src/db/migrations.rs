@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 63;
+pub const SCHEMA_VERSION: i32 = 64;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1450,6 +1450,16 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                      last_error TEXT,
                      created_at BIGINT NOT NULL
                  )",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        64 => {
+            // The name a DM peer has on the hub that delivers for them
+            // (Wavvon-server#736). It belongs to the conversation, not to
+            // `users`: a name there says the person has a profile on this hub.
+            sqlx::query(
+                "ALTER TABLE conversation_members ADD COLUMN IF NOT EXISTS display_name TEXT",
             )
             .execute(&mut *conn)
             .await?;
