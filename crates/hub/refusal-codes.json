@@ -972,6 +972,10 @@
     "template": "hidden_badges must be {} non-empty ids or fewer"
   },
   {
+    "code": "home_hub_does_not_know_where_to",
+    "template": "Not sent: your home hub does not know where to reach this person. Open the message again from a hub you both use."
+  },
+  {
     "code": "hub_is_not_a_hub_this",
     "template": "hub is not a hub this one knows"
   },
@@ -2238,10 +2242,6 @@
   {
     "code": "this_hub_does_not_hold_the",
     "template": "This hub does not hold the authenticator secret of that factor"
-  },
-  {
-    "code": "this_hub_does_not_know_where_to_deliver",
-    "template": "This hub does not know where to deliver to this person"
   },
   {
     "code": "this_hub_does_not_publish_its",

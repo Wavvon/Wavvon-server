@@ -99,7 +99,7 @@ pub async fn send_dm(
         if m.public_key != user.public_key && !has_route(&state, m).await? {
             return Err((
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "This hub does not know where to deliver to this person".to_string(),
+                "Not sent: your home hub does not know where to reach this person. Open the message again from a hub you both use.".to_string(),
             ));
         }
     }
