@@ -373,10 +373,10 @@ pub async fn put_designation(
         return Err(bad("identity_id mismatch between URL and body"));
     }
     if body.hubs.len() > MAX_HOME_HUBS {
-        return Err(bad(format!(
-            "An identity has at most {} home hubs",
-            MAX_HOME_HUBS
-        )));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("An identity has at most {MAX_HOME_HUBS} home hubs"),
+        ));
     }
     if !identity_is_known_here(&state.db, &identity_id).await? {
         return Err(unknown_identity());
