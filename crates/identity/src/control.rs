@@ -544,7 +544,7 @@ pub struct ControlPin {
 pub enum PinVerdict {
     Same,
     Advances,
-    /// Same sequence, another head: a fork to settle with [`fork_winner`].
+    /// Not a continuation of the pinned head: settle it with [`preferred_chain`].
     Fork,
 }
 
@@ -557,26 +557,35 @@ impl ControlPin {
         })
     }
 
-    /// Refuses a chain below the pinned sequence (a hub behind or hiding).
+    /// Refuses a chain below the pinned sequence (a hub behind or hiding),
+    /// unless it holds a recovery: that one may have replaced a longer branch,
+    /// so it is a fork to settle against the chain the pin was taken from.
     pub fn check(&self, chain: &ControlChain) -> Result<PinVerdict> {
         if chain.identity_id != self.identity_id {
             bail!("chain is for another identity");
         }
         let seq = chain.sequence();
         if seq < self.sequence {
+            if chain
+                .records
+                .iter()
+                .any(|r| r.kind == ControlKind::Recovery)
+            {
+                return Ok(PinVerdict::Fork);
+            }
             bail!(
                 "rollback: head {} is below the pinned {}",
                 seq,
                 self.sequence
             );
         }
-        if seq > self.sequence {
-            return Ok(PinVerdict::Advances);
+        if chain.records[self.sequence as usize].hash()? != self.head_hash {
+            return Ok(PinVerdict::Fork);
         }
-        Ok(if chain.head_hash()? == self.head_hash {
-            PinVerdict::Same
+        Ok(if seq > self.sequence {
+            PinVerdict::Advances
         } else {
-            PinVerdict::Fork
+            PinVerdict::Same
         })
     }
 }

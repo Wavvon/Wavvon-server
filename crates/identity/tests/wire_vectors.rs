@@ -993,6 +993,8 @@ fn a_recovery_wins_over_a_transfer_with_a_lower_hash() {
     .unwrap();
     long.push(next).unwrap();
     let full = full_chain();
+    let pin = ControlPin::of(&long).unwrap();
+    assert_eq!(pin.check(&full).unwrap(), PinVerdict::Fork);
     let head = full.head_hash().unwrap();
     for best in [
         preferred_chain(full.clone(), long.clone()),
