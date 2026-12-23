@@ -191,6 +191,11 @@ pub const CAPABILITIES: &[&str] = &[
     // an older hub `member.joined` still means a voice join, so an app must
     // not treat it as a greeting trigger without this string.
     "events.member.joined",
+    // Friend requests, accepts and removals travel to both people's home
+    // hubs (Wavvon-server#733). An older hub records a request carrying a
+    // `hub_url` as accepted on the sender's side alone, so a client sends
+    // one only with this.
+    "friends.federated",
     // `/info` carries `created_at` (unix seconds): when the hub was created,
     // for the hub card. Omitted when unknown, so a client shows the date only
     // where the field can be present.
