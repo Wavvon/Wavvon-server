@@ -451,10 +451,32 @@ pub async fn accept_request(
     if inserted == 0 {
         return Err(conflict("That request id is taken"));
     }
+    close_replaced(&state.db, identity_id, &req.new_controller).await?;
     let stored = load_request_by_hash(&state.db, &hash)
         .await?
         .ok_or_else(|| db_err("request vanished"))?;
     Ok((stored, true))
+}
+
+/// One device recovers with one request: of those signed by the same new
+/// controller only the newest stays open, whatever order they arrive in. One
+/// that proved every guardian stays.
+async fn close_replaced(
+    db: &PgPool,
+    identity_id: &str,
+    new_controller: &str,
+) -> Result<(), ApiErr> {
+    let mut own: Vec<StoredRequest> = list_open(db, identity_id)
+        .await?
+        .into_iter()
+        .filter(|s| s.request.new_controller == new_controller)
+        .collect();
+    let newest = own.iter().map(|s| s.request.opened_at).max();
+    own.retain(|s| !s.locked && Some(s.request.opened_at) != newest);
+    for stored in own {
+        void(db, &stored.request_hash).await?;
+    }
+    Ok(())
 }
 
 /// Why a request that nothing here answers for is refused.

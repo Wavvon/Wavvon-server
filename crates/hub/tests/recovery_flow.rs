@@ -122,9 +122,20 @@ impl Claimant {
         running_hub: &str,
         request_id: &str,
     ) -> RecoveryRequest {
+        self.request_at(owner, policy, list, running_hub, request_id, now())
+    }
+
+    fn request_at(
+        &self,
+        owner: &Owner,
+        policy: &RecoveryPolicy,
+        list: &HomeHubList,
+        running_hub: &str,
+        request_id: &str,
+        opened_at: u64,
+    ) -> RecoveryRequest {
         let policy_hash = policy.record_hash().unwrap();
         let home_hubs_hash = list.record_hash().unwrap();
-        let opened_at = now();
         let new_subkey = self.subkey.public_key_hex();
         let bytes = RecoveryRequest::signing_bytes(
             &owner.id,
@@ -327,6 +338,35 @@ async fn a_policy_is_stored_served_and_found_by_its_phrase_key() {
         .await
         .json();
     assert_eq!(none, json!([]));
+}
+
+#[tokio::test]
+async fn a_device_that_starts_over_leaves_one_request_open() {
+    let t = one_hub(3, 2).await;
+    let me = Claimant::new();
+    let mut requests = Vec::new();
+    // The middle one arrives last, as it can from another home hub.
+    for (id, opened_at) in [("first", 0), ("third", 2), ("second", 1)] {
+        let req = me.request_at(
+            &t.owner,
+            &t.policy,
+            &t.list,
+            &t.hub_key,
+            id,
+            now() - 5 + opened_at,
+        );
+        t.server
+            .post(&format!("/identity/{}/recovery/requests", t.owner.id))
+            .json(&req)
+            .await
+            .assert_status_ok();
+        requests.push(req);
+    }
+    let (someone, _) = t.open(&Claimant::new(), "someone-else").await;
+    for (req, state) in requests.iter().zip(["void", "open", "void"]) {
+        assert_eq!(t.view(&req.request_id).await["state"], state);
+    }
+    assert_eq!(t.view(&someone.request_id).await["state"], "open");
 }
 
 #[tokio::test]
@@ -2801,7 +2841,7 @@ mod way_back {
         assert_eq!(opened["state"], "open");
         t.prove(&early, 0).await;
 
-        let (second, _) = t.open(&me, "second").await;
+        let (second, _) = t.open(&Claimant::new(), "second").await;
         t.server
             .post(&format!("{base}/recovery/cancel"))
             .json(&cancel(&owner, &second.request_hash().unwrap()))
