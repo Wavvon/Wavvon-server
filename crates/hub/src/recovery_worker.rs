@@ -132,9 +132,7 @@ async fn vouch_if_ready(
     let Some(chain) = identity_chain::load_chain(&state.db, &identity_id).await? else {
         return Ok(());
     };
-    let Some(basis) =
-        crate::recovery_way_back::resolve(&state.db, &stored.request, &chain, None).await?
-    else {
+    let Some(basis) = recovery::basis_of(&state.db, &stored, &chain).await? else {
         return recovery::void_stale(&state.db, &identity_id, None).await;
     };
     if stored.wait_ends_at().is_none_or(|end| now < end) {

@@ -180,7 +180,11 @@ async fn forward_chain(state: &AppState, identity_id: &str, records: &[ControlRe
         .map(|h| h.trim_end_matches('/').to_string())
         .collect();
     let own = state.public_url().await;
-    for hub in hubs.iter().filter(|h| *h != own.trim_end_matches('/')) {
+    for hub in hubs
+        .iter()
+        .filter(|h| *h != own.trim_end_matches('/'))
+        .take(2 * MAX_HOME_HUBS)
+    {
         if let Err(e) = state
             .federation_client
             .post_identity_control(hub, identity_id, records)
@@ -350,6 +354,9 @@ fn unknown_identity() -> (StatusCode, String) {
     )
 }
 
+/// Every home hub is told of each change, so a list has an end.
+const MAX_HOME_HUBS: usize = 16;
+
 /// Store a controller-signed `HomeHubList`.
 ///
 /// Deliberately **unauthenticated**, which is why the gate above exists
@@ -364,6 +371,11 @@ pub async fn put_designation(
 ) -> Result<StatusCode, (StatusCode, String)> {
     if body.identity_id != identity_id {
         return Err(bad("identity_id mismatch between URL and body"));
+    }
+    if body.hubs.len() > MAX_HOME_HUBS {
+        return Err(bad(format!(
+            "An identity has at most {MAX_HOME_HUBS} home hubs"
+        )));
     }
     if !identity_is_known_here(&state.db, &identity_id).await? {
         return Err(unknown_identity());
@@ -407,6 +419,7 @@ pub async fn put_designation(
         way_back::remember(&state.db, &identity_id, &held, unix_timestamp()).await?;
     }
     crate::identity_recovery::store_designation(&state.db, &body).await?;
+    crate::identity_recovery::void_stale(&state.db, &identity_id, None).await?;
 
     // A hub the new list drops lets go of the identity's recovery (what a way
     // back needs goes after its 30 days); one it keeps

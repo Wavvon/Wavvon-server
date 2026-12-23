@@ -2340,6 +2340,10 @@
     "template": "The wait is at most {} days"
   },
   {
+    "code": "an_identity_has_at_most_home_hubs",
+    "template": "An identity has at most {} home hubs"
+  },
+  {
     "code": "this_visit_is_scoped_to_one",
     "template": "This visit is scoped to one channel."
   },

@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 65;
+pub const SCHEMA_VERSION: i32 = 66;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1481,6 +1481,16 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                     until        BIGINT NOT NULL,
                     PRIMARY KEY (identity_id, base_hash, policy_hash)
                 )",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        66 => {
+            // Once a change came after a request, it stays one from before
+            // that change, whatever is saved here later.
+            sqlx::query(
+                "ALTER TABLE recovery_requests
+                    ADD COLUMN IF NOT EXISTS earlier BOOLEAN NOT NULL DEFAULT FALSE",
             )
             .execute(&mut *conn)
             .await?;

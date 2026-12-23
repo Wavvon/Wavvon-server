@@ -2655,6 +2655,93 @@ mod way_back {
 
     /// Only its guardians and the clock decide a request from before the change:
     /// not a cancel, sent before or after it, nor requests under other guardians.
+    async fn cancel_status(t: &One, req: &RecoveryRequest) -> StatusCode {
+        t.server
+            .post(&format!("/identity/{}/recovery/cancel", t.owner.id))
+            .json(&cancel(&t.owner, &req.request_hash().unwrap()))
+            .await
+            .status_code()
+    }
+
+    /// A new home hub list alone is a change too, both for a request open when
+    /// it arrives and for one opened after it.
+    #[tokio::test]
+    async fn a_new_home_hub_list_makes_a_request_one_from_before() {
+        let t = one_hub(3, 2).await;
+        let (before, seen) = t.open(&Claimant::new(), "before").await;
+        assert_eq!(seen["earlier"], false);
+        let next = designation(&t.owner, &[HUB_URL, "http://other.test"], 2);
+        t.server
+            .post(&format!("/identity/{}/designation", t.owner.id))
+            .json(&next)
+            .await
+            .assert_status_ok();
+        let (after, seen) = t.open(&Claimant::new(), "after").await;
+        assert_eq!(seen["earlier"], true);
+        assert_eq!(seen["threshold"], 3);
+        assert_eq!(t.view("before").await["earlier"], true);
+        assert_eq!(cancel_status(&t, &before).await, StatusCode::CONFLICT);
+        assert_eq!(cancel_status(&t, &after).await, StatusCode::CONFLICT);
+        // A second new list does not close it either.
+        let third = designation(&t.owner, &[HUB_URL], 3);
+        t.server
+            .post(&format!("/identity/{}/designation", t.owner.id))
+            .json(&third)
+            .await
+            .assert_status_ok();
+        for req in [&before, &after] {
+            assert_eq!(t.view(&req.request_id).await["state"], "open");
+            assert_eq!(cancel_status(&t, req).await, StatusCode::CONFLICT);
+        }
+    }
+
+    /// The same settings saved again do not make the request a current one.
+    #[tokio::test]
+    async fn a_request_from_before_stays_one_when_the_settings_come_back() {
+        let t = one_hub(3, 2).await;
+        wavvon_hub::routes::moderation::exit::end_membership(
+            &t.server.state_arc(),
+            &t.owner.id,
+            wavvon_hub::routes::moderation::exit::Exit::Left,
+            None,
+        )
+        .await
+        .unwrap();
+        let (req, seen) = t.open(&Claimant::new(), "mine").await;
+        assert_eq!(seen["earlier"], true);
+        common::join(&t.server, &t.owner).await;
+        t.server
+            .post(&format!("/identity/{}/designation", t.owner.id))
+            .json(&t.list)
+            .await
+            .assert_status_ok();
+        t.server
+            .put(&format!("/identity/{}/recovery-policy", t.owner.id))
+            .json(&t.policy)
+            .await
+            .assert_status_ok();
+        let seen = t.view("mine").await;
+        assert_eq!(seen["earlier"], true);
+        assert_eq!(seen["threshold"], 3);
+        assert_eq!(cancel_status(&t, &req).await, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn a_home_hub_list_has_a_limit() {
+        let t = one_hub(2, 2).await;
+        let hubs: Vec<String> = (0..17).map(|i| format!("http://h{i}.test")).collect();
+        let list = designation(
+            &t.owner,
+            &hubs.iter().map(String::as_str).collect::<Vec<_>>(),
+            2,
+        );
+        t.server
+            .post(&format!("/identity/{}/designation", t.owner.id))
+            .json(&list)
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn a_request_from_before_the_change_is_not_cancelled_nor_crowded_out() {
         let t = one_hub(2, 2).await;

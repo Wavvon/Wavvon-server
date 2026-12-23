@@ -219,9 +219,10 @@ pub async fn usable(db: &PgPool, identity_id: &str, now: i64) -> Result<Vec<Earl
 }
 
 /// What `req` is judged by: the policy the head carries when the request was
-/// made against it, else a way back. `opening` also asks that the home hub
-/// list is the one held and that the 30 days are not over; a request opened in
-/// time runs to its own end.
+/// made against it and against the home hub list held, else a way back.
+/// `opening` also asks that the way back has the request's list and that the
+/// 30 days are not over; a request opened in time runs to its own end. One
+/// already opened is judged through [`recovery::basis_of`].
 pub async fn resolve(
     db: &PgPool,
     req: &RecoveryRequest,
@@ -231,12 +232,9 @@ pub async fn resolve(
     let id = &req.identity_id;
     if req.based_on_seq == chain.sequence() && chain.anchors_policy(&req.policy_hash) {
         if let Some(policy) = recovery::load_policy(db, id).await? {
-            let same_list = match opening {
-                None => true,
-                Some(_) => recovery::load_designation(db, id)
-                    .await?
-                    .is_some_and(|l| l.record_hash().is_ok_and(|h| h == req.home_hubs_hash)),
-            };
+            let same_list = recovery::load_designation(db, id)
+                .await?
+                .is_some_and(|l| l.record_hash().is_ok_and(|h| h == req.home_hubs_hash));
             if same_list && policy.record_hash().is_ok_and(|h| h == req.policy_hash) {
                 return Ok(Some(Basis {
                     policy,
@@ -248,11 +246,13 @@ pub async fn resolve(
     for (way, until) in kept(db, id).await? {
         if way.based_on_seq == req.based_on_seq
             && way.policy.record_hash().is_ok_and(|h| h == req.policy_hash)
-            && way
-                .list
-                .record_hash()
-                .is_ok_and(|h| h == req.home_hubs_hash)
-            && opening.is_none_or(|now| until > now)
+            && opening.is_none_or(|now| {
+                until > now
+                    && way
+                        .list
+                        .record_hash()
+                        .is_ok_and(|h| h == req.home_hubs_hash)
+            })
             && is_on(chain, &way)
         {
             return Ok(Some(Basis {

@@ -55,6 +55,8 @@ pub struct StoredRequest {
     pub wait_seconds: i64,
     pub announced: Vec<String>,
     pub attempts: i32,
+    /// A change came after it: it needs every guardian for good.
+    pub earlier: bool,
 }
 
 impl StoredRequest {
@@ -90,11 +92,12 @@ fn stored_from_row(row: &sqlx::postgres::PgRow) -> Result<StoredRequest, ApiErr>
         wait_seconds: row.get("wait_seconds"),
         announced,
         attempts: row.get("announce_attempts"),
+        earlier: row.get("earlier"),
     })
 }
 
 const REQUEST_COLUMNS: &str = "request_hash, request_json, state, locked, clock_started_at,
-     wait_seconds, announced_json, announce_attempts";
+     wait_seconds, announced_json, announce_attempts, earlier";
 
 pub async fn load_request(
     db: &PgPool,
@@ -228,24 +231,46 @@ async fn void(db: &PgPool, request_hash: &str) -> Result<(), ApiErr> {
     Ok(())
 }
 
+/// What an opened request is judged by, or `None` when nothing here answers for
+/// it any more. A request that was once from before a change stays one, even if
+/// the settings it was made against are saved again.
+pub async fn basis_of(
+    db: &PgPool,
+    stored: &StoredRequest,
+    chain: &ControlChain,
+) -> Result<Option<Basis>, ApiErr> {
+    let basis = way_back::resolve(db, &stored.request, chain, None).await?;
+    Ok(basis.map(|b| Basis {
+        earlier: b.earlier || stored.earlier,
+        ..b
+    }))
+}
+
 /// Closes every open request of the identity that nothing here answers for any
-/// more, except `keep`. Used when the head moves or the policy changes: a
-/// request made before the change goes on through the way back, and then needs
-/// every guardian.
+/// more, except `keep`. Used when the head, the policy or the home hub list
+/// changes: a
+/// request made before the change goes on through the way back, and from then on
+/// needs every guardian.
 pub async fn void_stale(db: &PgPool, identity_id: &str, keep: Option<&str>) -> Result<(), ApiErr> {
     let chain = identity_chain::load_chain(db, identity_id).await?;
     for stored in list_open(db, identity_id).await? {
         if keep == Some(stored.request_hash.as_str()) {
             continue;
         }
-        let stands = match &chain {
-            Some(chain) => way_back::resolve(db, &stored.request, chain, None)
-                .await?
-                .is_some(),
-            None => false,
+        let basis = match &chain {
+            Some(chain) => basis_of(db, &stored, chain).await?,
+            None => None,
         };
-        if !stands {
-            void(db, &stored.request_hash).await?;
+        match basis {
+            None => void(db, &stored.request_hash).await?,
+            Some(b) if b.earlier && !stored.earlier => {
+                sqlx::query("UPDATE recovery_requests SET earlier = TRUE WHERE request_hash = $1")
+                    .bind(&stored.request_hash)
+                    .execute(db)
+                    .await
+                    .map_err(db_err)?;
+            }
+            Some(_) => {}
         }
     }
     Ok(())
@@ -308,7 +333,7 @@ pub(crate) async fn ensure_current(
     stored: &StoredRequest,
     chain: &ControlChain,
 ) -> Result<Basis, ApiErr> {
-    if let Some(basis) = way_back::resolve(db, &stored.request, chain, None).await? {
+    if let Some(basis) = basis_of(db, stored, chain).await? {
         return Ok(basis);
     }
     void(db, &stored.request_hash).await?;
@@ -398,8 +423,8 @@ pub async fn accept_request(
     let inserted = sqlx::query(
         "INSERT INTO recovery_requests
             (request_hash, identity_id, request_id, request_json, running_hub, based_on_seq,
-             policy_hash, opened_at, wait_seconds, received_at, clock_started_at, state)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             policy_hash, opened_at, wait_seconds, received_at, clock_started_at, state, earlier)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT DO NOTHING",
     )
     .bind(&hash)
@@ -418,6 +443,7 @@ pub async fn accept_request(
     } else {
         "open"
     })
+    .bind(earlier)
     .execute(&state.db)
     .await
     .map_err(db_err)?
@@ -619,7 +645,7 @@ pub async fn accept_cancel(
             ));
         }
         if stored.is_open()
-            && way_back::resolve(&state.db, &stored.request, &chain, None)
+            && basis_of(&state.db, &stored, &chain)
                 .await?
                 .is_some_and(|b| b.earlier)
         {
@@ -798,9 +824,7 @@ pub struct RequestView {
 
 pub async fn view(db: &PgPool, stored: StoredRequest) -> Result<RequestView, ApiErr> {
     let basis = match identity_chain::load_chain(db, &stored.request.identity_id).await? {
-        Some(chain) if stored.is_open() => {
-            way_back::resolve(db, &stored.request, &chain, None).await?
-        }
+        Some(chain) if stored.is_open() => basis_of(db, &stored, &chain).await?,
         _ => None,
     };
     let basis = match basis {
