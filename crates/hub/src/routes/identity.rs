@@ -374,7 +374,8 @@ pub async fn put_designation(
     }
     if body.hubs.len() > MAX_HOME_HUBS {
         return Err(bad(format!(
-            "An identity has at most {MAX_HOME_HUBS} home hubs"
+            "An identity has at most {} home hubs",
+            MAX_HOME_HUBS
         )));
     }
     if !identity_is_known_here(&state.db, &identity_id).await? {
