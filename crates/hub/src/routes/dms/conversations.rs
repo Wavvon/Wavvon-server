@@ -29,6 +29,20 @@ pub async fn create_conversation(
     let conv_type = "dm";
 
     if let Some(conv) = find_existing_dm(&state, &user.public_key, &req.members[0]).await? {
+        // A conversation made without an address for them gets it now. One it
+        // has stays: their own hub writes it with each delivery.
+        if let Some(hub_url) = req.member_hubs.get(&req.members[0]) {
+            sqlx::query(
+                "UPDATE conversation_members SET hub_url = $1
+                 WHERE conversation_id = $2 AND public_key = $3 AND hub_url IS NULL",
+            )
+            .bind(hub_url)
+            .bind(&conv.id)
+            .bind(&req.members[0])
+            .execute(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        }
         return Ok((StatusCode::OK, Json(conv)));
     }
 
