@@ -365,3 +365,48 @@ async fn a_hub_that_is_not_the_actors_home_hub_is_refused() {
         .unwrap();
     assert_eq!(rows, 0);
 }
+
+/// Two people who share a home hub: a request sent from the sender's other
+/// home hub, naming a hub that knows nothing of the recipient, still reaches
+/// them through the shared one.
+#[tokio::test]
+async fn a_request_finds_the_recipient_through_a_home_hub_they_share() {
+    use crate::device_keys_flow::{http_device_token, join_and_designate, start_real_hub};
+    let (hub_a, a_state, _ga) = start_real_hub("hub-a").await;
+    let (hub_c, _c_state, _gc) = start_real_hub("hub-c").await;
+
+    let maria = common::Owner::new();
+    join_and_designate(&hub_a, &maria, &[hub_a.clone(), hub_c.clone()]).await;
+    join_and_designate(&hub_c, &maria, &[hub_a.clone(), hub_c.clone()]).await;
+    let dora = common::Owner::new();
+    join_and_designate(&hub_c, &dora, std::slice::from_ref(&hub_c)).await;
+    let maria_token = http_device_token(
+        &hub_a,
+        &maria.master_device,
+        &maria.master_cert(),
+        &maria.records(),
+    )
+    .await;
+    let dora_token = http_device_token(
+        &hub_c,
+        &dora.master_device,
+        &dora.master_cert(),
+        &dora.records(),
+    )
+    .await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{hub_a}/friends"))
+        .bearer_auth(&maria_token)
+        .json(&json!({ "target_public_key": dora.id, "hub_url": hub_a }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    until(&a_state, || async {
+        !list(&hub_c, "/friends/pending", &dora_token)
+            .await
+            .is_empty()
+    })
+    .await;
+}

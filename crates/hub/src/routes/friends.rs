@@ -51,7 +51,25 @@ pub async fn send_friend_request(
     // A request naming where the person was met must reach their home hubs:
     // when that hub cannot say which they are, nothing would carry it, so
     // the sender is told instead of reading "sent".
-    let target_hubs = home_hubs_of(&state, &target, req.hub_url.as_deref()).await;
+    let my_hubs = home_hubs_of(&state, &me, None).await;
+    let mut target_hubs = home_hubs_of(&state, &target, req.hub_url.as_deref()).await;
+    // Another home hub of the sender may hold the person's list: they share it.
+    if target_hubs.is_empty() {
+        let own = state.public_url().await;
+        for hub in my_hubs
+            .iter()
+            .filter(|h| h.trim_end_matches('/') != own.trim_end_matches('/'))
+        {
+            if let Some(found) =
+                fetch_remote_designation(&state, hub.trim_end_matches('/'), &target).await
+            {
+                if !found.is_empty() {
+                    target_hubs = found;
+                    break;
+                }
+            }
+        }
+    }
     if req.hub_url.as_deref().is_some_and(|u| !u.is_empty()) && target_hubs.is_empty() {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -94,7 +112,7 @@ pub async fn send_friend_request(
         created_at: now,
     };
     let mut hubs = target_hubs;
-    hubs.extend(home_hubs_of(&state, &me, None).await);
+    hubs.extend(my_hubs);
     queue(&state, &op, hubs).await?;
     Ok(StatusCode::CREATED)
 }
