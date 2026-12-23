@@ -155,8 +155,8 @@ async fn on_head_changed(state: &Arc<AppState>, chain: &ControlChain) {
     });
 }
 
-/// Sends the chain to the other home hubs of the identity, as listed in the
-/// designation this hub holds. A hub that already has it answers `unchanged`
+/// Sends the chain to the other home hubs of the identity: those listed in the
+/// designation this hub holds, and for a recovery those of the policy it used. A hub that already has it answers `unchanged`
 /// and forwards nothing, so the exchange ends by itself.
 async fn forward_chain(state: &AppState, identity_id: &str, records: &[ControlRecord]) {
     let hubs_json: Option<String> =
@@ -166,14 +166,21 @@ async fn forward_chain(state: &AppState, identity_id: &str, records: &[ControlRe
             .await
             .ok()
             .flatten();
-    let Some(hubs) = hubs_json.and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok()) else {
-        return;
-    };
+    let listed = hubs_json
+        .and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok())
+        .unwrap_or_default();
+    let used = records
+        .last()
+        .and_then(|r| r.evidence.as_ref())
+        .map(|e| e.policy.home_hubs.iter().map(|h| h.url.clone()).collect())
+        .unwrap_or_default();
+    let hubs: std::collections::BTreeSet<String> = listed
+        .into_iter()
+        .chain(used)
+        .map(|h| h.trim_end_matches('/').to_string())
+        .collect();
     let own = state.public_url().await;
-    for hub in hubs
-        .iter()
-        .filter(|h| h.trim_end_matches('/') != own.trim_end_matches('/'))
-    {
+    for hub in hubs.iter().filter(|h| *h != own.trim_end_matches('/')) {
         if let Err(e) = state
             .federation_client
             .post_identity_control(hub, identity_id, records)

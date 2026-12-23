@@ -1083,11 +1083,37 @@ mod two_hubs {
         .await;
         assert_eq!(r.status(), 409);
     }
-    /// One home hub took the cancel, the other the last proof.
+    /// The membership ended at both: the policy the recovery used still names
+    /// the hubs that must hear of it.
     #[tokio::test]
-    async fn a_recovery_every_guardian_proved_is_taken_where_it_was_cancelled() {
+    async fn a_recovery_reaches_the_other_hub_after_the_membership_ended() {
         let p = pair(2).await;
+        for hub in [&p.a, &p.b] {
+            wavvon_hub::routes::moderation::exit::end_membership(
+                &hub._state,
+                &p.owner.id,
+                wavvon_hub::routes::moderation::exit::Exit::Left,
+                None,
+            )
+            .await
+            .unwrap();
+        }
         let me = Claimant::new();
+        let record = recovery_at_a(&p, &me).await;
+        let mut chain = p.owner.records();
+        chain.push(record.clone());
+        let url = |h: &Hub| format!("{}/identity/{}/control", h.url, p.owner.id);
+        send("POST", url(&p.a), &chain).await;
+        common::eventually("B takes the recovery", || async {
+            let held: Vec<ControlRecord> =
+                reqwest::get(url(&p.b)).await.unwrap().json().await.unwrap();
+            held.last().unwrap().hash().unwrap() == record.hash().unwrap()
+        })
+        .await;
+    }
+
+    /// Runs a request at A with every guardian, to the record that completes it.
+    async fn recovery_at_a(p: &Pair, me: &Claimant) -> ControlRecord {
         let req = me.request(&p.owner, &p.policy, &p.list, &p.a.key, "r");
         let hash = req.request_hash().unwrap();
         let at = |h: &Hub, path: &str| format!("{}/identity/{}/{path}", h.url, p.owner.id);
@@ -1101,10 +1127,6 @@ mod two_hubs {
             let sent = send("POST", at(&p.a, "recovery/requests/r/proofs"), &proof).await;
             assert_eq!(sent.status(), 200);
         }
-        sqlx::query("UPDATE recovery_requests SET state = 'cancelled', locked = FALSE")
-            .execute(&p.b._state.db)
-            .await
-            .unwrap();
         wavvon_hub::recovery_worker::tick(&p.a._state, unix_timestamp() + DAY as i64 + 60).await;
         let seen = view(&p.a, &p.owner, "r").await.unwrap();
         let evidence = RecoveryEvidence {
@@ -1114,22 +1136,38 @@ mod two_hubs {
             vouch: serde_json::from_value(seen["vouch"].clone()).unwrap(),
         };
         let issued_at = evidence.vouch.vouched_at + 1;
-        let record = ControlRecord::recovery(
+        ControlRecord::recovery(
             p.owner.chain.head(),
             &me.controller,
             &me.subkey.public_key_hex(),
             evidence,
             issued_at,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// One home hub took the cancel, the other the last proof.
+    #[tokio::test]
+    async fn a_recovery_every_guardian_proved_is_taken_where_it_was_cancelled() {
+        let p = pair(2).await;
+        let me = Claimant::new();
+        let record = recovery_at_a(&p, &me).await;
+        sqlx::query("UPDATE recovery_requests SET state = 'cancelled', locked = FALSE")
+            .execute(&p.b._state.db)
+            .await
+            .unwrap();
         let mut chain = p.owner.records();
         chain.push(record.clone());
         for hub in [&p.a, &p.b] {
-            let answer: Value = send("POST", at(hub, "control"), &chain)
-                .await
-                .json()
-                .await
-                .unwrap();
+            let answer: Value = send(
+                "POST",
+                format!("{}/identity/{}/control", hub.url, p.owner.id),
+                &chain,
+            )
+            .await
+            .json()
+            .await
+            .unwrap();
             assert_eq!(answer["head_hash"], record.hash().unwrap(), "{answer}");
         }
     }
@@ -2651,6 +2689,12 @@ mod way_back {
                 .json(&phrase.prove(&req.request_hash().unwrap(), id))
                 .await
                 .assert_status_ok();
+        }
+
+        // Nor by others under the same guardians that prove only one.
+        for i in 0..3 {
+            let (req, _) = t.open(&Claimant::new(), &format!("partial-{i}")).await;
+            t.prove(&req, 0).await;
         }
 
         let me = Claimant::new();

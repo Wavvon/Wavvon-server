@@ -381,7 +381,9 @@ pub async fn accept_request(
     if let Some(existing) = load_request_by_hash(&state.db, &hash).await? {
         return Ok((existing, false));
     }
-    ensure_room_for_a_proven_request(&state.db, &req).await?;
+    if !earlier {
+        ensure_room_for_a_proven_request(&state.db, &req).await?;
+    }
 
     let cancelled: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM recovery_cancels WHERE request_hash = $1)",
@@ -458,7 +460,9 @@ async fn why_not_current(
 
 /// Refuses when the identity already has `MAX_OPEN_REQUESTS` open requests
 /// that passed a proof under the same policy and record: requests under
-/// another policy never take the place of these. A request with no proof yet holds no place: anyone can
+/// another policy never take the place of these. One that starts before the
+/// last change is not counted at all: nobody can cancel it, so a few of them
+/// must not hold up the one that proves every guardian. A request with no proof yet holds no place: anyone can
 /// open one, and nobody but the owner can prove one, so junk cannot fill the
 /// cap (decisions.md, "A recovery request counts toward the cap after its
 /// first proof").
@@ -513,7 +517,7 @@ pub async fn accept_proof(
         ));
     }
     let chain = identity_chain::require_chain(&state.db, identity_id).await?;
-    let policy = ensure_current(&state.db, &stored, &chain).await?.policy;
+    let Basis { policy, earlier } = ensure_current(&state.db, &stored, &chain).await?;
     proof
         .verify(
             &stored.request,
@@ -531,7 +535,7 @@ pub async fn accept_proof(
     .fetch_one(&state.db)
     .await
     .map_err(db_err)?;
-    if first {
+    if first && !earlier {
         ensure_room_for_a_proven_request(&state.db, &stored.request).await?;
     }
 
