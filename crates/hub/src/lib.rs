@@ -13,6 +13,7 @@ pub mod dm_worker;
 pub mod embedded_pg;
 pub mod farm_siblings;
 pub mod federation;
+pub mod friend_worker;
 pub mod identity_chain;
 pub mod identity_recovery;
 pub mod lan;

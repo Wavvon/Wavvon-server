@@ -10,6 +10,7 @@ use wavvon_hub::cert_worker;
 use wavvon_hub::db;
 use wavvon_hub::dm_worker;
 use wavvon_hub::federation::client::FederationClient;
+use wavvon_hub::friend_worker;
 use wavvon_hub::server;
 use wavvon_hub::state::AppState;
 use wavvon_identity::Identity;
@@ -563,6 +564,7 @@ pub async fn run(
 
     // Retry undelivered federated DMs in the background.
     dm_worker::spawn(state.clone());
+    friend_worker::spawn(state.clone());
 
     // Issue certifications to eligible members daily.
     cert_worker::spawn(state.clone());

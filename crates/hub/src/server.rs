@@ -535,6 +535,7 @@ pub fn create_router_full(
             get(routes::dms::list_dm_messages),
         )
         .route("/federation/dm", post(routes::dms::receive_federated_dm))
+        .route("/federation/friends", post(routes::friends::receive_friend_op))
         .route(
             "/federation/badge-revocations",
             get(routes::badges::federation_badge_revocations),

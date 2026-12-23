@@ -936,6 +936,22 @@
     "template": "friend_hubs is too long"
   },
   {
+    "code": "friend_not_a_home_hub",
+    "template": "This hub is not a home hub of either person"
+  },
+  {
+    "code": "friend_sender_not_home_hub",
+    "template": "The sending hub is not a home hub of the person acting"
+  },
+  {
+    "code": "friend_sender_unreachable",
+    "template": "Could not reach the sending hub to check it"
+  },
+  {
+    "code": "friend_home_hubs_unknown",
+    "template": "Could not find this person's home hubs from the hub where you met them"
+  },
+  {
     "code": "from_hub_name_is_too_long",
     "template": "from_hub_name is too long"
   },
