@@ -414,6 +414,105 @@ async fn dm_delivered_across_hubs() {
     assert_eq!(arr[0]["sender"], alice.public_key_hex());
 }
 
+/// Wavvon-server#736: the first DM from another hub reaches a recipient who is
+/// already connected, with the sender's name, and the name never becomes a
+/// profile on the recipient's hub.
+#[tokio::test]
+async fn first_dm_from_another_hub_is_announced_with_the_sender_name() {
+    use futures_util::StreamExt;
+
+    let (hub_a, hub_a_state, _a_guard) = start_real_hub("hub-a").await;
+    let (hub_b, hub_b_state, _b_guard) = start_real_hub("hub-b").await;
+    let client = reqwest::Client::new();
+    let (alice, bob) = (Identity::generate(), Identity::generate());
+    let alice_token = authenticate_http(&hub_a, &alice).await;
+    let bob_token = authenticate_http(&hub_b, &bob).await;
+    sqlx::query("UPDATE users SET display_name = 'Alice' WHERE public_key = $1")
+        .bind(alice.public_key_hex())
+        .execute(&hub_a_state.db)
+        .await
+        .unwrap();
+
+    let ws_url = format!("{}/ws?token={bob_token}", hub_b.replace("http://", "ws://"));
+    let (mut bob_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    // The connection reads its conversations before its first frame.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), bob_ws.next()).await;
+
+    let conv: ConversationResponse = client
+        .post(format!("{hub_a}/conversations"))
+        .bearer_auth(&alice_token)
+        .json(&json!({
+            "members": [bob.public_key_hex()],
+            "member_hubs": { bob.public_key_hex(): hub_b.clone() },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let body = common::signed_dm_body(&alice, &conv.id, &conv.conv_type, "hi", &conv.members);
+    client
+        .post(format!("{hub_a}/conversations/{}/messages", conv.id))
+        .bearer_auth(&alice_token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for_federated_dms(&client, &hub_a_state, &hub_b, &bob_token, &conv.id, 1).await;
+
+    let mut seen: Vec<serde_json::Value> = Vec::new();
+    while !seen.iter().any(|f| f["type"] == "dm") {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(15), bob_ws.next())
+            .await
+            .unwrap_or_else(|_| panic!("no dm frame, only {seen:?}"))
+            .unwrap()
+            .unwrap();
+        if let Ok(text) = msg.into_text() {
+            if let Ok(frame) = serde_json::from_str(&text) {
+                seen.push(frame);
+            }
+        }
+    }
+    let announced = seen.iter().position(|f| f["type"] == "dm_member_changed");
+    let dm = seen.iter().position(|f| f["type"] == "dm").unwrap();
+    assert!(announced.is_some_and(|a| a < dm), "{seen:?}");
+    assert_eq!(seen[dm]["sender_name"], "Alice");
+
+    let get = |path: String| {
+        client
+            .get(format!("{hub_b}{path}"))
+            .bearer_auth(&bob_token)
+            .send()
+    };
+    let list: Vec<ConversationResponse> = get("/conversations".into())
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        list[0].member_names.get(&alice.public_key_hex()),
+        Some(&"Alice".to_string())
+    );
+    let messages: serde_json::Value = get(format!("/conversations/{}/messages", conv.id))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(messages[0]["sender_name"], "Alice");
+    let profile: Option<String> =
+        sqlx::query_scalar("SELECT display_name FROM users WHERE public_key = $1")
+            .bind(alice.public_key_hex())
+            .fetch_one(&hub_b_state.db)
+            .await
+            .unwrap();
+    assert_eq!(profile, None);
+}
+
 #[tokio::test]
 async fn dm_retries_when_recipient_hub_comes_online() {
     use wavvon_hub::dm_worker;
