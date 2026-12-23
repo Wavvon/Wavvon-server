@@ -346,7 +346,8 @@ async fn a_device_that_starts_over_leaves_one_request_open() {
     let me = Claimant::new();
     let mut requests = Vec::new();
     // The middle one arrives last, as it can from another home hub.
-    for (id, opened_at) in [("first", 0), ("third", 2), ("second", 1)] {
+    // The last one is from the same second as the one it replaces.
+    for (id, opened_at) in [("first", 0), ("third", 2), ("second", 1), ("fourth", 2)] {
         let req = me.request_at(
             &t.owner,
             &t.policy,
@@ -363,7 +364,7 @@ async fn a_device_that_starts_over_leaves_one_request_open() {
         requests.push(req);
     }
     let (someone, _) = t.open(&Claimant::new(), "someone-else").await;
-    for (req, state) in requests.iter().zip(["void", "open", "void"]) {
+    for (req, state) in requests.iter().zip(["void", "void", "void", "open"]) {
         assert_eq!(t.view(&req.request_id).await["state"], state);
     }
     assert_eq!(t.view(&someone.request_id).await["state"], "open");
