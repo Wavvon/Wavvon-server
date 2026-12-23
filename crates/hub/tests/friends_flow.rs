@@ -116,7 +116,7 @@ async fn remove_friend() {
 }
 
 #[tokio::test]
-async fn cross_hub_friend_add_skips_pending_and_caches_hub_url() {
+async fn a_friend_request_with_a_hub_url_is_still_a_request() {
     let server = common::setup().await;
 
     let alice = Identity::generate();
@@ -137,32 +137,23 @@ async fn cross_hub_friend_add_skips_pending_and_caches_hub_url() {
         .await
         .assert_status(axum::http::StatusCode::CREATED);
 
-    // No pending request should appear — cross-hub adds skip pending state
-    // because there's no federated notification path yet.
-    let resp = server
-        .get("/friends/pending")
-        .authorization_bearer(&alice_token)
-        .await;
-    let pending: serde_json::Value = resp.json();
-    assert_eq!(
-        pending.as_array().unwrap().len(),
-        0,
-        "cross-hub adds shouldn't be pending"
-    );
-
-    // Bob should appear immediately in Alice's friends list, with hub_url
-    // and the cached display_name surfaced.
+    // A request to someone elsewhere waits for them like any other: it is
+    // no longer recorded accepted on Alice's side alone (Wavvon-server#733).
     let resp = server
         .get("/friends")
         .authorization_bearer(&alice_token)
         .await;
     let friends = resp.json::<serde_json::Value>();
-    let arr = friends.as_array().unwrap();
-    assert_eq!(arr.len(), 1);
-    let f = &arr[0];
-    assert_eq!(f["public_key"], bob.public_key_hex());
-    assert_eq!(f["hub_url"], remote_hub);
-    assert_eq!(f["display_name"], "Bob from remote");
+    assert_eq!(friends.as_array().unwrap().len(), 0);
+    let stored: (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT status, hub_url, display_name FROM friends WHERE user_b = $1")
+            .bind(bob.public_key_hex())
+            .fetch_one(&server.state().db)
+            .await
+            .unwrap();
+    assert_eq!(stored.0, "pending");
+    assert_eq!(stored.1.as_deref(), Some(remote_hub));
+    assert_eq!(stored.2.as_deref(), Some("Bob from remote"));
 }
 
 #[tokio::test]
@@ -214,4 +205,161 @@ async fn accept_nonexistent_request_returns_404() {
         .authorization_bearer(&alice_token)
         .await;
     resp.assert_status(axum::http::StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------------------
+// Requests travel between home hubs (Wavvon-server#733, Wavvon-clients#1059)
+// ---------------------------------------------------------------------------
+
+async fn until<F, Fut>(state: &wavvon_hub::state::AppState, mut done: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..50 {
+        if done().await {
+            return;
+        }
+        wavvon_hub::friend_worker::tick(state).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let errors: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT recipient_hub_url, last_error FROM friend_outbox")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    panic!("the friend operation never arrived: {errors:?}");
+}
+
+async fn list(hub: &str, path: &str, token: &str) -> Vec<serde_json::Value> {
+    reqwest::Client::new()
+        .get(format!("{hub}{path}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+/// Maria's home hub is A, Franco's is B. She asks from A, naming B as where
+/// she met him; he sees it on B, accepts there, and she sees him on A.
+#[tokio::test]
+async fn a_request_reaches_the_other_persons_home_hub_and_back() {
+    use crate::device_keys_flow::{http_device_token, join_and_designate, start_real_hub};
+    let (hub_a, a_state, _ga) = start_real_hub("hub-a").await;
+    let (hub_b, b_state, _gb) = start_real_hub("hub-b").await;
+    let client = reqwest::Client::new();
+
+    let maria = common::Owner::new();
+    join_and_designate(&hub_a, &maria, std::slice::from_ref(&hub_a)).await;
+    let franco = common::Owner::new();
+    join_and_designate(&hub_b, &franco, std::slice::from_ref(&hub_b)).await;
+    let maria_token = http_device_token(
+        &hub_a,
+        &maria.master_device,
+        &maria.master_cert(),
+        &maria.records(),
+    )
+    .await;
+    let franco_token = http_device_token(
+        &hub_b,
+        &franco.master_device,
+        &franco.master_cert(),
+        &franco.records(),
+    )
+    .await;
+
+    let resp = client
+        .post(format!("{hub_a}/friends"))
+        .bearer_auth(&maria_token)
+        .json(&json!({ "target_public_key": franco.id, "hub_url": hub_b }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+
+    until(&a_state, || async {
+        !list(&hub_b, "/friends/pending", &franco_token)
+            .await
+            .is_empty()
+    })
+    .await;
+    let pending = list(&hub_b, "/friends/pending", &franco_token).await;
+    assert_eq!(pending[0]["public_key"], maria.id);
+    assert_eq!(pending[0]["hub_url"], hub_a);
+
+    let resp = client
+        .post(format!("{hub_b}/friends/{}/accept", maria.id))
+        .bearer_auth(&franco_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    until(&b_state, || async {
+        !list(&hub_a, "/friends", &maria_token).await.is_empty()
+    })
+    .await;
+    assert_eq!(
+        list(&hub_a, "/friends", &maria_token).await[0]["public_key"],
+        franco.id
+    );
+    assert_eq!(
+        list(&hub_b, "/friends", &franco_token).await[0]["public_key"],
+        maria.id
+    );
+
+    // Removing on one side removes on the other.
+    let resp = client
+        .delete(format!("{hub_a}/friends/{}", franco.id))
+        .bearer_auth(&maria_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+    until(&a_state, || async {
+        list(&hub_b, "/friends", &franco_token).await.is_empty()
+    })
+    .await;
+}
+
+/// A hub that is not on the actor's home hub list cannot speak for them.
+#[tokio::test]
+async fn a_hub_that_is_not_the_actors_home_hub_is_refused() {
+    use crate::device_keys_flow::{join_and_designate, start_real_hub};
+    let (hub_a, _a_state, _ga) = start_real_hub("hub-a").await;
+    let (hub_b, b_state, _gb) = start_real_hub("hub-b").await;
+    let (hub_c, c_state, _gc) = start_real_hub("hub-c").await;
+
+    let maria = common::Owner::new();
+    join_and_designate(&hub_a, &maria, std::slice::from_ref(&hub_a)).await;
+    let franco = common::Owner::new();
+    join_and_designate(&hub_b, &franco, std::slice::from_ref(&hub_b)).await;
+
+    // C claims to act for Maria, from its own address and then from A's.
+    let token = wavvon_hub::federation::peer_token(&c_state, &hub_b)
+        .await
+        .unwrap();
+    for actor_hub in [&hub_c, &hub_a] {
+        let resp = reqwest::Client::new()
+            .post(format!("{hub_b}/federation/friends"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "kind": "request",
+                "requester": maria.id,
+                "target": franco.id,
+                "actor_hub_url": actor_hub,
+                "created_at": 0,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN, "{actor_hub}");
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM friends")
+        .fetch_one(&b_state.db)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
 }

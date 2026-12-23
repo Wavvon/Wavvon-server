@@ -989,6 +989,21 @@ impl FederationClient {
         .await
     }
 
+    pub async fn post_friend_op(
+        &self,
+        base_url: &str,
+        token: &str,
+        op: &crate::routes::friends::FederatedFriendOp,
+    ) -> Result<reqwest::Response> {
+        self.http
+            .post(format!("{base_url}/federation/friends"))
+            .bearer_auth(token)
+            .json(op)
+            .send()
+            .await
+            .context("Failed to deliver a friend operation to peer")
+    }
+
     pub async fn post_federated_dm(
         &self,
         base_url: &str,

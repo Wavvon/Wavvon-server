@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 62;
+pub const SCHEMA_VERSION: i32 = 63;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1421,6 +1421,34 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                      channels TEXT NOT NULL,
                      fetched_at BIGINT NOT NULL,
                      PRIMARY KEY (alliance_id, hub_public_key)
+                 )",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        63 => {
+            // Friend operations travel between home hubs (Wavvon-server#733):
+            // the requester of a row is no longer always a local user, the
+            // recipient's side caches who asked and from where, and an outbox
+            // carries each operation until the other hub answers.
+            sqlx::query("ALTER TABLE friends DROP CONSTRAINT IF EXISTS friends_user_a_fkey")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("ALTER TABLE friends ADD COLUMN IF NOT EXISTS requester_name TEXT")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("ALTER TABLE friends ADD COLUMN IF NOT EXISTS requester_hub_url TEXT")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS friend_outbox (
+                     id TEXT PRIMARY KEY,
+                     recipient_hub_url TEXT NOT NULL,
+                     payload TEXT NOT NULL,
+                     attempts INTEGER NOT NULL DEFAULT 0,
+                     next_attempt_at BIGINT NOT NULL,
+                     last_error TEXT,
+                     created_at BIGINT NOT NULL
                  )",
             )
             .execute(&mut *conn)
