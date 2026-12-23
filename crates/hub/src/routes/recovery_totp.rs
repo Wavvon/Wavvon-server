@@ -16,7 +16,7 @@ use axum::Json;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use totp_rs::{Algorithm, Secret, TOTP};
-use wavvon_identity::{FactorAttestation, FactorKind, FactorProof};
+use wavvon_identity::{totp_code_signing_bytes, FactorAttestation, FactorKind, FactorProof};
 
 use crate::auth::handlers::unix_timestamp;
 use crate::auth::middleware::{AuthUser, PeerHub};
@@ -444,10 +444,14 @@ pub async fn post_federated_copy(
 pub struct CodeBody {
     pub factor_id: String,
     pub code: String,
+    /// By the request's new controller key, over `totp_code_signing_bytes`.
+    #[serde(default)]
+    pub signature: String,
 }
 
 /// `POST /identity/{id}/recovery/requests/{request_id}/totp`: the recovering
-/// device sends a code to the hub running the request. A good code becomes a
+/// device sends a code, signed by the key that opened the request, to the hub
+/// running it. A code anyone else sends does not count as a try. A good code becomes a
 /// `FactorAttestation` signed with the hub key and is stored and forwarded like
 /// any other proof. Five wrong codes per request and factor, and a time step
 /// that was used is refused.
@@ -472,6 +476,18 @@ pub async fn post_code(
             format!("The request is {}", stored.state),
         ));
     }
+    let code = body.code.trim();
+    wavvon_identity::verify_signature(
+        &stored.request.new_controller,
+        &totp_code_signing_bytes(&stored.request_hash, &body.factor_id, code),
+        &hex::decode(&body.signature).unwrap_or_default(),
+    )
+    .map_err(|_| {
+        (
+            StatusCode::FORBIDDEN,
+            "The code is not signed by the device that opened the request".to_string(),
+        )
+    })?;
     let policy = crate::recovery_way_back::policy_of(&state.db, &stored.request)
         .await?
         .ok_or((StatusCode::NOT_FOUND, "No recovery policy".to_string()))?;
@@ -512,7 +528,7 @@ pub async fn post_code(
     }
 
     let now = unix_timestamp();
-    let step = check_code(&secret, body.code.trim(), now, last_step)?;
+    let step = check_code(&secret, code, now, last_step)?;
     let claimed = match step {
         Some(step) => {
             sqlx::query(

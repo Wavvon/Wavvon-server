@@ -19,8 +19,8 @@ use wavvon_identity::{
     dm_v3_signing_bytes, federated_plaintext_dm_signing_bytes,
     federated_plaintext_dm_v2_signing_bytes, fork_winner, friend_commitment, history_sha256_hex,
     hub_rotation_signing_bytes, outgoing_webhook_signing_key, phrase_proof_signing_bytes,
-    preferred_chain, signed_record_hash, unwrap_blob_key, verify_control_chain,
-    verify_webauthn_assertion, voice_grant_signing_bytes, voice_key_unwrap,
+    preferred_chain, signed_record_hash, totp_code_signing_bytes, unwrap_blob_key,
+    verify_control_chain, verify_webauthn_assertion, voice_grant_signing_bytes, voice_key_unwrap,
     voice_key_wrap_with_nonce, voice_packet_open, voice_packet_seal,
     webhook_delivery_signing_bytes, webhook_hmac_sha256, wrap_blob_key_with, ControlChain,
     ControlKind, ControlPin, ControlRecord, ControllerCandidate, ControllerKey, DeviceIdlePolicy,
@@ -1215,6 +1215,14 @@ fn recovery_vouch_vector() {
     let mut reversed = vouch.clone();
     reversed.factor_ids.reverse();
     assert_eq!(reversed.to_signing_bytes(), vouch.to_signing_bytes());
+}
+
+#[test]
+fn recovery_totp_code_vector() {
+    let v = vec_("recovery_totp_code");
+    let request_hash = record_hash_of(v["inputs"]["request_hash_of"].as_str().unwrap());
+    let sb = totp_code_signing_bytes(&request_hash, &s(v, "factor_id"), &s(v, "code"));
+    check_signed("recovery_totp_code", "signature", &sb);
 }
 
 #[test]

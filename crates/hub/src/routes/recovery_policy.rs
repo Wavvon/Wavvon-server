@@ -37,12 +37,16 @@ pub async fn get_policy(
         .ok_or((StatusCode::NOT_FOUND, "No recovery policy".to_string()))
 }
 
+/// The longest wait a policy may ask for: a request holds its place until the
+/// wait is over.
+const MAX_WAIT_SECONDS: u64 = 90 * 86_400;
+
 fn normalized(url: &str) -> &str {
     url.trim_end_matches('/')
 }
 
 /// The checks every home hub applies to a policy: its own shape (at least two
-/// guardians, K in range, a wait of a day, no single hub able to reach K), the
+/// guardians, K in range, a wait of 1 to 90 days, no single hub able to reach K), the
 /// controller's signature, the head of the chain carrying it, and the home hubs
 /// matching the designation this hub holds.
 pub async fn check_policy(
@@ -59,6 +63,12 @@ pub async fn check_policy(
             format!("Refused policy: {e}"),
         )
     })?;
+    if policy.wait_seconds > MAX_WAIT_SECONDS {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("The wait is at most {} days", MAX_WAIT_SECONDS / 86_400),
+        ));
+    }
     let chain = identity_chain::require_chain(&state.db, identity_id).await?;
     let hash = policy.record_hash().map_err(|e| bad(e.to_string()))?;
     chain

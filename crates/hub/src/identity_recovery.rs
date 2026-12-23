@@ -346,10 +346,11 @@ pub async fn accept_request(
 
     let chain = identity_chain::require_chain(&state.db, identity_id).await?;
     let now = unix_timestamp();
-    let policy = match way_back::resolve(&state.db, &req, &chain, Some(now)).await? {
-        Some(basis) => basis.policy,
-        None => return Err(why_not_current(&state.db, &req, &chain).await?),
-    };
+    let Basis { policy, earlier } =
+        match way_back::resolve(&state.db, &req, &chain, Some(now)).await? {
+            Some(basis) => basis,
+            None => return Err(why_not_current(&state.db, &req, &chain).await?),
+        };
     let own = state.hub_identity.public_key_hex();
     if !policy.has_hub(&own) {
         return Err((
@@ -380,7 +381,7 @@ pub async fn accept_request(
     if let Some(existing) = load_request_by_hash(&state.db, &hash).await? {
         return Ok((existing, false));
     }
-    ensure_room_for_a_proven_request(&state.db, identity_id).await?;
+    ensure_room_for_a_proven_request(&state.db, &req).await?;
 
     let cancelled: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM recovery_cancels WHERE request_hash = $1)",
@@ -410,7 +411,11 @@ pub async fn accept_request(
     .bind(policy.wait_seconds as i64)
     .bind(now)
     .bind(clock)
-    .bind(if cancelled { "cancelled" } else { "open" })
+    .bind(if cancelled && !earlier {
+        "cancelled"
+    } else {
+        "open"
+    })
     .execute(&state.db)
     .await
     .map_err(db_err)?
@@ -452,20 +457,24 @@ async fn why_not_current(
 }
 
 /// Refuses when the identity already has `MAX_OPEN_REQUESTS` open requests
-/// that passed a proof. A request with no proof yet holds no place: anyone can
+/// that passed a proof under the same policy and record: requests under
+/// another policy never take the place of these. A request with no proof yet holds no place: anyone can
 /// open one, and nobody but the owner can prove one, so junk cannot fill the
 /// cap (decisions.md, "A recovery request counts toward the cap after its
 /// first proof").
 async fn ensure_room_for_a_proven_request(
     db: &sqlx::PgPool,
-    identity_id: &str,
+    req: &RecoveryRequest,
 ) -> Result<(), ApiErr> {
     let proven: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM recovery_requests r
           WHERE r.identity_id = $1 AND r.state = 'open'
+            AND r.policy_hash = $2 AND r.based_on_seq = $3
             AND EXISTS (SELECT 1 FROM recovery_proofs p WHERE p.request_hash = r.request_hash)",
     )
-    .bind(identity_id)
+    .bind(&req.identity_id)
+    .bind(&req.policy_hash)
+    .bind(req.based_on_seq as i64)
     .fetch_one(db)
     .await
     .map_err(db_err)?;
@@ -523,7 +532,7 @@ pub async fn accept_proof(
     .await
     .map_err(db_err)?;
     if first {
-        ensure_room_for_a_proven_request(&state.db, identity_id).await?;
+        ensure_room_for_a_proven_request(&state.db, &stored.request).await?;
     }
 
     let json = serde_json::to_string(&proof).map_err(|e| db_err(e.to_string()))?;
@@ -564,7 +573,8 @@ pub async fn accept_proof(
 }
 
 /// Verifies and stores a cancel. Returns whether it was new here. A locked
-/// request refuses it; a cancel for a request this hub has not heard of yet is
+/// request refuses it, and so does one that starts before the last change: it
+/// needs every guardian, and the key made since has no say on it; a cancel for a request this hub has not heard of yet is
 /// kept, so the request is born cancelled when the announcement arrives.
 pub async fn accept_cancel(
     state: &AppState,
@@ -602,6 +612,17 @@ pub async fn accept_cancel(
             return Err((
                 StatusCode::CONFLICT,
                 "This recovery used all your guardians and cannot be cancelled".to_string(),
+            ));
+        }
+        if stored.is_open()
+            && way_back::resolve(&state.db, &stored.request, &chain, None)
+                .await?
+                .is_some_and(|b| b.earlier)
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "This recovery uses the guardians from before the last change and cannot be cancelled"
+                    .to_string(),
             ));
         }
     }
@@ -661,6 +682,13 @@ pub async fn check_incoming_records(
                     .request
                     .request_hash()
                     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                // Every guardian proved it: a cancel that got here before the
+                // last proof does not stop it.
+                let proven: std::collections::HashSet<&str> =
+                    evidence.proofs.iter().map(|p| p.factor_id()).collect();
+                if proven.len() >= evidence.policy.factors.len() {
+                    continue;
+                }
                 if let Some(stored) = load_request_by_hash(db, &hash).await? {
                     if matches!(stored.state.as_str(), "cancelled" | "void") {
                         return Err((
@@ -690,7 +718,7 @@ pub async fn after_head_change(state: &AppState, chain: &ControlChain) -> Result
     if let Some(hash) = &completed {
         sqlx::query(
             "UPDATE recovery_requests SET state = 'completed'
-              WHERE request_hash = $1 AND state = 'open'",
+              WHERE request_hash = $1",
         )
         .bind(hash)
         .execute(&state.db)

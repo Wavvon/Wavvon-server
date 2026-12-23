@@ -627,6 +627,17 @@ pub fn phrase_proof_signing_bytes(request_hash: &str, factor_id: &str) -> Vec<u8
     buf
 }
 
+/// What the new controller key signs with an authenticator code: tag
+/// `wavvon/recovery-totp-code/v1\0`, the request hash, the factor id and the
+/// code. Only the device that opened the request can spend its tries.
+pub fn totp_code_signing_bytes(request_hash: &str, factor_id: &str, code: &str) -> Vec<u8> {
+    let mut buf = b"wavvon/recovery-totp-code/v1\0".to_vec();
+    write_str(&mut buf, request_hash);
+    write_str(&mut buf, factor_id);
+    write_str(&mut buf, code);
+    buf
+}
+
 /// A proof of one factor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

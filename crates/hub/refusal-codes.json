@@ -2328,6 +2328,18 @@
     "template": "This recovery used all your guardians and cannot be cancelled"
   },
   {
+    "code": "this_recovery_uses_the_guardians_from",
+    "template": "This recovery uses the guardians from before the last change and cannot be cancelled"
+  },
+  {
+    "code": "the_code_is_not_signed_by",
+    "template": "The code is not signed by the device that opened the request"
+  },
+  {
+    "code": "the_wait_is_at_most_days",
+    "template": "The wait is at most {} days"
+  },
+  {
     "code": "this_visit_is_scoped_to_one",
     "template": "This visit is scoped to one channel."
   },

@@ -329,8 +329,9 @@ pub async fn let_go(db: &PgPool, identity_id: &str) -> Result<(), ApiErr> {
     recovery::void_stale(db, identity_id, None).await
 }
 
-/// After a recovery the policy and the home hub list are the ones it carries,
-/// whatever was saved here in between.
+/// After a recovery the policy, its friends and the home hub list are the ones
+/// it carries, whatever was saved here in between. Not where the membership
+/// ended.
 pub async fn restore(state: &AppState, chain: &ControlChain) -> Result<(), ApiErr> {
     let db = &state.db;
     let id = chain.identity_id();
@@ -354,31 +355,57 @@ pub async fn restore(state: &AppState, chain: &ControlChain) -> Result<(), ApiEr
         p.record_hash()
             .is_ok_and(|h| h == evidence.request.policy_hash)
     });
+    let member: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE is_member
+                          AND (public_key = $1 OR identity_id = $1))",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await
+    .map_err(db_err)?;
+    if !member {
+        // Its membership ended: the chain is up to date, but this is not a
+        // home hub again.
+        sqlx::query("DELETE FROM home_hub_designations WHERE identity_id = $1")
+            .bind(id)
+            .execute(db)
+            .await
+            .map_err(db_err)?;
+        return let_go(db, id).await;
+    }
+    let mut friends = Vec::new();
+    for commitment in evidence
+        .policy
+        .factors
+        .iter()
+        .filter(|f| f.kind == FactorKind::Friend)
+        .flat_map(|f| &f.public_data)
+    {
+        friends.extend(friend(db, id, commitment).await?);
+    }
     if !same && (held.is_some() || way.is_some()) {
         crate::routes::recovery_policy::store_policy(state, id, &evidence.policy).await?;
-    }
-    if let (false, Some(way)) = (same, &way) {
         sqlx::query("DELETE FROM recovery_friend_guardians WHERE identity_id = $1")
             .bind(id)
             .execute(db)
             .await
             .map_err(db_err)?;
-        for f in &way.friends {
-            sqlx::query(
-                "INSERT INTO recovery_friend_guardians
-                    (identity_id, commitment, friend_id, salt, friend_hubs_json, acceptance_json)
-                 VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
-            )
-            .bind(id)
-            .bind(&f.commitment)
-            .bind(&f.friend_id)
-            .bind(&f.salt)
-            .bind(&f.friend_hubs_json)
-            .bind(&f.acceptance_json)
-            .execute(db)
-            .await
-            .map_err(db_err)?;
-        }
+    }
+    for f in &friends {
+        sqlx::query(
+            "INSERT INTO recovery_friend_guardians
+                (identity_id, commitment, friend_id, salt, friend_hubs_json, acceptance_json)
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(&f.commitment)
+        .bind(&f.friend_id)
+        .bind(&f.salt)
+        .bind(&f.friend_hubs_json)
+        .bind(&f.acceptance_json)
+        .execute(db)
+        .await
+        .map_err(db_err)?;
     }
     let live = recovery::load_designation(db, id)
         .await?
