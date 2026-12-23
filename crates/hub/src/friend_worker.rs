@@ -4,6 +4,7 @@
 //! restart or a hub that is down loses nothing; it is retried with backoff
 //! and dropped once it is older than `GIVE_UP_AFTER_SECS`.
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,9 +26,58 @@ pub fn spawn(state: Arc<AppState>) {
     });
 }
 
+const PROBE_EVERY_SECS: i64 = 60;
+static LAST_PROBE: AtomicI64 = AtomicI64::new(0);
+
+/// A hub waiting out a long backoff is due again as soon as it answers, as
+/// the DM outbox does (#703): a home hub that comes back gets its requests in
+/// seconds, not hours.
+async fn wake_hubs_that_are_back(state: &AppState, now: i64) -> Result<(), sqlx::Error> {
+    let last = LAST_PROBE.load(Ordering::Relaxed);
+    if now - last < PROBE_EVERY_SECS
+        || LAST_PROBE
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return Ok(());
+    }
+    let waiting: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT recipient_hub_url FROM friend_outbox WHERE next_attempt_at > $1 LIMIT 50",
+    )
+    .bind(now + POLL_INTERVAL.as_secs() as i64)
+    .fetch_all(&state.db)
+    .await?;
+    let probes = waiting.into_iter().map(|hub| async move {
+        let up = state
+            .http_client
+            .get(format!("{hub}/info"))
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        up.then_some(hub)
+    });
+    for hub in futures_util::future::join_all(probes)
+        .await
+        .into_iter()
+        .flatten()
+    {
+        sqlx::query(
+            "UPDATE friend_outbox SET next_attempt_at = $1
+              WHERE recipient_hub_url = $2 AND next_attempt_at > $1",
+        )
+        .bind(now)
+        .bind(&hub)
+        .execute(&state.db)
+        .await?;
+    }
+    Ok(())
+}
+
 /// One pass over the due rows. Public so tests can drive delivery.
 pub async fn tick(state: &AppState) -> Result<(), sqlx::Error> {
     let now = crate::auth::handlers::unix_timestamp();
+    wake_hubs_that_are_back(state, now).await?;
     sqlx::query("DELETE FROM friend_outbox WHERE created_at < $1")
         .bind(now - GIVE_UP_AFTER_SECS)
         .execute(&state.db)
