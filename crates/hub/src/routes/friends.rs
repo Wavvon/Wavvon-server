@@ -48,13 +48,29 @@ pub async fn send_friend_request(
         return Ok(StatusCode::CREATED);
     }
 
+    // A request naming where the person was met must reach their home hubs:
+    // when that hub cannot say which they are, nothing would carry it, so
+    // the sender is told instead of reading "sent".
+    let target_hubs = home_hubs_of(&state, &target, req.hub_url.as_deref()).await;
+    if req.hub_url.as_deref().is_some_and(|u| !u.is_empty()) && target_hubs.is_empty() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Could not find this person's home hubs from the hub where you met them".to_string(),
+        ));
+    }
+
     let now = crate::auth::handlers::unix_timestamp();
     let my_name = display_name_of(&state, &me).await;
     let own_url = state.public_url().await;
+    // Asking again refreshes where the person was met and their name, so a
+    // later removal finds their home hubs from the newer address.
     sqlx::query(
         "INSERT INTO friends (user_a, user_b, status, created_at, hub_url, display_name,
                               requester_name, requester_hub_url)
-         VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7) ON CONFLICT (user_a, user_b) DO NOTHING",
+         VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7)
+         ON CONFLICT (user_a, user_b) DO UPDATE SET
+            hub_url = COALESCE(excluded.hub_url, friends.hub_url),
+            display_name = COALESCE(excluded.display_name, friends.display_name)",
     )
     .bind(&me)
     .bind(&target)
@@ -77,7 +93,7 @@ pub async fn send_friend_request(
         target_name: req.display_name.clone(),
         created_at: now,
     };
-    let mut hubs = home_hubs_of(&state, &target, req.hub_url.as_deref()).await;
+    let mut hubs = target_hubs;
     hubs.extend(home_hubs_of(&state, &me, None).await);
     queue(&state, &op, hubs).await?;
     Ok(StatusCode::CREATED)
@@ -276,7 +292,9 @@ pub async fn receive_friend_op(
                 "INSERT INTO friends (user_a, user_b, status, created_at, hub_url, display_name,
                                       requester_name, requester_hub_url)
                  VALUES ($1, $2, 'pending', $3, NULL, $4, $5, $6)
-                 ON CONFLICT (user_a, user_b) DO NOTHING",
+                 ON CONFLICT (user_a, user_b) DO UPDATE SET
+                    requester_hub_url = excluded.requester_hub_url,
+                    requester_name = COALESCE(excluded.requester_name, friends.requester_name)",
             )
             .bind(&op.requester)
             .bind(&op.target)
@@ -289,11 +307,17 @@ pub async fn receive_friend_op(
             .map_err(db_err)?;
         }
         FriendOpKind::Accept => {
+            // The accepting hub is a home hub of the target (verified above):
+            // the address a removal later starts from, and their name.
             let updated = sqlx::query(
-                "UPDATE friends SET status = 'accepted' WHERE user_a = $1 AND user_b = $2",
+                "UPDATE friends SET status = 'accepted', hub_url = $3,
+                        display_name = COALESCE($4, display_name)
+                 WHERE user_a = $1 AND user_b = $2",
             )
             .bind(&op.requester)
             .bind(&op.target)
+            .bind(&op.actor_hub_url)
+            .bind(&op.target_name)
             .execute(&state.db)
             .await
             .map_err(db_err)?;

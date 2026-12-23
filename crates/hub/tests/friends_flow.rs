@@ -116,7 +116,7 @@ async fn remove_friend() {
 }
 
 #[tokio::test]
-async fn a_friend_request_with_a_hub_url_is_still_a_request() {
+async fn a_request_whose_home_hubs_cannot_be_found_is_refused() {
     let server = common::setup().await;
 
     let alice = Identity::generate();
@@ -125,8 +125,9 @@ async fn a_friend_request_with_a_hub_url_is_still_a_request() {
     let bob = Identity::generate();
     let remote_hub = "https://other-hub.example.com";
 
-    // Alice adds Bob as a cross-hub friend (hub_url provided + cached name)
-    server
+    // The hub where Alice met Bob cannot say which are Bob's home hubs, so
+    // nothing would carry the request: Alice is told, nothing is stored.
+    let resp = server
         .post("/friends")
         .authorization_bearer(&alice_token)
         .json(&json!({
@@ -134,26 +135,17 @@ async fn a_friend_request_with_a_hub_url_is_still_a_request() {
             "hub_url": remote_hub,
             "display_name": "Bob from remote",
         }))
-        .await
-        .assert_status(axum::http::StatusCode::CREATED);
-
-    // A request to someone elsewhere waits for them like any other: it is
-    // no longer recorded accepted on Alice's side alone (Wavvon-server#733).
-    let resp = server
-        .get("/friends")
-        .authorization_bearer(&alice_token)
         .await;
-    let friends = resp.json::<serde_json::Value>();
-    assert_eq!(friends.as_array().unwrap().len(), 0);
-    let stored: (String, Option<String>, Option<String>) =
-        sqlx::query_as("SELECT status, hub_url, display_name FROM friends WHERE user_b = $1")
-            .bind(bob.public_key_hex())
-            .fetch_one(&server.state().db)
-            .await
-            .unwrap();
-    assert_eq!(stored.0, "pending");
-    assert_eq!(stored.1.as_deref(), Some(remote_hub));
-    assert_eq!(stored.2.as_deref(), Some("Bob from remote"));
+    resp.assert_status(axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        resp.header("x-wavvon-error-code").to_str().unwrap(),
+        "friend_home_hubs_unknown"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM friends")
+        .fetch_one(&server.state().db)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
 }
 
 #[tokio::test]
@@ -291,6 +283,15 @@ async fn a_request_reaches_the_other_persons_home_hub_and_back() {
     assert_eq!(pending[0]["hub_url"], hub_a);
 
     let resp = client
+        .patch(format!("{hub_b}/me"))
+        .bearer_auth(&franco_token)
+        .json(&json!({ "display_name": "Franco" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+
+    let resp = client
         .post(format!("{hub_b}/friends/{}/accept", maria.id))
         .bearer_auth(&franco_token)
         .send()
@@ -301,10 +302,11 @@ async fn a_request_reaches_the_other_persons_home_hub_and_back() {
         !list(&hub_a, "/friends", &maria_token).await.is_empty()
     })
     .await;
-    assert_eq!(
-        list(&hub_a, "/friends", &maria_token).await[0]["public_key"],
-        franco.id
-    );
+    // Maria sees Franco by name, and his home hub is where a removal starts.
+    let mine = list(&hub_a, "/friends", &maria_token).await;
+    assert_eq!(mine[0]["public_key"], franco.id);
+    assert_eq!(mine[0]["display_name"], "Franco");
+    assert_eq!(mine[0]["hub_url"], hub_b);
     assert_eq!(
         list(&hub_b, "/friends", &franco_token).await[0]["public_key"],
         maria.id
