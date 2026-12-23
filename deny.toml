@@ -4,6 +4,5 @@
 [advisories]
 ignore = [
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 timing leaks; transitive via elliptic-curve 0.13 in p256, which signs Web Push VAPID tokens (push.rs, web-push-native). 0.5 has no patched release; the fix is p256 0.14 once web-push-native moves" },
-    { id = "RUSTSEC-2023-0071", reason = "Marvin attack on rsa private-key operations; the identity crate uses rsa only to verify passkey RS256 signatures (public-key operation), never to sign or decrypt. No patched release exists" },
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained; transitive via axum-server, so dropping the hub's own use would not clear it" },
 ]
