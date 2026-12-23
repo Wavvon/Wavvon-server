@@ -93,6 +93,17 @@ pub async fn send_dm(
         }
     }
 
+    // Someone who is not here and has no known hub would never get it, and the
+    // sender would read it as sent (#738).
+    for m in &members {
+        if m.public_key != user.public_key && !has_route(&state, m).await? {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "This hub does not know where to deliver to this person".to_string(),
+            ));
+        }
+    }
+
     let conv_type: String = sqlx::query_scalar("SELECT conv_type FROM conversations WHERE id = $1")
         .bind(&conversation_id)
         .fetch_optional(&state.db)
@@ -1091,6 +1102,21 @@ pub(super) async fn delivery_urls(
         Some(urls) if !urls.is_empty() => urls,
         _ => m.hub_url.iter().cloned().collect(),
     })
+}
+
+/// Whether a message for this member can reach them: they are a member here, or
+/// there is a hub to deliver to.
+async fn has_route(state: &AppState, m: &ConvMember) -> Result<bool, (StatusCode, String)> {
+    if m.hub_url.is_some() {
+        return Ok(true);
+    }
+    let local: Option<bool> =
+        sqlx::query_scalar("SELECT is_member FROM users WHERE public_key = $1")
+            .bind(&m.public_key)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    Ok(local == Some(true) || !delivery_urls(state, m).await?.is_empty())
 }
 
 /// Public wrapper around `deliver_federated_dm` for the retry worker.

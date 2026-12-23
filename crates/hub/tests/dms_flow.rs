@@ -414,6 +414,57 @@ async fn dm_delivered_across_hubs() {
     assert_eq!(arr[0]["sender"], alice.public_key_hex());
 }
 
+/// Wavvon-server#738: with no address for someone who is not here, the sender is
+/// told; opening the conversation again with the address repairs it.
+#[tokio::test]
+async fn a_dm_with_nowhere_to_go_is_refused_until_an_address_is_given() {
+    let (hub_a, hub_a_state, _a_guard) = start_real_hub("hub-a").await;
+    let (hub_b, _hub_b_state, _b_guard) = start_real_hub("hub-b").await;
+    let client = reqwest::Client::new();
+    let (alice, bob) = (Identity::generate(), Identity::generate());
+    let alice_token = authenticate_http(&hub_a, &alice).await;
+    let bob_token = authenticate_http(&hub_b, &bob).await;
+
+    let open = |member_hubs: serde_json::Value| {
+        client
+            .post(format!("{hub_a}/conversations"))
+            .bearer_auth(&alice_token)
+            .json(&json!({ "members": [bob.public_key_hex()], "member_hubs": member_hubs }))
+            .send()
+    };
+    let conv: ConversationResponse = open(json!({})).await.unwrap().json().await.unwrap();
+    let send = |content: &'static str| {
+        let body =
+            common::signed_dm_body(&alice, &conv.id, &conv.conv_type, content, &conv.members);
+        client
+            .post(format!("{hub_a}/conversations/{}/messages", conv.id))
+            .bearer_auth(&alice_token)
+            .json(&body)
+            .send()
+    };
+    assert_eq!(
+        send("lost").await.unwrap().status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dm_messages")
+        .fetch_one(&hub_a_state.db)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+
+    let again = open(json!({ bob.public_key_hex(): hub_b.clone() }))
+        .await
+        .unwrap();
+    assert_eq!(again.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        send("found you").await.unwrap().status(),
+        reqwest::StatusCode::CREATED
+    );
+    let messages =
+        wait_for_federated_dms(&client, &hub_a_state, &hub_b, &bob_token, &conv.id, 1).await;
+    assert_eq!(messages[0]["content"], "found you");
+}
+
 /// Wavvon-server#736: the first DM from another hub reaches a recipient who is
 /// already connected, with the sender's name, and the name never becomes a
 /// profile on the recipient's hub.
