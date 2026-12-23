@@ -92,6 +92,18 @@
     "template": "A recovery that used every guardian is running: no transfer until it ends"
   },
   {
+    "code": "a_recovery_that_used_every_guardian_list",
+    "template": "A recovery that used every guardian is running: no new home hub list until it ends"
+  },
+  {
+    "code": "the_control_chain_does_not_carry_policy",
+    "template": "The control chain does not carry that policy: transfer to a new controller key that does"
+  },
+  {
+    "code": "the_control_chain_does_not_carry_guardians",
+    "template": "The control chain does not carry the recovery policy: save the guardians again"
+  },
+  {
     "code": "a_signed_plaintext_dm_needs_message",
     "template": "a signed plaintext DM needs message_id and created_at (federated-dm v2)"
   },

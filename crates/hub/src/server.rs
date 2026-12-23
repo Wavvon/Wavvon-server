@@ -950,6 +950,10 @@ pub fn create_router_full(
             get(routes::recovery_policy::get_policy).put(routes::recovery_policy::put_policy),
         )
         .route(
+            "/identity/{pubkey}/recovery/earlier",
+            get(routes::recovery_requests::list_earlier),
+        )
+        .route(
             "/identity/{pubkey}/recovery/requests",
             get(routes::recovery_requests::list_requests).merge(
                 post(routes::recovery_requests::post_open).layer(from_fn(move |req, next| {

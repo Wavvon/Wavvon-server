@@ -18,8 +18,8 @@ use wavvon_identity::{
     auth_challenge_signing_bytes, bound_auth_challenge_signing_bytes, create_identity,
     dm_v3_signing_bytes, federated_plaintext_dm_signing_bytes,
     federated_plaintext_dm_v2_signing_bytes, fork_winner, friend_commitment, history_sha256_hex,
-    hub_rotation_signing_bytes, longest_chain, outgoing_webhook_signing_key,
-    phrase_proof_signing_bytes, signed_record_hash, unwrap_blob_key, verify_control_chain,
+    hub_rotation_signing_bytes, outgoing_webhook_signing_key, phrase_proof_signing_bytes,
+    preferred_chain, signed_record_hash, unwrap_blob_key, verify_control_chain,
     verify_webauthn_assertion, voice_grant_signing_bytes, voice_key_unwrap,
     voice_key_wrap_with_nonce, voice_packet_open, voice_packet_seal,
     webhook_delivery_signing_bytes, webhook_hmac_sha256, wrap_blob_key_with, ControlChain,
@@ -233,7 +233,7 @@ fn record_hash_of(name: &str) -> String {
         "home_hub_list" => home_hub_list().record_hash().unwrap(),
         "recovery_policy" => recovery_policy().record_hash().unwrap(),
         "recovery_request" => recovery_request().request_hash().unwrap(),
-        "control_genesis" | "control_transfer" | "control_recovery" => {
+        "control_genesis" | "control_transfer" | "control_transfer_fork" | "control_recovery" => {
             control_record(name).hash().unwrap()
         }
         other => panic!("no record hash for {other}"),
@@ -918,7 +918,7 @@ fn a_totp_attestation_must_come_from_the_running_hub() {
 }
 
 #[test]
-fn control_forks_follow_the_lower_hash_rule() {
+fn two_recoveries_go_to_the_lower_hash_and_two_transfers_are_a_conflict() {
     let chain = chain_to_transfer();
     let a = ControlRecord::recovery(
         chain.head(),
@@ -960,6 +960,89 @@ fn control_forks_follow_the_lower_hash_rule() {
     assert!(fork_winner(&t1, &a).is_err());
 }
 
+/// The vector pair every implementation checks: both records extend
+/// `control_transfer`, and the transfer has the lower hash on purpose.
+#[test]
+fn a_recovery_wins_over_a_transfer_with_a_lower_hash() {
+    let recovery = control_record("control_recovery");
+    let transfer = control_record("control_transfer_fork");
+    if std::env::var("WAVVON_REGEN_VECTORS").is_err() {
+        assert!(transfer.hash().unwrap() < recovery.hash().unwrap());
+    }
+    assert_eq!(
+        fork_winner(&recovery, &transfer).unwrap(),
+        ForkOutcome::KeepFirst
+    );
+    assert_eq!(
+        fork_winner(&transfer, &recovery).unwrap(),
+        ForkOutcome::KeepSecond
+    );
+
+    // A longer branch does not help the transfer.
+    let mut long = chain_to_transfer();
+    long.push(transfer.clone()).unwrap();
+    let next = ControlRecord::transfer(
+        &transfer,
+        &controller("hub_b_seed"),
+        &fixture("hub_a_pub"),
+        &fixture("subkey2_pub"),
+        vec![fixture("subkey2_pub")],
+        vec![],
+        1_700_400_000,
+    )
+    .unwrap();
+    long.push(next).unwrap();
+    let full = full_chain();
+    let head = full.head_hash().unwrap();
+    for best in [
+        preferred_chain(full.clone(), long.clone()),
+        preferred_chain(long, full),
+    ] {
+        assert_eq!(best.head_hash().unwrap(), head);
+    }
+}
+
+/// The controller key alone signs a policy, so a recovery under one the chain
+/// does not carry proves nothing.
+#[test]
+fn a_recovery_needs_a_policy_the_chain_carries() {
+    let genesis = control_record("control_genesis");
+    let without = ControlRecord::transfer(
+        &genesis,
+        &controller("controller_seed"),
+        &fixture("controller2_pub"),
+        &fixture("subkey2_pub"),
+        vec![fixture("subkey_pub"), fixture("subkey2_pub")],
+        vec![],
+        1_700_001_000,
+    )
+    .unwrap();
+    let mut chain =
+        verify_control_chain(&genesis.identity_id, &[genesis.clone(), without]).unwrap();
+    let rec = ControlRecord::recovery(
+        chain.head(),
+        &controller("new_key_seed"),
+        &fixture("subkey3_pub"),
+        evidence(),
+        RECOVERY_AT,
+    )
+    .unwrap();
+    assert!(chain
+        .push(rec)
+        .unwrap_err()
+        .to_string()
+        .contains("does not carry that policy"));
+
+    // Signed in the era of the head itself, and still not carried by it.
+    let mut own_era = evidence();
+    own_era.policy.control_seq = 1;
+    own_era.policy.signature = sign_seed(
+        &fixture("controller2_seed"),
+        &own_era.policy.to_signing_bytes(),
+    );
+    assert!(push_recovery(own_era, RECOVERY_AT).is_err());
+}
+
 #[test]
 fn a_pin_refuses_rollback() {
     let full = full_chain();
@@ -969,11 +1052,10 @@ fn a_pin_refuses_rollback() {
     let low = ControlPin::of(&chain_to_transfer()).unwrap();
     assert_eq!(low.check(&full).unwrap(), PinVerdict::Advances);
     assert_eq!(
-        longest_chain(vec![chain_to_transfer(), full.clone()])
-            .unwrap()
-            .sequence(),
+        preferred_chain(chain_to_transfer(), full.clone()).sequence(),
         2
     );
+    assert_eq!(preferred_chain(full, chain_to_transfer()).sequence(), 2);
 }
 
 #[test]

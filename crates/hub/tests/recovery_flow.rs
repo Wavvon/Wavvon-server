@@ -2,9 +2,9 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 use wavvon_hub::auth::handlers::unix_timestamp;
 use wavvon_identity::{
-    ControlRecord, ControllerKey, DeviceSubkey, Factor, FactorKind, FactorProof, HomeHubList,
-    PolicyHub, RecoveryCancel, RecoveryEvidence, RecoveryPhrase, RecoveryPolicy, RecoveryRequest,
-    RecoveryVouch,
+    ControlChain, ControlRecord, ControllerKey, DeviceSubkey, Factor, FactorKind, FactorProof,
+    HomeHubList, PolicyHub, RecoveryCancel, RecoveryEvidence, RecoveryPhrase, RecoveryPolicy,
+    RecoveryRequest, RecoveryVouch,
 };
 
 use crate::common::{self, Owner, T0};
@@ -72,6 +72,33 @@ fn policy(
         issued_at: T0,
         signature: sig,
     }
+}
+
+/// Signs `policy` into the chain the way a client saves guardians.
+fn anchor(owner: &mut Owner, policy: &RecoveryPolicy, list: &HomeHubList) {
+    owner.anchor(vec![
+        policy.record_hash().unwrap(),
+        list.record_hash().unwrap(),
+    ]);
+}
+
+async fn save_policy(
+    server: &common::TestHarness,
+    owner: &mut Owner,
+    policy: &RecoveryPolicy,
+    list: &HomeHubList,
+) {
+    anchor(owner, policy, list);
+    server
+        .post(&format!("/identity/{}/control", owner.id))
+        .json(&owner.records())
+        .await
+        .assert_status_ok();
+    server
+        .put(&format!("/identity/{}/recovery-policy", owner.id))
+        .json(policy)
+        .await
+        .assert_status_ok();
 }
 
 struct Claimant {
@@ -150,7 +177,8 @@ struct One {
 
 async fn one_hub(guardians: usize, threshold: u32) -> One {
     let server = common::setup().await;
-    let owner = Owner::new();
+    *server.state().canonical_url.write().await = Some(HUB_URL.to_string());
+    let mut owner = Owner::new();
     let token = common::join(&server, &owner).await;
     let hub_key = server.state().hub_identity.public_key_hex();
     let list = designation(&owner, &[HUB_URL], 1);
@@ -164,11 +192,7 @@ async fn one_hub(guardians: usize, threshold: u32) -> One {
         .collect();
     let factors = phrases.iter().map(|(id, p)| phrase_factor(id, p)).collect();
     let policy = policy(&owner, &[(HUB_URL, &hub_key)], factors, threshold, 1);
-    server
-        .put(&format!("/identity/{}/recovery-policy", owner.id))
-        .json(&policy)
-        .await
-        .assert_status_ok();
+    save_policy(&server, &mut owner, &policy, &list).await;
     One {
         server,
         owner,
@@ -234,6 +258,15 @@ impl One {
 
     /// The recovery record the claimant signs from what the hub served.
     fn recovery_record(&self, claimant: &Claimant, view: &Value) -> ControlRecord {
+        self.recovery_record_on(&self.owner.chain, claimant, view)
+    }
+
+    fn recovery_record_on(
+        &self,
+        base: &ControlChain,
+        claimant: &Claimant,
+        view: &Value,
+    ) -> ControlRecord {
         let evidence = RecoveryEvidence {
             request: serde_json::from_value(view["request"].clone()).unwrap(),
             policy: self.policy.clone(),
@@ -242,7 +275,7 @@ impl One {
         };
         let issued_at = evidence.vouch.vouched_at + 1;
         ControlRecord::recovery(
-            self.owner.chain.head(),
+            base.head(),
             &claimant.controller,
             &claimant.subkey.public_key_hex(),
             evidence,
@@ -252,7 +285,15 @@ impl One {
     }
 
     async fn post_chain(&self, extra: &ControlRecord) -> wavvon_test_server::TestResponse {
-        let mut records = self.owner.records();
+        self.post_on(&self.owner.chain, extra).await
+    }
+
+    async fn post_on(
+        &self,
+        base: &ControlChain,
+        extra: &ControlRecord,
+    ) -> wavvon_test_server::TestResponse {
+        let mut records = base.records().to_vec();
         records.push(extra.clone());
         self.server
             .post(&format!("/identity/{}/control", self.owner.id))
@@ -290,7 +331,7 @@ async fn a_policy_is_stored_served_and_found_by_its_phrase_key() {
 
 #[tokio::test]
 async fn a_policy_is_refused_when_it_breaks_the_rules() {
-    let t = one_hub(3, 2).await;
+    let mut t = one_hub(3, 2).await;
     let url = format!("/identity/{}/recovery-policy", t.owner.id);
     let factors: Vec<Factor> = t.phrases.iter().map(|(i, p)| phrase_factor(i, p)).collect();
 
@@ -317,6 +358,14 @@ async fn a_policy_is_refused_when_it_breaks_the_rules() {
         .await
         .assert_status(StatusCode::BAD_REQUEST);
 
+    // One the chain does not carry: its signature alone is not enough.
+    let loose = policy(&t.owner, &[(HUB_URL, &t.hub_key)], factors.clone(), 2, 2);
+    t.server
+        .put(&url)
+        .json(&loose)
+        .await
+        .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+
     // Home hubs that are not the designation.
     let elsewhere = policy(
         &t.owner,
@@ -325,6 +374,19 @@ async fn a_policy_is_refused_when_it_breaks_the_rules() {
         2,
         2,
     );
+    let stale = policy(&t.owner, &[(HUB_URL, &t.hub_key)], factors, 2, 1);
+    t.owner.anchor(
+        [&t.policy, &elsewhere, &stale]
+            .iter()
+            .map(|p| p.record_hash().unwrap())
+            .chain([t.list.record_hash().unwrap()])
+            .collect(),
+    );
+    t.server
+        .post(&format!("/identity/{}/control", t.owner.id))
+        .json(&t.owner.records())
+        .await
+        .assert_status_ok();
     t.server
         .put(&url)
         .json(&elsewhere)
@@ -332,7 +394,6 @@ async fn a_policy_is_refused_when_it_breaks_the_rules() {
         .assert_status(StatusCode::CONFLICT);
 
     // A sequence that does not exceed the stored one.
-    let stale = policy(&t.owner, &[(HUB_URL, &t.hub_key)], factors, 2, 1);
     t.server
         .put(&url)
         .json(&stale)
@@ -596,7 +657,7 @@ async fn a_request_that_proves_every_guardian_is_locked_against_cancel_transfer_
 }
 
 #[tokio::test]
-async fn a_new_policy_or_transfer_voids_open_requests_and_the_first_recovery_wins() {
+async fn the_first_recovery_to_complete_wins_and_voids_the_other() {
     let t = one_hub(3, 2).await;
     let (first, second) = (Claimant::new(), Claimant::new());
     let (req_a, _) = t.open(&first, "req-a").await;
@@ -621,28 +682,38 @@ async fn a_new_policy_or_transfer_voids_open_requests_and_the_first_recovery_win
     assert_eq!(late.status_code(), StatusCode::CONFLICT);
 }
 
+/// New guardians do not stop a recovery that was already open: it goes on by the
+/// way back, and then needs every guardian of the policy it was opened under.
 #[tokio::test]
-async fn a_policy_change_voids_open_requests() {
-    let t = one_hub(3, 2).await;
-    let (req, _) = t.open(&Claimant::new(), "req-1").await;
+async fn a_policy_change_leaves_open_requests_needing_every_guardian() {
+    let mut t = one_hub(3, 2).await;
+    let claimant = Claimant::new();
+    let (req, opened) = t.open(&claimant, "req-1").await;
+    assert_eq!(
+        (&opened["threshold"], &opened["earlier"]),
+        (&json!(2), &json!(false))
+    );
+    t.prove(&req, 0).await;
+    let before = t.owner.chain.clone();
     let factors = t.phrases.iter().map(|(i, p)| phrase_factor(i, p)).collect();
     let newer = policy(&t.owner, &[(HUB_URL, &t.hub_key)], factors, 3, 2);
-    t.server
-        .put(&format!("/identity/{}/recovery-policy", t.owner.id))
-        .json(&newer)
-        .await
-        .assert_status_ok();
-    assert_eq!(t.view("req-1").await["state"], "void");
+    save_policy(&t.server, &mut t.owner, &newer, &t.list).await;
+    let view = t.view("req-1").await;
+    assert_eq!(view["state"], "open");
+    assert_eq!(
+        (&view["threshold"], &view["earlier"]),
+        (&json!(3), &json!(true))
+    );
 
-    let (id, phrase) = &t.phrases[0];
-    t.server
-        .post(&format!(
-            "/identity/{}/recovery/requests/req-1/proofs",
-            t.owner.id
-        ))
-        .json(&phrase.prove(&req.request_hash().unwrap(), id))
-        .await
-        .assert_status(StatusCode::CONFLICT);
+    // What was enough before the change is not enough now.
+    t.prove(&req, 1).await;
+    t.tick_after_wait().await;
+    assert_eq!(t.view("req-1").await["vouch"], Value::Null);
+    assert_eq!(t.prove(&req, 2).await["locked"], true);
+    t.tick_after_wait().await;
+    let view = t.view("req-1").await;
+    let record = t.recovery_record_on(&before, &claimant, &view);
+    t.post_on(&before, &record).await.assert_status_ok();
 }
 
 #[tokio::test]
@@ -796,7 +867,7 @@ mod two_hubs {
 
     async fn pair(guardians: usize) -> Pair {
         let (a, b) = (start_hub().await, start_hub().await);
-        let owner = Owner::new();
+        let mut owner = Owner::new();
         join(&a, &owner).await;
         join(&b, &owner).await;
         let list = designation(&owner, &[&a.url, &b.url], 1);
@@ -810,6 +881,16 @@ mod two_hubs {
                 "POST",
                 format!("{}/identity/{}/designation", hub.url, owner.id),
                 &list,
+            )
+            .await;
+            assert!(r.status().is_success());
+        }
+        anchor(&mut owner, &policy, &list);
+        for hub in [&a, &b] {
+            let r = send(
+                "POST",
+                format!("{}/identity/{}/control", hub.url, owner.id),
+                &owner.records(),
             )
             .await;
             assert!(r.status().is_success());
@@ -1050,7 +1131,7 @@ mod two_hubs {
     }
 
     #[tokio::test]
-    async fn a_hub_dropped_from_the_home_hubs_forgets_the_recovery() {
+    async fn a_hub_dropped_from_the_home_hubs_keeps_only_the_way_back_and_then_forgets() {
         let p = pair(2).await;
         let claimant = Claimant::new();
         let req = claimant.request(&p.owner, &p.policy, &p.list, &p.b.key, "req-1");
@@ -1076,9 +1157,19 @@ mod two_hubs {
             reqwest::get(policy_at(&p.b.url)).await.unwrap().status() == 404
         })
         .await;
+        let held = view(&p.b, &p.owner, "req-1").await.unwrap();
+        assert_eq!(
+            (&held["state"], &held["earlier"]),
+            (&json!("open"), &json!(true))
+        );
+
+        // Past the request's own end and the 30 days, nothing is left.
+        let later = unix_timestamp() + 31 * DAY as i64;
+        wavvon_hub::recovery_worker::tick(&p.b._state, later).await;
         assert!(view(&p.b, &p.owner, "req-1").await.is_none());
         let rows: i64 = sqlx::query_scalar(
             "SELECT (SELECT COUNT(*) FROM recovery_phrase_keys WHERE identity_id = $1)
+                  + (SELECT COUNT(*) FROM recovery_way_backs WHERE identity_id = $1)
                   + (SELECT COUNT(*) FROM recovery_requests WHERE identity_id = $1)",
         )
         .bind(&p.owner.id)
@@ -1104,7 +1195,7 @@ mod two_hubs {
         for h in [&a, &b] {
             *h._state.canonical_url.write().await = Some(h.url.clone());
         }
-        let owner = Owner::new();
+        let mut owner = Owner::new();
         let token_a = join(&a, &owner).await;
         let token_b = join(&b, &owner).await;
         let list = designation(&owner, &[&a.url, &b.url], 1);
@@ -1186,6 +1277,14 @@ mod two_hubs {
             phrase_factor("p2", &phrases[1]),
         ];
         let pol = policy(&owner, &[(&a.url, &a.key), (&b.url, &b.key)], factors, 2, 1);
+        anchor(&mut owner, &pol, &list);
+        let r = send(
+            "POST",
+            format!("{}/identity/{}/control", b.url, owner.id),
+            &owner.records(),
+        )
+        .await;
+        assert!(r.status().is_success());
         let r = send(
             "PUT",
             format!("{}/identity/{}/recovery-policy", b.url, owner.id),
@@ -1262,11 +1361,7 @@ mod factors {
                 threshold,
                 1,
             );
-            self.server
-                .put(&self.put_policy_url())
-                .json(&self.policy)
-                .await
-                .assert_status_ok();
+            save_policy(&self.server, &mut self.owner, &self.policy, &self.list).await;
         }
 
         async fn enrol_totp(&self) -> (String, String) {
@@ -2160,5 +2255,325 @@ mod factors {
             }
             .to_datum()
         }
+    }
+}
+
+/// A recovery that starts from what was set before a change.
+mod way_back {
+    use super::*;
+    use wavvon_identity::{verify_control_chain, Identity};
+
+    /// The later branch: other guardians, then the master on another device.
+    struct Later {
+        owner: Owner,
+        policy: RecoveryPolicy,
+        phrases: Vec<(String, RecoveryPhrase)>,
+    }
+
+    /// The same keys and chain, to grow another branch from.
+    fn copy(owner: &Owner) -> Owner {
+        Owner {
+            id: owner.id.clone(),
+            controller: ControllerKey::from_secret_bytes(&owner.controller.secret_bytes()),
+            chain: owner.chain.clone(),
+            master_device: DeviceSubkey::from_secret_bytes(
+                &owner.master_device.secret_bytes(),
+                "copy".into(),
+            ),
+        }
+    }
+
+    async fn change_everything(t: &One) -> Later {
+        let mut owner = copy(&t.owner);
+        let phrases: Vec<(String, RecoveryPhrase)> = (0..2)
+            .map(|i| (format!("later-{i}"), RecoveryPhrase::generate()))
+            .collect();
+        let factors = phrases.iter().map(|(i, p)| phrase_factor(i, p)).collect();
+        let policy = policy(
+            &owner,
+            &[(HUB_URL, &t.hub_key)],
+            factors,
+            2,
+            u32::MAX as u64,
+        );
+        save_policy(&t.server, &mut owner, &policy, &t.list).await;
+        let moved = owner.transfer();
+        t.server
+            .post(&format!("/identity/{}/control", t.owner.id))
+            .json(&moved.records())
+            .await
+            .assert_status_ok();
+        Later {
+            owner: moved,
+            policy,
+            phrases,
+        }
+    }
+
+    async fn head(t: &One) -> String {
+        let held: Vec<ControlRecord> = t
+            .server
+            .get(&format!("/identity/{}/control", t.owner.id))
+            .await
+            .json();
+        verify_control_chain(&t.owner.id, &held)
+            .unwrap()
+            .head_hash()
+            .unwrap()
+    }
+
+    async fn earlier(t: &One) -> Vec<Value> {
+        t.server
+            .get(&format!("/identity/{}/recovery/earlier", t.owner.id))
+            .await
+            .json()
+    }
+
+    async fn recover(t: &One, name: &str) -> (Claimant, ControlRecord) {
+        let me = Claimant::new();
+        let (req, _) = t.open(&me, name).await;
+        for i in 0..t.phrases.len() {
+            t.prove(&req, i).await;
+        }
+        t.tick_after_wait().await;
+        let record = t.recovery_record(&me, &t.view(name).await);
+        t.post_chain(&record).await.assert_status_ok();
+        (me, record)
+    }
+
+    #[tokio::test]
+    async fn the_owner_comes_back_after_a_transfer_and_new_guardians() {
+        let t = one_hub(3, 2).await;
+        let later = change_everything(&t).await;
+        let ways = earlier(&t).await;
+        assert!(ways
+            .iter()
+            .any(|w| w["policy"] == serde_json::to_value(&t.policy).unwrap()));
+
+        // The phrase still finds the identity.
+        let hits: Vec<Value> = t
+            .server
+            .get(&format!(
+                "/identity/recovery-lookup?phrase_pubkey={}",
+                t.phrases[0].1.public_key_hex()
+            ))
+            .await
+            .json();
+        assert_eq!(hits[0]["identity_id"], t.owner.id);
+
+        let (_, record) = recover(&t, "back").await;
+        assert_eq!(head(&t).await, record.hash().unwrap());
+
+        // The longer branch does not come back, by the route or by a sign-in.
+        let answer: Value = t
+            .server
+            .post(&format!("/identity/{}/control", t.owner.id))
+            .json(&later.owner.records())
+            .await
+            .json();
+        assert_eq!(answer["outcome"], "unchanged");
+        let refused = common::try_join(&t.server, &later.owner).await;
+        assert_eq!(refused.status_code(), StatusCode::UNAUTHORIZED);
+        assert_eq!(head(&t).await, record.hash().unwrap());
+
+        // The guardians and the home hub list are the owner's again.
+        let held: RecoveryPolicy = t
+            .server
+            .get(&format!("/identity/{}/recovery-policy", t.owner.id))
+            .await
+            .json();
+        assert_eq!(held, t.policy);
+        let list: HomeHubList = t
+            .server
+            .get(&format!("/identity/{}/designation", t.owner.id))
+            .await
+            .json();
+        assert_eq!(list, t.list);
+    }
+
+    /// A finished recovery on the later branch does not close the way back.
+    #[tokio::test]
+    async fn the_way_back_stays_open_after_a_recovery_on_the_later_branch() {
+        let t = one_hub(2, 2).await;
+        let mut later = change_everything(&t).await;
+        // The transfer dropped the policy: it is carried again.
+        let again = policy(
+            &later.owner,
+            &[(HUB_URL, &t.hub_key)],
+            later.policy.factors.clone(),
+            2,
+            u32::MAX as u64 + 1,
+        );
+        let list = designation(&later.owner, &[HUB_URL], 7);
+        t.server
+            .post(&format!("/identity/{}/designation", t.owner.id))
+            .json(&list)
+            .await
+            .assert_status_ok();
+        save_policy(&t.server, &mut later.owner, &again, &list).await;
+        let theirs = One {
+            server: t.server,
+            owner: later.owner,
+            token: String::new(),
+            hub_key: t.hub_key,
+            list,
+            policy: again,
+            phrases: later.phrases,
+        };
+        recover(&theirs, "theirs").await;
+
+        let mine = One {
+            server: theirs.server,
+            owner: t.owner,
+            token: t.token,
+            hub_key: theirs.hub_key,
+            list: t.list,
+            policy: t.policy,
+            phrases: t.phrases,
+        };
+        let (_, record) = recover(&mine, "mine").await;
+        assert_eq!(head(&mine).await, record.hash().unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_way_back_needs_every_guardian_and_ends_after_thirty_days() {
+        let t = one_hub(3, 2).await;
+        change_everything(&t).await;
+        let me = Claimant::new();
+        let (req, opened) = t.open(&me, "req-1").await;
+        assert_eq!(
+            (&opened["earlier"], &opened["threshold"]),
+            (&json!(true), &json!(3))
+        );
+        t.prove(&req, 0).await;
+        assert_eq!(t.prove(&req, 1).await["locked"], false);
+        t.tick_after_wait().await;
+        assert_eq!(t.view("req-1").await["vouch"], Value::Null);
+
+        sqlx::query("UPDATE recovery_way_backs SET until = $1")
+            .bind(unix_timestamp() - 1)
+            .execute(&t.server.state().db)
+            .await
+            .unwrap();
+        assert!(earlier(&t).await.is_empty());
+        let late = Claimant::new().request(&t.owner, &t.policy, &t.list, &t.hub_key, "req-2");
+        t.server
+            .post(&format!("/identity/{}/recovery/requests", t.owner.id))
+            .json(&late)
+            .await
+            .assert_status(StatusCode::CONFLICT);
+        // The one opened in time runs on.
+        assert_eq!(t.prove(&req, 2).await["locked"], true);
+    }
+
+    /// Its evidence is complete, but the record it extends carries another policy.
+    #[tokio::test]
+    async fn a_recovery_under_a_policy_the_chain_does_not_carry_is_refused() {
+        let t = one_hub(3, 2).await;
+        let other_hub = Identity::generate();
+        let hub = other_hub.public_key_hex();
+        let words = [RecoveryPhrase::generate(), RecoveryPhrase::generate()];
+        let factors = vec![phrase_factor("x", &words[0]), phrase_factor("y", &words[1])];
+        let list = designation(&t.owner, &["http://elsewhere.test"], 9);
+        let unanchored = policy(&t.owner, &[("http://elsewhere.test", &hub)], factors, 2, 9);
+        let me = Claimant::new();
+        let request = me.request(&t.owner, &unanchored, &list, &hub, "unanchored");
+        let hash = request.request_hash().unwrap();
+        let ids = vec!["x".to_string(), "y".to_string()];
+        let (opened_at, vouched_at) = (request.opened_at, request.opened_at + DAY);
+        let signature = hex::encode(
+            other_hub
+                .sign(&RecoveryVouch::signing_bytes(
+                    &hub, &hash, &ids, opened_at, vouched_at,
+                ))
+                .to_bytes(),
+        );
+        let evidence = RecoveryEvidence {
+            proofs: vec![words[0].prove(&hash, "x"), words[1].prove(&hash, "y")],
+            vouch: RecoveryVouch {
+                hub_pubkey: hub,
+                request_hash: hash,
+                factor_ids: ids,
+                opened_at,
+                vouched_at,
+                signature,
+            },
+            policy: unanchored,
+            request,
+        };
+        let record = ControlRecord::recovery(
+            t.owner.chain.head(),
+            &me.controller,
+            &me.subkey.public_key_hex(),
+            evidence,
+            vouched_at + 1,
+        )
+        .unwrap();
+        let resp = t.post_chain(&record).await;
+        assert_eq!(resp.status_code(), StatusCode::BAD_REQUEST);
+        assert!(resp.text().contains("does not carry that policy"));
+    }
+
+    #[tokio::test]
+    async fn the_lock_holds_at_sign_in_against_a_new_list_and_after_leaving() {
+        let t = one_hub(2, 2).await;
+        let me = Claimant::new();
+        let (req, _) = t.open(&me, "req-1").await;
+        t.prove(&req, 0).await;
+        assert_eq!(t.prove(&req, 1).await["locked"], true);
+
+        let moved = t.owner.transfer();
+        let refused = common::try_join(&t.server, &moved).await;
+        assert_eq!(refused.status_code(), StatusCode::CONFLICT);
+        t.server
+            .post(&format!("/identity/{}/designation", t.owner.id))
+            .json(&designation(&t.owner, &["http://elsewhere.test"], 5))
+            .await
+            .assert_status(StatusCode::CONFLICT);
+        wavvon_hub::routes::moderation::exit::end_membership(
+            t.server.state(),
+            &t.owner.id,
+            wavvon_hub::routes::moderation::exit::Exit::Left,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(t.view("req-1").await["state"], "open");
+
+        t.tick_after_wait().await;
+        let record = t.recovery_record(&me, &t.view("req-1").await);
+        t.post_chain(&record).await.assert_status_ok();
+        assert_eq!(head(&t).await, record.hash().unwrap());
+    }
+
+    /// The hub never heard of the recovery and holds a longer branch of transfers:
+    /// signing in with the recovered one is enough.
+    #[tokio::test]
+    async fn signing_in_with_the_recovered_chain_replaces_a_longer_branch() {
+        let t = one_hub(2, 2).await;
+        let (me, record) = recover(&t, "back").await;
+        let mut chain = t.owner.chain.clone();
+        chain.push(record.clone()).unwrap();
+        let back = Owner {
+            id: t.owner.id.clone(),
+            controller: me.controller,
+            chain,
+            master_device: me.subkey,
+        };
+
+        let other = common::setup().await;
+        let later = copy(&t.owner).transfer().transfer();
+        let before = common::join(&other, &later).await;
+        common::join(&other, &back).await;
+        let held: Vec<ControlRecord> = other
+            .get(&format!("/identity/{}/control", t.owner.id))
+            .await
+            .json();
+        assert_eq!(held.last().unwrap().hash().unwrap(), record.hash().unwrap());
+        other
+            .get("/me")
+            .authorization_bearer(&before)
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
     }
 }

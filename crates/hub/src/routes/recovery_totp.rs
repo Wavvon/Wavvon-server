@@ -472,7 +472,7 @@ pub async fn post_code(
             format!("The request is {}", stored.state),
         ));
     }
-    let policy = recovery::load_policy(&state.db, &identity_id)
+    let policy = crate::recovery_way_back::policy_of(&state.db, &stored.request)
         .await?
         .ok_or((StatusCode::NOT_FOUND, "No recovery policy".to_string()))?;
     if !policy

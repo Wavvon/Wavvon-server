@@ -835,12 +835,14 @@ impl RecoveryEvidence {
             bail!("a recovery carries exactly the home hub list and the policy it used");
         }
         policy.validate()?;
-        prev.verify_signed_record(
+        prev.verify_controller_signature(
             policy.control_seq,
             &policy.to_signing_bytes(),
             &policy.signature,
-            &policy_hash,
         )?;
+        if !prev.anchors_policy(&policy_hash) {
+            bail!("the record the recovery extends does not carry that policy");
+        }
 
         let request_hash = request.request_hash()?;
         let vouch = &self.vouch;

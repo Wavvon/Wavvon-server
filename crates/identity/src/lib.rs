@@ -59,7 +59,7 @@ pub fn restrict_secret(path: impl AsRef<Path>) {
     let _ = path;
 }
 pub use control::{
-    create_identity, fork_winner, longest_chain, verify_control_chain, ControlChain, ControlKind,
+    create_identity, fork_winner, preferred_chain, verify_control_chain, ControlChain, ControlKind,
     ControlPin, ControlRecord, ControllerCandidate, ForkOutcome, NewIdentity, PinVerdict,
 };
 pub use controller::ControllerKey;

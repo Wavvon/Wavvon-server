@@ -78,6 +78,10 @@ async fn clock(state: &Arc<AppState>, now: i64) {
         tracing::warn!("recovery_worker: could not expire requests: {e}");
     }
 
+    if let Err((_, e)) = crate::recovery_way_back::purge(state, now).await {
+        tracing::warn!("recovery_worker: {e}");
+    }
+
     let due: Vec<String> = sqlx::query_scalar(
         "SELECT r.request_hash FROM recovery_requests r
           WHERE r.state = 'open' AND r.running_hub = $1 AND r.clock_started_at IS NOT NULL
@@ -113,9 +117,9 @@ async fn announce_pending(state: &Arc<AppState>) {
         .await;
 }
 
-/// Signs the vouch of a request when K distinct factors are proven, the wait
-/// has elapsed on this hub's clock, no cancel has arrived and the head and the
-/// policy are still the ones the request was made against.
+/// Signs the vouch of a request when K distinct factors are proven (all of them
+/// for one that goes on through a way back), the wait has elapsed on this hub's
+/// clock, no cancel has arrived and what the request was made against stands.
 async fn vouch_if_ready(
     state: &Arc<AppState>,
     request_hash: &str,
@@ -128,22 +132,16 @@ async fn vouch_if_ready(
     let Some(chain) = identity_chain::load_chain(&state.db, &identity_id).await? else {
         return Ok(());
     };
-    let Some(policy) = recovery::load_policy(&state.db, &identity_id).await? else {
-        return Ok(());
+    let Some(basis) =
+        crate::recovery_way_back::resolve(&state.db, &stored.request, &chain, None).await?
+    else {
+        return recovery::void_stale(&state.db, &identity_id, None).await;
     };
-    let current = stored.request.based_on_seq == chain.sequence()
-        && policy
-            .record_hash()
-            .is_ok_and(|h| h == stored.request.policy_hash);
-    if !current {
-        recovery::void_open(&state.db, &identity_id, None).await?;
-        return Ok(());
-    }
     if stored.wait_ends_at().is_none_or(|end| now < end) {
         return Ok(());
     }
     let proofs = recovery::load_proofs(&state.db, request_hash).await?;
-    if proofs.len() < policy.threshold as usize {
+    if proofs.len() < basis.needed() {
         return Ok(());
     }
     let mut factor_ids: Vec<String> = proofs.iter().map(|p| p.factor_id().to_string()).collect();

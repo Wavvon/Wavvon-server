@@ -364,6 +364,11 @@ pub const CAPABILITIES: &[&str] = &[
     // in `PATCH /hub` and `GET /hub/settings`, `admin_guardian_text` in
     // `GET /identity/{id}/recovery/guardians`.
     "recovery.admin.guardiantext",
+    // A recovery policy counts only when the head of the control chain carries
+    // it: `PUT /identity/{id}/recovery-policy` refuses any other. For 30 days
+    // after a change, `GET /identity/{id}/recovery/earlier` names the policies a
+    // recovery may still start from, with every guardian proven.
+    "recovery.anchored",
     // Recovery by guardians (identity-recovery-guardians.md): the signed
     // policy at `/identity/{id}/recovery-policy`, recovery requests opened at
     // any home hub and forwarded between them, factor proofs, the master's

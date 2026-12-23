@@ -62,8 +62,8 @@ pub async fn resolve_canonical_identity(
     };
     let stored = crate::identity_chain::load_chain(db, &identity_id).await?;
     let chain = match (stored, submitted) {
-        (Some(s), Some(n)) if n.sequence() > s.sequence() => n,
-        (Some(s), _) => s,
+        (Some(s), Some(n)) => wavvon_identity::preferred_chain(s, n),
+        (Some(s), None) => s,
         (None, Some(n)) => n,
         (None, None) => {
             return Err((
@@ -508,7 +508,7 @@ pub async fn verify(
     // behind. Best-effort — a registry write must not fail a sign-in that has
     // otherwise succeeded.
     if let Some(chain) = verified_chain.as_ref() {
-        crate::identity_chain::accept_chain(&state.db, chain).await?;
+        crate::routes::identity::adopt_chain(&state, chain).await?;
     }
     if let Some(cert) = req.subkey_cert.as_ref() {
         if let Err(e) = crate::routes::identity::upsert_subkey_cert(&state.db, cert).await {
