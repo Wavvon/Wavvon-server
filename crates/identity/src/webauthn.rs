@@ -176,11 +176,11 @@ fn verify_rs256(spki: &[u8], message: &[u8], signature: &[u8]) -> Result<()> {
     use rsa::pkcs1v15::{Signature, VerifyingKey};
     use rsa::pkcs8::DecodePublicKey;
     use rsa::signature::Verifier;
-    let key = rsa::RsaPublicKey::from_public_key_der(spki)
+    let key = rsa::PublicKey::from_public_key_der(spki)
         .map_err(|_| anyhow!("not an RSA SubjectPublicKeyInfo"))?;
     let signature =
         Signature::try_from(signature).map_err(|_| anyhow!("malformed RSA signature"))?;
-    VerifyingKey::<Sha256>::new(key)
+    VerifyingKey::<rsa::sha2::Sha256>::new(key)
         .verify(message, &signature)
         .map_err(|_| anyhow!("RS256 signature does not verify"))
 }

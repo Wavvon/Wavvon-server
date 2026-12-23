@@ -63,7 +63,7 @@ base64 = { workspace = true }
 # WebAuthn assertion verification (ES256, RS256, EdDSA), pure Rust, verify
 # only. Both are MIT/Apache-2.0, which keeps the crate's licence rule.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
-rsa = { version = "0.9", default-features = false, features = ["std", "sha2"] }
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
 
 [dev-dependencies]
 proptest = "1"
