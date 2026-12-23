@@ -169,7 +169,7 @@ async fn forward_chain(state: &AppState, identity_id: &str, records: &[ControlRe
     let listed = hubs_json
         .and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok())
         .unwrap_or_default();
-    let used = records
+    let used: Vec<String> = records
         .last()
         .and_then(|r| r.evidence.as_ref())
         .map(|e| e.policy.home_hubs.iter().map(|h| h.url.clone()).collect())
