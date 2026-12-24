@@ -245,7 +245,7 @@ async fn cannot_create_empty_conversation() {
 
 // --- Cross-hub federated DM tests ---
 
-async fn authenticate_http(hub_url: &str, identity: &Identity) -> String {
+pub(crate) async fn authenticate_http(hub_url: &str, identity: &Identity) -> String {
     let client = reqwest::Client::new();
     let pub_key = identity.public_key_hex();
 
