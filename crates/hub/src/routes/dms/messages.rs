@@ -13,6 +13,11 @@ const PLAINTEXT_CLOCK_SKEW_SECS: i64 = 300;
 /// replay rather than a late delivery.
 const PLAINTEXT_MAX_AGE_SECS: i64 = 30 * 24 * 3600;
 
+/// Someone with no home hub has no direct messages (home-hub.md, "DM
+/// delivery"): what the sender is answered, and what a hub that holds no list
+/// for the recipient answers a peer.
+const NO_HOME_HUB: &str = "no_home_hub";
+
 /// The longest sender name kept from another hub's delivery.
 const SENDER_NAME_MAX_CHARS: usize = 64;
 
@@ -93,14 +98,27 @@ pub async fn send_dm(
         }
     }
 
-    // Someone who is not here and has no known hub would never get it, and the
-    // sender would read it as sent (#738).
+    // Settled before anything is stored: a message that cannot reach its
+    // recipient is refused, never kept as sent (#738, #753).
+    let mut deliver_to: Vec<String> = Vec::new();
     for m in &members {
-        if m.public_key != user.public_key && !has_route(&state, m).await? {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Not sent: your home hub does not know where to reach this person. Open the message again from a hub you both use.".to_string(),
-            ));
+        if m.public_key == user.public_key {
+            continue;
+        }
+        match route_to(&state, m).await? {
+            Route::To(hubs) => deliver_to.extend(hubs),
+            Route::NoHomeHub => {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    NO_HOME_HUB.to_string(),
+                ))
+            }
+            Route::NoAddress => {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Not sent: your home hub does not know where to reach this person. Open the message again from a hub you both use.".to_string(),
+                ))
+            }
         }
     }
 
@@ -333,6 +351,7 @@ pub async fn send_dm(
         sender_name: sender_name.clone(),
         content: ws_content,
         timestamp: now,
+        from_session: Some(user.session.clone()),
     });
     crate::push::notify_dm(
         state.clone(),
@@ -341,28 +360,29 @@ pub async fn send_dm(
         members.iter().map(|m| m.public_key.clone()).collect(),
     );
 
-    // Federate to each remote member's delivery hub.
-    // Phase 5: if the member has a HomeHubList designation stored here, deliver
-    // to every URL in that list (one outbox row per URL). Otherwise fall back to
-    // the single hub_url recorded in conversation_members.
-    let member_keys: Vec<String> = members.iter().map(|m| m.public_key.clone()).collect();
-    for m in &members {
-        if m.public_key == user.public_key {
-            continue;
+    // Every home hub of the recipient is tried, and one that takes it is
+    // enough. When this hub is one of them the message has arrived already,
+    // and the others only need a copy.
+    let own_url = state.public_url().await;
+    let own_url = own_url.trim_end_matches('/');
+    let mut hubs: Vec<String> = Vec::new();
+    for hub in &deliver_to {
+        let hub = hub.trim_end_matches('/').to_string();
+        if !hub.is_empty() && !hubs.contains(&hub) {
+            hubs.push(hub);
         }
+    }
+    let arrived = !own_url.is_empty() && hubs.iter().any(|h| h == own_url);
+    hubs.retain(|h| h != own_url);
 
-        let delivery_urls = delivery_urls(&state, m).await?;
-        if delivery_urls.is_empty() {
-            continue;
-        }
-
+    if !hubs.is_empty() {
         let envelope = FederatedDmRequest {
             message_id: message_id.clone(),
             conversation_id: conversation_id.clone(),
             conv_type: conv_type.clone(),
             sender: user.public_key.clone(),
             sender_name: sender_name.clone(),
-            members: member_keys.clone(),
+            members: members.iter().map(|m| m.public_key.clone()).collect(),
             content: req.content.clone(),
             attachments: req.attachments.clone(),
             // Forward the sender's plaintext signature so receiving hubs can
@@ -373,7 +393,7 @@ pub async fn send_dm(
             encrypted_envelope: req.encrypted_envelope.clone(),
             // Where a receiving hub that holds no control chain for the sender
             // can read it, to check the cert the message carries.
-            sender_hub_url: Some(state.public_url().await).filter(|u| !u.is_empty()),
+            sender_hub_url: Some(own_url.to_string()).filter(|u| !u.is_empty()),
             // Forward the cert-chained attribution proof (if any) so a
             // federated hub can verify a paired-device sender without a
             // session — see dm_models.rs::FederatedDmRequest::signer_cert.
@@ -382,60 +402,56 @@ pub async fn send_dm(
                 .as_ref()
                 .and_then(|e| e.signer_cert.clone())
                 .or_else(|| req.plaintext_signer_cert.clone()),
-            // The sender's own delivery, whoever it reaches.
-            mirror: false,
+            mirror: arrived,
         };
 
-        for hub_url in &delivery_urls {
-            // Persist the outbox entry before spawning so the message is not
-            // lost if the process restarts between the spawn and the delivery.
+        // Every row exists before the first attempt starts, so an early
+        // success finds the others to turn into copies.
+        for hub_url in &hubs {
             sqlx::query(
                 "INSERT INTO dm_outbox
-                 (message_id, recipient_hub_url, attempts, next_attempt_at)
-                 VALUES ($1, $2, 0, $3) ON CONFLICT (message_id, recipient_hub_url) DO NOTHING",
+                 (message_id, recipient_hub_url, attempts, next_attempt_at, mirror)
+                 VALUES ($1, $2, 0, $3, $4) ON CONFLICT (message_id, recipient_hub_url) DO NOTHING",
             )
             .bind(&message_id)
             .bind(hub_url)
             .bind(now)
+            .bind(arrived)
             .execute(&state.db)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        }
 
+        for hub_url in hubs {
             // Deliver in background so slow or unreachable peers do not stall
             // the response to the sender. The outbox entry above is the
             // durability guarantee; the retry worker will pick it up on failure.
             let bg_state = state.clone();
-            let bg_url = hub_url.clone();
             let bg_env = envelope.clone();
-            let bg_msg_id = message_id.clone();
             tokio::spawn(async move {
-                match deliver_federated_dm(&bg_state, &bg_url, &bg_env).await {
-                    Ok(()) => {
-                        let _ = sqlx::query(
-                            "DELETE FROM dm_outbox WHERE message_id = $1 AND recipient_hub_url = $2",
-                        )
-                        .bind(&bg_msg_id)
-                        .bind(&bg_url)
-                        .execute(&bg_state.db)
-                        .await;
-                    }
+                let id = &bg_env.message_id;
+                let settled = match deliver_federated_dm(&bg_state, &hub_url, &bg_env).await {
+                    Ok(()) => crate::dm_worker::delivered(&bg_state, id, &hub_url).await,
                     Err(e) => {
                         tracing::warn!(
-                            "DM {} to {} failed immediately, leaving in outbox for retry: {e}",
-                            &bg_msg_id[..8],
-                            bg_url
+                            "DM {} to {hub_url} failed immediately, leaving in outbox for retry: {e}",
+                            &id[..8],
                         );
-                        let _ = sqlx::query(
+                        sqlx::query(
                             "UPDATE dm_outbox SET attempts = 1, next_attempt_at = $1, last_error = $2
-                             WHERE message_id = $3 AND recipient_hub_url = $4",
+                             WHERE message_id = $3 AND recipient_hub_url = $4 AND attempts = 0",
                         )
                         .bind(now + 10)
                         .bind(&e)
-                        .bind(&bg_msg_id)
-                        .bind(&bg_url)
+                        .bind(id)
+                        .bind(&hub_url)
                         .execute(&bg_state.db)
-                        .await;
+                        .await
+                        .map(|_| ())
                     }
+                };
+                if let Err(e) = settled {
+                    tracing::warn!("DM {} outbox row not updated: {e}", &id[..8]);
                 }
             });
         }
@@ -505,7 +521,8 @@ pub async fn list_dm_messages(
                 m.ciphertext_json,
                 EXISTS (
                     SELECT 1 FROM dm_outbox o
-                    WHERE o.message_id = m.id AND o.bounced_at IS NOT NULL
+                    WHERE o.message_id = m.id AND NOT COALESCE(o.mirror, FALSE)
+                    HAVING bool_and(o.bounced_at IS NOT NULL)
                 ) AS delivery_failed
          FROM dm_messages m
          LEFT JOIN users u ON u.public_key = m.sender
@@ -625,7 +642,7 @@ pub async fn receive_federated_dm(
             "conversation_id does not belong to these members".to_string(),
         ));
     }
-    let recipients = if conv_exists.is_some() {
+    let recipients: &[String] = if conv_exists.is_some() {
         if !stored.contains(&req.sender) {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -723,6 +740,16 @@ pub async fn receive_federated_dm(
         )
         .await
         .map_err(|(_, e)| (StatusCode::UNAUTHORIZED, e))?;
+    }
+
+    // A copy comes from a hub that accepted it, and may be here before the list.
+    if !req.mirror {
+        for member in recipients.iter().filter(|m| *m != &req.sender) {
+            let hubs = home_hubs_held(&state, member).await?;
+            if hubs.unwrap_or_default().is_empty() {
+                return Err((StatusCode::UNPROCESSABLE_ENTITY, NO_HOME_HUB.to_string()));
+            }
+        }
     }
 
     if conv_exists.is_none() {
@@ -848,6 +875,7 @@ pub async fn receive_federated_dm(
         // The stored time, not the arrival: a client knows a late copy of a
         // message already read by it.
         timestamp: req.created_at,
+        from_session: None,
     });
     // A mirror copy was already pushed by the home hub that accepted it.
     if !req.mirror {
@@ -911,26 +939,74 @@ pub(crate) async fn master_of(state: &AppState, member: &str) -> Option<String> 
 }
 
 /// The hubs a master designated, fetched from `hub_url` and verified against
-/// the master's own signature. Best effort: any failure means "fall back to the
-/// stored hub_url", exactly as before this existed.
+/// the master's own signature. `None` when that hub holds no list; an error
+/// when it cannot be asked or its answer does not verify.
+pub(crate) async fn remote_home_hubs(
+    state: &AppState,
+    hub_url: &str,
+    master: &str,
+) -> anyhow::Result<Option<Vec<String>>> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let client = &state.federation_client;
+        let Some(list) = client.get_designation(hub_url, master).await? else {
+            return Ok(None);
+        };
+        let records = client.get_control(hub_url, master).await?;
+        let chain = wavvon_identity::verify_control_chain(master, &records)
+            .map_err(|e| anyhow::anyhow!("control chain: {e}"))?;
+        anyhow::ensure!(
+            list.identity_id == master && chain.verify_home_hub_list(&list).is_ok(),
+            "the home hub list does not verify"
+        );
+        if let Err(e) = remember_home_hubs(state, master, &list.hubs).await {
+            tracing::warn!("home hubs of a person met elsewhere could not be kept: {e}");
+        }
+        Ok(Some(list.hubs))
+    })
+    .await?
+}
+
+/// Kept so that the hub where someone was met can be down and their other home
+/// hubs still be tried.
+async fn remember_home_hubs(state: &AppState, master: &str, hubs: &[String]) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO met_home_hubs (identity_id, hubs_json, updated_at) VALUES ($1, $2, $3)
+         ON CONFLICT (identity_id) DO UPDATE
+            SET hubs_json = EXCLUDED.hubs_json, updated_at = EXCLUDED.updated_at",
+    )
+    .bind(master)
+    .bind(serde_json::to_string(hubs)?)
+    .bind(crate::auth::handlers::unix_timestamp())
+    .execute(&state.db)
+    .await?;
+    Ok(())
+}
+
+/// The home hubs `remember_home_hubs` last kept, empty when there are none.
+pub(crate) async fn remembered_home_hubs(
+    state: &AppState,
+    master: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    let hubs_json: Option<String> =
+        sqlx::query_scalar("SELECT hubs_json FROM met_home_hubs WHERE identity_id = $1")
+            .bind(master)
+            .fetch_optional(&state.db)
+            .await?;
+    Ok(hubs_json
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default())
+}
+
+/// `remote_home_hubs` for callers that only want a list when there is one.
 pub(crate) async fn fetch_remote_designation(
     state: &AppState,
     hub_url: &str,
     master: &str,
 ) -> Option<Vec<String>> {
-    let (list, records) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let list = state
-            .federation_client
-            .get_designation(hub_url, master)
-            .await?;
-        let records = state.federation_client.get_control(hub_url, master).await?;
-        anyhow::Ok((list, records))
-    })
-    .await
-    .ok()?
-    .ok()?;
-    let chain = wavvon_identity::verify_control_chain(master, &records).ok()?;
-    (list.identity_id == master && chain.verify_home_hub_list(&list).is_ok()).then_some(list.hubs)
+    remote_home_hubs(state, hub_url, master)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Queue a copy of `message_id` to every other home hub of the **sender**:
@@ -1066,59 +1142,79 @@ async fn queue_home_hub_mirrors(state: &AppState, req: &FederatedDmRequest, now:
     }
 }
 
-/// Where a member takes delivery: every hub on their home hub list when it can
-/// be found, else the hub recorded for them in the conversation. Empty for a
-/// member with neither, which is a local one.
-pub(super) async fn delivery_urls(
-    state: &AppState,
-    m: &ConvMember,
-) -> Result<Vec<String>, (StatusCode, String)> {
-    // Step 1: look up identity_id for this member. Same resolver the
-    // mirror path uses — reading only `users.identity_id` here meant
-    // a member whose cert was registered without a re-auth got mirrored
-    // to but never fanned out to.
-    // Someone met on another hub has no link here at all; the key they are
-    // known by is their identity id, as it is for a friend request.
-    let identity_id = master_of(state, &m.public_key)
-        .await
-        .unwrap_or_else(|| m.public_key.clone());
+/// Where a message for a member goes.
+enum Route {
+    To(Vec<String>),
+    /// They chose no home hub, so they have no direct messages.
+    NoHomeHub,
+    /// Not a member here, and nobody said where they are.
+    NoAddress,
+}
 
-    // Step 2: try the designation table.
+/// The home hub list this hub holds for a member.
+async fn home_hubs_held(
+    state: &AppState,
+    member: &str,
+) -> Result<Option<Vec<String>>, (StatusCode, String)> {
+    // The same resolver the mirror path uses. Someone met on another hub has
+    // no link here; the key they are known by is their identity id.
+    let identity_id = master_of(state, member)
+        .await
+        .unwrap_or_else(|| member.to_string());
     let hubs_json: Option<String> =
         sqlx::query_scalar("SELECT hubs_json FROM home_hub_designations WHERE identity_id = $1")
             .bind(&identity_id)
             .fetch_optional(&state.db)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    let designation_urls = hubs_json.and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok());
-
-    // A remote member's designation is not stored here; their own hub
-    // is the authority, so ask it (alliance-member-discovery.md §5).
-    let designation_urls = match (designation_urls, &m.hub_url) {
-        (None, Some(url)) => fetch_remote_designation(state, url, &identity_id).await,
-        (local, _) => local,
-    };
-
-    // Step 3: use the designation list, or fall back to the stored hub_url.
-    Ok(match designation_urls {
-        Some(urls) if !urls.is_empty() => urls,
-        _ => m.hub_url.iter().cloned().collect(),
-    })
+    Ok(hubs_json.and_then(|j| serde_json::from_str(&j).ok()))
 }
 
-/// Whether a message for this member can reach them: they are a member here, or
-/// there is a hub to deliver to.
-async fn has_route(state: &AppState, m: &ConvMember) -> Result<bool, (StatusCode, String)> {
-    if m.hub_url.is_some() {
-        return Ok(true);
-    }
-    let local: Option<bool> =
-        sqlx::query_scalar("SELECT is_member FROM users WHERE public_key = $1")
-            .bind(&m.public_key)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    Ok(local == Some(true) || !delivery_urls(state, m).await?.is_empty())
+/// The list held here, else the one the hub where they were met holds, else
+/// the last one it gave. With none, the message is queued for that hub: it
+/// passes the message on to their home hubs, or refuses it if they have none.
+async fn route_to(state: &AppState, m: &ConvMember) -> Result<Route, (StatusCode, String)> {
+    let hubs = match (home_hubs_held(state, &m.public_key).await?, &m.hub_url) {
+        (Some(hubs), _) => hubs,
+        (None, Some(url)) => {
+            let identity_id = master_of(state, &m.public_key)
+                .await
+                .unwrap_or_else(|| m.public_key.clone());
+            match remote_home_hubs(state, url, &identity_id).await {
+                Ok(list) => list.unwrap_or_default(),
+                Err(e) => {
+                    tracing::debug!("home hubs of a DM recipient unknown, {url} says: {e:#}");
+                    let known = remembered_home_hubs(state, &identity_id)
+                        .await
+                        .map_err(|e| {
+                            (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"))
+                        })?;
+                    if known.is_empty() {
+                        vec![url.clone()]
+                    } else {
+                        known
+                    }
+                }
+            }
+        }
+        (None, None) => {
+            let local: Option<bool> =
+                sqlx::query_scalar("SELECT is_member FROM users WHERE public_key = $1")
+                    .bind(&m.public_key)
+                    .fetch_optional(&state.db)
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+            if local != Some(true) {
+                return Ok(Route::NoAddress);
+            }
+            vec![]
+        }
+    };
+    Ok(if hubs.is_empty() {
+        Route::NoHomeHub
+    } else {
+        Route::To(hubs)
+    })
 }
 
 /// Public wrapper around `deliver_federated_dm` for the retry worker.

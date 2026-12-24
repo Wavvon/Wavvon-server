@@ -909,6 +909,11 @@ pub enum WsServerMessage {
         content: String,
         timestamp: i64,
     },
+    #[serde(rename = "dm_delivery_failed")]
+    DmDeliveryFailed {
+        conversation_id: String,
+        message_id: String,
+    },
     #[serde(rename = "dm_typing")]
     DmTyping {
         conversation_id: String,

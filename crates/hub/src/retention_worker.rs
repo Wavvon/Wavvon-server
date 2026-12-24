@@ -87,6 +87,14 @@ const PERSONAL_AXIS_RETENTION_SECS: i64 = 90 * 86400;
 /// row is gone could still present its master-signed cert and sign in as
 /// that master. A revocation is small and is the security record; it stays.
 pub async fn prune_personal_axis(state: &AppState, cutoff: i64) {
+    // Asked again, and kept again, whenever someone here writes to them.
+    if let Err(e) = sqlx::query("DELETE FROM met_home_hubs WHERE updated_at < $1")
+        .bind(cutoff)
+        .execute(&state.db)
+        .await
+    {
+        tracing::warn!("personal-axis retention: {e}");
+    }
     // Without our own URL we cannot tell whether a designation names us.
     let Some(own_url) = state.canonical_url.read().await.clone() else {
         return;

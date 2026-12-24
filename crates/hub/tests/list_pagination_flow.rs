@@ -181,6 +181,12 @@ async fn open_conversation(server: &wavvon_test_server::TestServer) -> (String, 
 async fn dm_history_is_limited_and_pages_backwards() {
     let server = common::setup().await;
     let (conv_id, token) = open_conversation(&server).await;
+    let everyone: Vec<String> = sqlx::query_scalar("SELECT public_key FROM users")
+        .fetch_all(&server.state().db)
+        .await
+        .unwrap();
+    let everyone: Vec<&str> = everyone.iter().map(String::as_str).collect();
+    common::home_here(&server.state().db, "http://here.test", &everyone).await;
 
     for i in 0..30 {
         server

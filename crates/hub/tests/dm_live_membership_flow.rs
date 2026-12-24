@@ -18,12 +18,12 @@ use crate::common;
 /// Boot a real TCP listener on a random port -- a real socket is needed
 /// because `tokio_tungstenite` speaks actual TCP, unlike `wavvon_test_server`.
 /// Mirrors `hub_updated_broadcast_flow.rs`'s `start_hub`.
-async fn start_hub() -> (String, common::TestDbGuard) {
+async fn start_hub() -> (String, sqlx::PgPool, common::TestDbGuard) {
     let (db, guard) = self::common::create_test_db().await;
 
     let state = Arc::new(AppState {
         hub_name: "dm-live-membership-test".to_string(),
-        ..common::base_state(db)
+        ..common::base_state(db.clone())
     });
 
     let app = server::create_router(state);
@@ -32,7 +32,7 @@ async fn start_hub() -> (String, common::TestDbGuard) {
     let url = format!("http://127.0.0.1:{port}");
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    (url, guard)
+    (url, db, guard)
 }
 
 async fn authenticate_http(base: &str, identity: &Identity) -> String {
@@ -111,11 +111,18 @@ async fn next_frame_of_type(
 /// connection.
 #[tokio::test]
 async fn conversation_created_after_connect_delivers_live() {
-    let (base, _guard) = start_hub().await;
+    let (base, db, _guard) = start_hub().await;
     let alice = Identity::generate();
     let bob = Identity::generate();
     let alice_token = authenticate_http(&base, &alice).await;
     let bob_token = authenticate_http(&base, &bob).await;
+
+    common::home_here(
+        &db,
+        &base,
+        &[&alice.public_key_hex(), &bob.public_key_hex()],
+    )
+    .await;
 
     let mut bob_rx = connect_ws(&base, &bob_token).await;
     // Drain any initial frame(s) before triggering anything.
@@ -162,4 +169,59 @@ async fn conversation_created_after_connect_delivers_live() {
         .expect("expected the dm frame on the pre-existing connection");
     assert_eq!(dm_frame["conversation_id"], conv_id.as_str());
     assert_eq!(dm_frame["content"], "hello from alice");
+}
+
+/// Wavvon-server#752: the sender's other devices hear about a message, and the
+/// session that sent it does not.
+#[tokio::test]
+async fn a_dm_reaches_the_senders_other_sessions_and_not_its_own() {
+    let (base, db, _guard) = start_hub().await;
+    let (alice, bob) = (Identity::generate(), Identity::generate());
+    let laptop = authenticate_http(&base, &alice).await;
+    let phone = authenticate_http(&base, &alice).await;
+    authenticate_http(&base, &bob).await;
+    common::home_here(&db, &base, &[&bob.public_key_hex()]).await;
+
+    let client = reqwest::Client::new();
+    let conv: Value = client
+        .post(format!("{base}/conversations"))
+        .bearer_auth(&laptop)
+        .json(&json!({ "members": [bob.public_key_hex()] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut laptop_rx = connect_ws(&base, &laptop).await;
+    let mut phone_rx = connect_ws(&base, &phone).await;
+    let settle = std::time::Duration::from_millis(300);
+    let _ = tokio::time::timeout(settle, laptop_rx.next()).await;
+    let _ = tokio::time::timeout(settle, phone_rx.next()).await;
+
+    let sent: Value = client
+        .post(format!(
+            "{base}/conversations/{}/messages",
+            conv["id"].as_str().unwrap()
+        ))
+        .bearer_auth(&laptop)
+        .json(&json!({ "content": "from the laptop" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let heard = next_frame_of_type(&mut phone_rx, "dm", std::time::Duration::from_secs(15))
+        .await
+        .expect("the phone hears what the laptop sent");
+    assert_eq!(heard["message_id"], sent["id"]);
+    assert_eq!(heard["sender"], alice.public_key_hex());
+    assert!(
+        next_frame_of_type(&mut laptop_rx, "dm", std::time::Duration::from_secs(1))
+            .await
+            .is_none(),
+        "the laptop has it already"
+    );
 }

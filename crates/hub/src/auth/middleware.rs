@@ -32,6 +32,8 @@ pub struct AuthUser {
     ///   visitor with **no `users` row at all**. Confined to
     ///   `ALLIANCE_VOICE_ALLOWED_PATHS`.
     pub scope: String,
+    /// Which session made the request (`state::session_tag`).
+    pub session: String,
 }
 
 /// Extractor for federation endpoints that must only be called by a registered
@@ -695,6 +697,7 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
             public_key,
             identity_id,
             scope,
+            session: crate::state::session_tag(token),
         })
     }
 }

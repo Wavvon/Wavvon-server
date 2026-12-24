@@ -73,6 +73,12 @@ async fn pair() -> Pair {
             .await
             .assert_status_ok();
     }
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&alice.id, &bob.id],
+    )
+    .await;
     let resp = server
         .post("/conversations")
         .authorization_bearer(&alice_token)
@@ -408,6 +414,7 @@ async fn the_accepting_hub_mirrors_a_message_to_the_senders_other_home_hubs() {
     )
     .await;
     http_token(&hub_a, &bob).await;
+    common::home_here(&state_a.db, &hub_a, &[&bob.public_key_hex()]).await;
     let conv: ConversationResponse = client
         .post(format!("{hub_a}/conversations"))
         .bearer_auth(&alice_token)

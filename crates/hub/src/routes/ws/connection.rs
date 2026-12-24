@@ -24,6 +24,7 @@ pub(super) async fn handle_socket(
     socket: WebSocket,
     state: Arc<AppState>,
     public_key: String,
+    login_session: String,
     mini_app_channel_id: Option<String>,
     alliance_voice_channel: Option<String>,
 ) {
@@ -529,7 +530,7 @@ pub(super) async fn handle_socket(
                         }
                         continue;
                     }
-                    if (dm.suppress_echo() && dm.sender() == cs.public_key)
+                    if dm.hidden_from(&cs.public_key, &login_session)
                         || !cs.my_conversations.contains(dm.conversation_id())
                     {
                         continue;
@@ -539,9 +540,14 @@ pub(super) async fn handle_socket(
                     }
                     let reply = match dm {
                         crate::state::DmEvent::Message {
-                            conversation_id, message_id, sender, sender_name, content, timestamp,
+                            conversation_id, message_id, sender, sender_name, content, timestamp, ..
                         } => WsServerMessage::DirectMessage {
                             conversation_id, message_id, sender, sender_name, content, timestamp,
+                        },
+                        crate::state::DmEvent::DeliveryFailed {
+                            conversation_id, message_id, ..
+                        } => WsServerMessage::DmDeliveryFailed {
+                            conversation_id, message_id,
                         },
                         crate::state::DmEvent::Typing {
                             conversation_id, sender, sender_name, typing,

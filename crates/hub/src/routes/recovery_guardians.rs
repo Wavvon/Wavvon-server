@@ -637,7 +637,7 @@ async fn friend_hubs(state: &AppState, friend_id: &str, hints: &[String]) -> Vec
         let Ok(chain) = verify_control_chain(friend_id, &records) else {
             continue;
         };
-        let Ok(list) = state
+        let Ok(Some(list)) = state
             .federation_client
             .get_designation(hint, friend_id)
             .await

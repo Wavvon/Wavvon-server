@@ -141,6 +141,12 @@ async fn dms_sent_in_one_second_list_in_the_order_they_were_sent() {
     let alice_token = common::authenticate(&server, &alice).await;
     let bob = Identity::generate();
     common::authenticate(&server, &bob).await;
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&bob.public_key_hex()],
+    )
+    .await;
     let conv: Value = server
         .post("/conversations")
         .authorization_bearer(&alice_token)

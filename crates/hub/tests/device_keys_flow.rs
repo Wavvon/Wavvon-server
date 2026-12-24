@@ -930,6 +930,47 @@ async fn a_hub_outside_the_home_hub_list_asks_a_home_hub() {
         .error_for_status()
         .unwrap();
     assert_eq!(read().await.devices.len(), 1);
+
+    // Both home hubs hang now: the lookup waits once, not once per hub and
+    // request, and answers with the last list it got, so a message can still
+    // be sealed. With none it says why.
+    let mut hanging = Vec::new();
+    for i in 0..2 {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        sqlx::query("INSERT INTO peers (public_key, name, url, added_at) VALUES ($1, 'h', $2, 0)")
+            .bind(format!("hanging-{i}"))
+            .bind(&url)
+            .execute(&state_b.db)
+            .await
+            .unwrap();
+        hanging.push((socket, url));
+    }
+    let urls: Vec<&String> = hanging.iter().map(|(_, url)| url).collect();
+    sqlx::query("UPDATE home_hub_designations SET hubs_json = $1 WHERE identity_id = $2")
+        .bind(json!(urls).to_string())
+        .bind(&owner.id)
+        .execute(&state_b.db)
+        .await
+        .unwrap();
+    let long_ago = std::time::Instant::now() - wavvon_hub::routes::device_keys::REMOTE_CACHE_TTL;
+    for entry in state_b.remote_device_keys.write().await.values_mut() {
+        entry.0 = long_ago;
+    }
+    let started = std::time::Instant::now();
+    assert_eq!(read().await.devices.len(), 1);
+    assert!(started.elapsed().as_secs() < 9, "{:?}", started.elapsed());
+
+    state_b.remote_device_keys.write().await.clear();
+    let started = std::time::Instant::now();
+    let refused = client
+        .get(format!("{hub_b}/identity/{}/device-keys", owner.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert!(started.elapsed().as_secs() < 9, "{:?}", started.elapsed());
+    assert_eq!(refused.status(), reqwest::StatusCode::BAD_GATEWAY);
 }
 
 /// A member's session lets a lookup follow a hint to a hub this one does not
