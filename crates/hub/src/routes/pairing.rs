@@ -256,8 +256,11 @@ pub async fn get_status(
 ) -> Result<Json<PairingStatus>, (StatusCode, String)> {
     let row = sqlx::query(
         "SELECT state, expires_at, subkey_pubkey, device_label, cert_json, wrapped_key_hex,
-                wrapped_history_key_hex, history_sha256
-         FROM pairing_offers WHERE pairing_token = $1",
+                wrapped_history_key_hex, history_sha256,
+                EXISTS (SELECT 1 FROM identity_control c
+                         WHERE c.identity_id = o.identity_id AND c.sequence > o.control_seq)
+                    AS outdated
+         FROM pairing_offers o WHERE pairing_token = $1",
     )
     .bind(&token)
     .fetch_optional(&state.db)
@@ -273,6 +276,8 @@ pub async fn get_status(
 
     let state_str: String = row.get("state");
     let status = match state_str.as_str() {
+        // The new device would refuse it: the control chain moved on since.
+        "pending" if row.get("outdated") => PairingStatus::Expired,
         "pending" => PairingStatus::Pending,
         "claimed" => {
             let subkey_pubkey: String = row.get("subkey_pubkey");
