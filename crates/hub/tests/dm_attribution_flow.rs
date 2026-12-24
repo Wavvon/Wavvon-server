@@ -129,6 +129,12 @@ async fn paired_device_encrypted_dm_attributes_to_canonical() {
     let bob_token = common::authenticate(&server, &bob).await;
 
     // Conversation between Alice's canonical identity and Bob.
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&bob.public_key_hex()],
+    )
+    .await;
     let resp = server
         .post("/conversations")
         .authorization_bearer(&alice_token)
@@ -191,6 +197,12 @@ async fn certless_encrypted_dm_unchanged() {
     let bob = Identity::generate();
     common::authenticate(&server, &bob).await;
 
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&bob.public_key_hex()],
+    )
+    .await;
     let resp = server
         .post("/conversations")
         .authorization_bearer(&alice_token)
@@ -235,6 +247,12 @@ async fn dm_rejects_signer_cert_for_different_master() {
     let bob = Identity::generate();
     common::authenticate(&server, &bob).await;
 
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&bob.public_key_hex()],
+    )
+    .await;
     let resp = server
         .post("/conversations")
         .authorization_bearer(&alice_token)
@@ -277,6 +295,12 @@ async fn dm_rejects_tampered_signer_cert_signature() {
     let bob = Identity::generate();
     common::authenticate(&server, &bob).await;
 
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&bob.public_key_hex()],
+    )
+    .await;
     let resp = server
         .post("/conversations")
         .authorization_bearer(&alice_token)
@@ -314,6 +338,12 @@ async fn dm_rejects_sender_pubkey_not_matching_session() {
     let bob = Identity::generate();
     common::authenticate(&server, &bob).await;
 
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&bob.public_key_hex()],
+    )
+    .await;
     let resp = server
         .post("/conversations")
         .authorization_bearer(&alice_token)
@@ -488,7 +518,7 @@ async fn wait_for_federated_dms(
 #[tokio::test]
 async fn federated_dm_with_signer_cert_accepted_and_attributed() {
     let (hub_a, _hub_a_state, _hub_a_guard) = start_real_hub_with_state("hub-a-attrib").await;
-    let (hub_b, _hub_b_state, _hub_b_guard) = start_real_hub_with_state("hub-b-attrib").await;
+    let (hub_b, hub_b_state, _hub_b_guard) = start_real_hub_with_state("hub-b-attrib").await;
     let client = reqwest::Client::new();
 
     // Alice pairs a "phone" subkey to her master on Hub A.
@@ -501,6 +531,7 @@ async fn federated_dm_with_signer_cert_accepted_and_attributed() {
 
     let bob = Identity::generate();
     authenticate_http(&hub_b, &bob).await;
+    common::home_here(&hub_b_state.db, &hub_b, &[&bob.public_key_hex()]).await;
 
     // Hub B needs to know Bob's plain pubkey to route to — create the
     // cross-hub conversation from Hub A with Bob's real pubkey.

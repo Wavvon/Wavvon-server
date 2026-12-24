@@ -144,6 +144,7 @@ pub async fn ws_handler(
             socket,
             state,
             public_key,
+            crate::state::session_tag(&token),
             auth.mini_app_channel_id,
             alliance_voice_channel,
         )

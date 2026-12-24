@@ -233,6 +233,12 @@ async fn a_dm_pushes_the_conversation_and_never_its_text() {
         .await
         .assert_status(StatusCode::NO_CONTENT);
 
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&alice.public_key_hex()],
+    )
+    .await;
     let conv: serde_json::Value = server
         .post("/conversations")
         .authorization_bearer(&bob_token)

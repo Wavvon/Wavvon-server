@@ -19,6 +19,16 @@ pub enum DmEvent {
         sender_name: Option<String>,
         content: String,
         timestamp: i64,
+        /// The session it was sent from (`session_tag`), the only one of the
+        /// sender's that is not told. `None` for a copy from another hub.
+        #[serde(skip)]
+        from_session: Option<String>,
+    },
+    /// No home hub of the recipient took the message. For its sender only.
+    DeliveryFailed {
+        conversation_id: String,
+        message_id: String,
+        sender: String,
     },
     Typing {
         conversation_id: String,
@@ -47,6 +57,9 @@ impl DmEvent {
             DmEvent::Message {
                 conversation_id, ..
             }
+            | DmEvent::DeliveryFailed {
+                conversation_id, ..
+            }
             | DmEvent::Typing {
                 conversation_id, ..
             }
@@ -58,16 +71,33 @@ impl DmEvent {
     }
     pub fn sender(&self) -> &str {
         match self {
-            DmEvent::Message { sender, .. } | DmEvent::Typing { sender, .. } => sender,
+            DmEvent::Message { sender, .. }
+            | DmEvent::DeliveryFailed { sender, .. }
+            | DmEvent::Typing { sender, .. } => sender,
             DmEvent::MemberChanged { actor, .. } => actor,
             DmEvent::DevicesChanged { master, .. } => master,
         }
     }
-    /// Whether this event should be suppressed for its own sender (anti-echo).
-    /// MemberChanged is delivered to everyone including the actor.
-    pub fn suppress_echo(&self) -> bool {
-        matches!(self, DmEvent::Message { .. } | DmEvent::Typing { .. })
+    /// Whether a connection must not get this event. A message goes to the
+    /// sender's other devices too, never back to the session that sent it.
+    pub fn hidden_from(&self, public_key: &str, session: &str) -> bool {
+        match self {
+            DmEvent::Message {
+                sender,
+                from_session,
+                ..
+            } => sender == public_key && from_session.as_deref() == Some(session),
+            DmEvent::Typing { sender, .. } => sender == public_key,
+            DmEvent::DeliveryFailed { sender, .. } => sender != public_key,
+            DmEvent::MemberChanged { .. } | DmEvent::DevicesChanged { .. } => false,
+        }
     }
+}
+
+/// Names a session without carrying its token.
+pub fn session_tag(token: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(token.as_bytes()))
 }
 
 /// Metadata for a single active screen-share stream.

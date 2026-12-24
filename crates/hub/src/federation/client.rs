@@ -848,20 +848,26 @@ impl FederationClient {
             .context("Invalid alliance people response")
     }
 
+    /// `None` when the hub answers that it holds no list.
     pub async fn get_designation(
         &self,
         base_url: &str,
         master: &str,
-    ) -> Result<wavvon_identity::HomeHubList> {
-        self.http
+    ) -> Result<Option<wavvon_identity::HomeHubList>> {
+        let resp = self
+            .http
             .get(format!("{base_url}/identity/{master}/designation"))
             .send()
             .await
-            .context("Failed to fetch designation")?
-            .error_for_status()
-            .context("No designation there")?
+            .context("Failed to fetch designation")?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        resp.error_for_status()
+            .context("Designation refused")?
             .json()
             .await
+            .map(Some)
             .context("Invalid designation response")
     }
 

@@ -11,14 +11,87 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::routes::dm_models::FederatedDmRequest;
-use crate::state::AppState;
+use crate::state::{AppState, DmEvent};
 
-/// Backoff schedule, in seconds. Index = attempt count (0 = first retry).
-/// After the last entry we mark the row bounced.
-const BACKOFF_SECS: &[i64] = &[10, 60, 300, 1800, 3600, 21600, 86400];
+/// Seconds until the next attempt, by attempts already made. After the last
+/// entry the row bounces. A delivery gives up after about 35 minutes, so the
+/// sender is told while it still matters.
+const DELIVERY_BACKOFF_SECS: &[i64] = &[10, 60, 300, 1800];
+
+/// A copy for a home hub that is down keeps trying for more than a day: the
+/// message has arrived, and the hub only has to catch up.
+const MIRROR_BACKOFF_SECS: &[i64] = &[10, 60, 300, 1800, 3600, 21600, 86400];
 
 /// How often the worker wakes to look for due deliveries.
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+/// A home hub took the message. If it was the delivery, and not a copy, the
+/// recipient has it: what is left for their other hubs becomes a copy, also a
+/// row that had given up.
+pub async fn delivered(
+    state: &AppState,
+    message_id: &str,
+    hub_url: &str,
+) -> Result<(), sqlx::Error> {
+    let mirror: Option<bool> = sqlx::query_scalar(
+        "DELETE FROM dm_outbox WHERE message_id = $1 AND recipient_hub_url = $2
+         RETURNING COALESCE(mirror, FALSE)",
+    )
+    .bind(message_id)
+    .bind(hub_url)
+    .fetch_optional(&state.db)
+    .await?;
+    if mirror == Some(false) {
+        sqlx::query(
+            "UPDATE dm_outbox SET mirror = TRUE, bounced_at = NULL
+              WHERE message_id = $1 AND NOT COALESCE(mirror, FALSE)",
+        )
+        .bind(message_id)
+        .execute(&state.db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Gives up on one hub, and tells the sender when it was the last that could
+/// have taken the message.
+async fn bounce(
+    state: &AppState,
+    row: &OutboxRow,
+    attempts: i64,
+    why: &str,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE dm_outbox SET attempts = $1, last_error = $2, bounced_at = $3
+         WHERE message_id = $4 AND recipient_hub_url = $5",
+    )
+    .bind(attempts)
+    .bind(why)
+    .bind(now)
+    .bind(&row.message_id)
+    .bind(&row.recipient_hub_url)
+    .execute(&state.db)
+    .await?;
+    let failed: Option<(String, String)> = sqlx::query_as(
+        "SELECT m.conversation_id, m.sender FROM dm_messages m
+          WHERE m.id = $1 AND EXISTS (
+                SELECT 1 FROM dm_outbox o
+                 WHERE o.message_id = m.id AND NOT COALESCE(o.mirror, FALSE)
+                HAVING bool_and(o.bounced_at IS NOT NULL))",
+    )
+    .bind(&row.message_id)
+    .fetch_optional(&state.db)
+    .await?;
+    if let Some((conversation_id, sender)) = failed.filter(|_| !row.mirror) {
+        let _ = state.dm_tx.send(DmEvent::DeliveryFailed {
+            conversation_id,
+            message_id: row.message_id.clone(),
+            sender,
+        });
+    }
+    Ok(())
+}
 
 pub fn spawn(state: Arc<AppState>) {
     tokio::spawn(async move {
@@ -111,16 +184,7 @@ pub async fn tick(state: &AppState) -> Result<(), sqlx::Error> {
             // with the reason recorded, exactly like a delivery that kept
             // failing, and carry on.
             Err(LoadEnvelopeError::Unreadable(why)) => {
-                sqlx::query(
-                    "UPDATE dm_outbox SET last_error = $1, bounced_at = $2
-                     WHERE message_id = $3 AND recipient_hub_url = $4",
-                )
-                .bind(&why)
-                .bind(now)
-                .bind(&row.message_id)
-                .bind(&row.recipient_hub_url)
-                .execute(&state.db)
-                .await?;
+                bounce(state, &row, row.attempts, &why, now).await?;
                 tracing::error!(
                     "DM {} bounced unsent: {why}",
                     row.message_id.get(..8).unwrap_or(&row.message_id)
@@ -168,13 +232,7 @@ pub async fn tick(state: &AppState) -> Result<(), sqlx::Error> {
         .await
         {
             Ok(()) => {
-                sqlx::query(
-                    "DELETE FROM dm_outbox WHERE message_id = $1 AND recipient_hub_url = $2",
-                )
-                .bind(&row.message_id)
-                .bind(&row.recipient_hub_url)
-                .execute(&state.db)
-                .await?;
+                delivered(state, &row.message_id, &row.recipient_hub_url).await?;
                 tracing::info!(
                     "DM {} delivered to {} after {} retries",
                     row.message_id.get(..8).unwrap_or(&row.message_id),
@@ -185,25 +243,20 @@ pub async fn tick(state: &AppState) -> Result<(), sqlx::Error> {
             Err(err) => {
                 let next_attempts = row.attempts + 1;
                 let backoff_idx = row.attempts as usize;
-                if backoff_idx >= BACKOFF_SECS.len() {
-                    sqlx::query(
-                        "UPDATE dm_outbox SET attempts = $1, last_error = $2, bounced_at = $3
-                         WHERE message_id = $4 AND recipient_hub_url = $5",
-                    )
-                    .bind(next_attempts)
-                    .bind(&err)
-                    .bind(now)
-                    .bind(&row.message_id)
-                    .bind(&row.recipient_hub_url)
-                    .execute(&state.db)
-                    .await?;
+                let backoff = if row.mirror {
+                    MIRROR_BACKOFF_SECS
+                } else {
+                    DELIVERY_BACKOFF_SECS
+                };
+                if backoff_idx >= backoff.len() {
+                    bounce(state, &row, next_attempts, &err, now).await?;
                     tracing::warn!(
                         "DM {} bounced after {} attempts: {err}",
                         row.message_id.get(..8).unwrap_or(&row.message_id),
                         next_attempts
                     );
                 } else {
-                    let next_at = now + BACKOFF_SECS[backoff_idx];
+                    let next_at = now + backoff[backoff_idx];
                     sqlx::query(
                         "UPDATE dm_outbox SET attempts = $1, next_attempt_at = $2, last_error = $3
                          WHERE message_id = $4 AND recipient_hub_url = $5",

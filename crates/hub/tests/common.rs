@@ -827,3 +827,38 @@ where
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
+
+/// Makes `url` the address of the hub behind `db`, and the home hub of
+/// `keys`: a DM to someone with no home hub is refused (#753). The list is not
+/// signed, so another hub that reads it does not believe it.
+#[allow(dead_code)]
+pub async fn home_here(db: &PgPool, url: &str, keys: &[&str]) {
+    sqlx::query(
+        "INSERT INTO hub_settings (key, value) VALUES ('hub_url', $1)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(url)
+    .execute(db)
+    .await
+    .unwrap();
+    for key in keys {
+        choose_home_hubs(db, key, &[url]).await;
+    }
+}
+
+/// Records `hubs` as the home hubs of `key` on the hub behind `db`.
+#[allow(dead_code)]
+pub async fn choose_home_hubs(db: &PgPool, key: &str, hubs: &[&str]) {
+    sqlx::query(
+        "INSERT INTO home_hub_designations
+            (identity_id, hubs_json, issued_at, sequence, signature, updated_at)
+         VALUES (COALESCE((SELECT identity_id FROM users WHERE public_key = $1), $1),
+                 $2, 1, 1, 'test', 1)
+         ON CONFLICT (identity_id) DO NOTHING",
+    )
+    .bind(key)
+    .bind(serde_json::to_string(hubs).unwrap())
+    .execute(db)
+    .await
+    .unwrap();
+}

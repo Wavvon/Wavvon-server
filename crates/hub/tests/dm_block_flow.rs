@@ -126,6 +126,12 @@ async fn unblocked_dm_is_delivered_normally() {
     let bob_token = common::authenticate(&server, &bob).await;
 
     // Alice does NOT block Bob.
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&alice.public_key_hex()],
+    )
+    .await;
     let resp = server
         .post("/conversations")
         .authorization_bearer(&bob_token)

@@ -3,9 +3,35 @@ use sqlx::postgres::PgPoolOptions;
 
 use super::db::{backup, backup_out_path, cli_database_url, restore, restore_args};
 
+const USAGE: &str = "Usage: wavvon-hub admin [stats|users|channels|tokens|backup|restore]";
+const USERS_USAGE: &str = "Usage: wavvon-hub admin users [list|ban|unban|set-owner] [pubkey]";
+const CHANNELS_USAGE: &str = "Usage: wavvon-hub admin channels [list]";
+
+/// The usage line to print when `args` asks for help or names no command.
+fn usage(args: &[String]) -> Option<&'static str> {
+    let help = args.iter().any(|a| a == "-h" || a == "--help");
+    let action = args.get(1).map(String::as_str).unwrap_or_default();
+    match args.first().map(String::as_str).unwrap_or_default() {
+        "stats" | "tokens" | "backup" | "restore" => help.then_some(USAGE),
+        "users" => {
+            let known = matches!(action, "list" | "ban" | "unban" | "set-owner");
+            (help || !known).then_some(USERS_USAGE)
+        }
+        "channels" => (help || action != "list").then_some(CHANNELS_USAGE),
+        _ => Some(USAGE),
+    }
+}
+
 /// `wavvon-hub admin <stats|users|channels|tokens|backup|restore>`.
 pub async fn run() -> Result<()> {
-    let admin_cmd = std::env::args().nth(2).unwrap_or_default();
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    // Before the database: opening it can start the bundled PostgreSQL in the
+    // current directory (#754).
+    if let Some(usage) = usage(&args) {
+        println!("{usage}");
+        return Ok(());
+    }
+    let admin_cmd = args.first().cloned().unwrap_or_default();
     let (db_url, _started) = cli_database_url().await;
     let db = PgPoolOptions::new()
         .max_connections(1)
@@ -154,7 +180,7 @@ pub async fn run() -> Result<()> {
                         .await?;
                     println!("Owner set to {pubkey}");
                 }
-                _ => println!("Usage: wavvon-hub admin users [list|ban|unban|set-owner] [pubkey]"),
+                _ => println!("{USERS_USAGE}"),
             }
         }
         "channels" => {
@@ -178,7 +204,7 @@ pub async fn run() -> Result<()> {
                         .unwrap()
                     );
                 }
-                _ => println!("Usage: wavvon-hub admin channels [list]"),
+                _ => println!("{CHANNELS_USAGE}"),
             }
         }
         "tokens" => {
@@ -211,8 +237,41 @@ pub async fn run() -> Result<()> {
             println!("Restore complete. Restart the hub.");
         }
         _ => {
-            println!("Usage: wavvon-hub admin [stats|users|channels|tokens|backup|restore]");
+            println!("{USAGE}");
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn of(args: &[&str]) -> Option<&'static str> {
+        usage(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn help_and_unknown_commands_never_reach_the_database() {
+        assert_eq!(of(&[]), Some(USAGE));
+        assert_eq!(of(&["--help"]), Some(USAGE));
+        assert_eq!(of(&["foo"]), Some(USAGE));
+        assert_eq!(of(&["backup", "--help"]), Some(USAGE));
+        assert_eq!(of(&["users"]), Some(USERS_USAGE));
+        assert_eq!(of(&["users", "ban", "-h"]), Some(USERS_USAGE));
+        assert_eq!(of(&["channels", "nope"]), Some(CHANNELS_USAGE));
+    }
+
+    #[test]
+    fn real_commands_run() {
+        for args in [
+            &["stats"][..],
+            &["users", "list"],
+            &["users", "set-owner", "ab"],
+            &["channels", "list"],
+            &["backup", "out.tar.gz"],
+        ] {
+            assert_eq!(of(args), None, "{args:?}");
+        }
+    }
 }
