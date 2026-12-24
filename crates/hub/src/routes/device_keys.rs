@@ -676,17 +676,15 @@ pub async fn get_device_keys(
             let own = local_list(&state, master, false).await?;
             if !is_owner_session(&state, &headers, master).await {
                 let vouched = has_session(&state, &headers).await;
-                let mut refused = None;
-                for hub in hubs {
-                    match remote_list(&state, master, &hub, vouched).await {
-                        Ok(list) => return Ok(Json(list)),
-                        Err(e) => refused = Some(e),
-                    }
-                }
-                if let (Some(e), true) = (refused, own.devices.is_empty()) {
-                    return Err(e);
-                }
-                return Ok(Json(own));
+                // All at once: one that is down must not hold up the others.
+                let asked = hubs
+                    .iter()
+                    .map(|hub| Box::pin(remote_list(&state, master, hub, vouched)));
+                return match futures_util::future::select_ok(asked).await {
+                    Ok((list, _)) => Ok(Json(list)),
+                    Err(_) if !own.devices.is_empty() => Ok(Json(own)),
+                    Err(e) => last_known(&state, master).await.map(Json).ok_or(e),
+                };
             }
         }
     }
@@ -724,14 +722,13 @@ pub async fn get_device_keys(
     // A signed-in member may name any hub: creating a conversation with that
     // member hub already makes it one this hub knows.
     let vouched = q.hub.is_some() && has_session(&state, &headers).await;
-    remote_list(
-        &state,
-        master.as_deref().unwrap_or(&key),
-        hub.trim_end_matches('/'),
-        vouched,
-    )
-    .await
-    .map(Json)
+    let key = master.as_deref().unwrap_or(&key);
+    match remote_list(&state, key, hub.trim_end_matches('/'), vouched).await {
+        Err(e) if e.0 == StatusCode::BAD_GATEWAY => {
+            last_known(&state, key).await.map(Json).ok_or(e)
+        }
+        answer => answer.map(Json),
+    }
 }
 
 /// Marks a device-key lookup one hub makes for another (see `get_device_keys`).
@@ -822,6 +819,13 @@ async fn is_known_hub(state: &AppState, url: &str) -> Result<bool, (StatusCode, 
     .map_err(db_err)
 }
 
+/// What the home hubs of `key` last answered, however old: with it a message
+/// can still be sealed and wait for them in the outbox while they are down.
+async fn last_known(state: &AppState, key: &str) -> Option<DeviceKeysResponse> {
+    let kept = state.remote_device_keys.read().await;
+    kept.get(key).map(|(_, list)| list.clone())
+}
+
 async fn remote_list(
     state: &AppState,
     key: &str,
@@ -844,24 +848,34 @@ async fn remote_list(
         crate::webhook_url::validate_webhook_url(hint, state.allow_private_webhooks).await?;
     }
     let master = key;
-    let hubs = crate::routes::dms::fetch_remote_designation(state, hint, master)
-        .await
-        .unwrap_or_else(|| vec![hint.to_string()]);
-
-    let mut answers = Vec::new();
-    for hub in hubs {
-        let hub = hub.trim_end_matches('/');
-        if !is_known_hub(state, hub).await?
-            && crate::webhook_url::validate_webhook_url(hub, state.allow_private_webhooks)
+    // Together: a hint that is down costs one timeout, not two.
+    let (hubs, first) = tokio::join!(
+        crate::routes::dms::fetch_remote_designation(state, hint, master),
+        fetch_device_keys(state, hint, master),
+    );
+    let mut others = Vec::new();
+    let mut hint_is_home = hubs.is_none();
+    for hub in hubs.iter().flatten().map(|h| h.trim_end_matches('/')) {
+        if hub == hint {
+            hint_is_home = true;
+        } else if is_known_hub(state, hub).await?
+            || crate::webhook_url::validate_webhook_url(hub, state.allow_private_webhooks)
                 .await
-                .is_err()
+                .is_ok()
         {
-            continue;
-        }
-        if let Some(one) = fetch_device_keys(state, hub, master).await {
-            answers.push(one);
+            others.push(fetch_device_keys(state, hub, master));
         }
     }
+    let answers: Vec<_> = first
+        .filter(|_| hint_is_home)
+        .into_iter()
+        .chain(
+            futures_util::future::join_all(others)
+                .await
+                .into_iter()
+                .flatten(),
+        )
+        .collect();
     if answers.is_empty() {
         return Err((
             StatusCode::BAD_GATEWAY,
