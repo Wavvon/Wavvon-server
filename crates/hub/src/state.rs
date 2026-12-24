@@ -14,6 +14,7 @@ use crate::routes::chat_models::{ChatEvent, WsServerMessage};
 pub enum DmEvent {
     Message {
         conversation_id: String,
+        message_id: String,
         sender: String,
         sender_name: Option<String>,
         content: String,
