@@ -1952,6 +1952,13 @@ mod factors {
             .await
             .json();
         assert_eq!(table[0]["friend_id"], friend.owner.id);
+        // What it answers can be written back, by a device with no other copy.
+        t.server
+            .put(&friends_url)
+            .authorization_bearer(&t.token)
+            .json(&json!({ "friends": table }))
+            .await
+            .assert_status_ok();
 
         let commitment = friend_commitment(&salt, &friend.owner.id).unwrap();
         let friend_factor = Factor {

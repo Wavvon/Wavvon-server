@@ -110,6 +110,9 @@ pub struct FriendRow {
     pub commitment: String,
     pub friend_hubs: Vec<String>,
     pub accepted_at: u64,
+    /// What `put_friends` asks for: a device that recovered the identity has
+    /// no other copy, and the table is written whole.
+    pub acceptance: GuardianAcceptance,
 }
 
 /// `PUT /identity/{id}/recovery/friends`: the master replaces the private
@@ -196,6 +199,7 @@ async fn friend_rows(state: &AppState, identity_id: &str) -> Result<Vec<FriendRo
                 friend_hubs: serde_json::from_str(&r.get::<String, _>("friend_hubs_json"))
                     .unwrap_or_default(),
                 accepted_at: acceptance.accepted_at,
+                acceptance,
             })
         })
         .collect()
