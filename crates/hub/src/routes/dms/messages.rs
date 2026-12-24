@@ -958,9 +958,43 @@ pub(crate) async fn remote_home_hubs(
             list.identity_id == master && chain.verify_home_hub_list(&list).is_ok(),
             "the home hub list does not verify"
         );
+        if let Err(e) = remember_home_hubs(state, master, &list.hubs).await {
+            tracing::warn!("home hubs of a person met elsewhere could not be kept: {e}");
+        }
         Ok(Some(list.hubs))
     })
     .await?
+}
+
+/// Kept so that the hub where someone was met can be down and their other home
+/// hubs still be tried.
+async fn remember_home_hubs(state: &AppState, master: &str, hubs: &[String]) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO met_home_hubs (identity_id, hubs_json, updated_at) VALUES ($1, $2, $3)
+         ON CONFLICT (identity_id) DO UPDATE
+            SET hubs_json = EXCLUDED.hubs_json, updated_at = EXCLUDED.updated_at",
+    )
+    .bind(master)
+    .bind(serde_json::to_string(hubs)?)
+    .bind(crate::auth::handlers::unix_timestamp())
+    .execute(&state.db)
+    .await?;
+    Ok(())
+}
+
+/// The home hubs `remember_home_hubs` last kept, empty when there are none.
+pub(crate) async fn remembered_home_hubs(
+    state: &AppState,
+    master: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    let hubs_json: Option<String> =
+        sqlx::query_scalar("SELECT hubs_json FROM met_home_hubs WHERE identity_id = $1")
+            .bind(master)
+            .fetch_optional(&state.db)
+            .await?;
+    Ok(hubs_json
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default())
 }
 
 /// `remote_home_hubs` for callers that only want a list when there is one.
@@ -1136,9 +1170,9 @@ async fn home_hubs_held(
     Ok(hubs_json.and_then(|j| serde_json::from_str(&j).ok()))
 }
 
-/// The list held here, else the one the hub where they were met holds. With
-/// that hub down nobody can say, so the message is queued for it: it passes
-/// the message on to their home hubs, or refuses it if they have none.
+/// The list held here, else the one the hub where they were met holds, else
+/// the last one it gave. With none, the message is queued for that hub: it
+/// passes the message on to their home hubs, or refuses it if they have none.
 async fn route_to(state: &AppState, m: &ConvMember) -> Result<Route, (StatusCode, String)> {
     let hubs = match (home_hubs_held(state, &m.public_key).await?, &m.hub_url) {
         (Some(hubs), _) => hubs,
@@ -1150,7 +1184,16 @@ async fn route_to(state: &AppState, m: &ConvMember) -> Result<Route, (StatusCode
                 Ok(list) => list.unwrap_or_default(),
                 Err(e) => {
                     tracing::debug!("home hubs of a DM recipient unknown, {url} says: {e:#}");
-                    vec![url.clone()]
+                    let known = remembered_home_hubs(state, &identity_id)
+                        .await
+                        .map_err(|e| {
+                            (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"))
+                        })?;
+                    if known.is_empty() {
+                        vec![url.clone()]
+                    } else {
+                        known
+                    }
                 }
             }
         }

@@ -721,10 +721,25 @@ pub async fn get_device_keys(
     };
     // A signed-in member may name any hub: creating a conversation with that
     // member hub already makes it one this hub knows.
-    let vouched = q.hub.is_some() && has_session(&state, &headers).await;
+    let vouched = has_session(&state, &headers).await;
     let key = master.as_deref().unwrap_or(&key);
     match remote_list(&state, key, hub.trim_end_matches('/'), vouched).await {
         Err(e) if e.0 == StatusCode::BAD_GATEWAY => {
+            // The home hubs they had when that hub last answered.
+            let known = crate::routes::dms::remembered_home_hubs(&state, key)
+                .await
+                .map_err(db_err)?;
+            let asked: Vec<_> = known
+                .iter()
+                .map(|h| h.trim_end_matches('/'))
+                .filter(|h| *h != hub.trim_end_matches('/'))
+                .map(|h| Box::pin(remote_list(&state, key, h, vouched)))
+                .collect();
+            if !asked.is_empty() {
+                if let Ok((list, _)) = futures_util::future::select_ok(asked).await {
+                    return Ok(Json(list));
+                }
+            }
             last_known(&state, key).await.map(Json).ok_or(e)
         }
         answer => answer.map(Json),

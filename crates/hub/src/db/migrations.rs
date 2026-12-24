@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 66;
+pub const SCHEMA_VERSION: i32 = 67;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1491,6 +1491,18 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             sqlx::query(
                 "ALTER TABLE recovery_requests
                     ADD COLUMN IF NOT EXISTS earlier BOOLEAN NOT NULL DEFAULT FALSE",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        67 => {
+            // The home hubs of people met on other hubs, as last verified.
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS met_home_hubs (
+                    identity_id TEXT PRIMARY KEY,
+                    hubs_json   TEXT NOT NULL,
+                    updated_at  BIGINT NOT NULL
+                )",
             )
             .execute(&mut *conn)
             .await?;

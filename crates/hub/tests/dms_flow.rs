@@ -2313,3 +2313,92 @@ async fn the_sender_is_told_when_no_home_hub_takes_the_dm() {
         true
     );
 }
+
+/// Bob is not on Alice's hub: they met on one of his two home hubs. With that
+/// one down the message still goes to the other, also after a restart.
+#[tokio::test]
+async fn the_other_home_hub_is_tried_when_the_one_where_they_met_is_down() {
+    let (hub_a, state_a, _a) = start_real_hub("hub-a").await;
+    let (hub_c, _state_c, _c) = start_real_hub("hub-c").await;
+    let (hub_b, _state_b, _b) = start_real_hub("hub-b").await;
+    *state_a.canonical_url.write().await = Some(hub_a.clone());
+    let client = reqwest::Client::new();
+
+    use crate::device_keys_flow::{http_device_token, join_and_designate, Owner};
+    let alice = Identity::generate();
+    let token = authenticate_http(&hub_a, &alice).await;
+    let bob = Owner::new();
+    let homes = [hub_b.clone(), hub_c.clone()];
+    for hub in &homes {
+        join_and_designate(hub, &bob, &homes).await;
+    }
+    let conv: ConversationResponse = client
+        .post(format!("{hub_a}/conversations"))
+        .bearer_auth(&token)
+        .json(&json!({ "members": [bob.id], "member_hubs": { bob.id.clone(): hub_b } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let send = |content: &'static str| {
+        client
+            .post(format!("{hub_a}/conversations/{}/messages", conv.id))
+            .bearer_auth(&token)
+            .json(&common::signed_dm_body(
+                &alice,
+                &conv.id,
+                &conv.conv_type,
+                content,
+                &conv.members,
+            ))
+            .send()
+    };
+    assert_eq!(
+        send("one").await.unwrap().status(),
+        reqwest::StatusCode::CREATED
+    );
+    let bob_token = http_device_token(
+        &hub_c,
+        &bob.master_device,
+        &bob.master_cert(),
+        &bob.records(),
+    )
+    .await;
+    wait_for_federated_dms(&client, &state_a, &hub_c, &bob_token, &conv.id, 1).await;
+
+    // The hub where they met stops answering, and Alice's hub starts again.
+    let gone = dead_hub().await;
+    sqlx::query("UPDATE conversation_members SET hub_url = $1 WHERE public_key = $2")
+        .bind(&gone)
+        .bind(&bob.id)
+        .execute(&state_a.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE met_home_hubs SET hubs_json = $1")
+        .bind(json!([gone, hub_c]).to_string())
+        .execute(&state_a.db)
+        .await
+        .unwrap();
+    state_a.remote_device_keys.write().await.clear();
+    // A loopback address is only asked when it is a hub A already talks to.
+    sqlx::query("INSERT INTO peers (public_key, name, url, added_at) VALUES ('c', 'c', $1, 0)")
+        .bind(&hub_c)
+        .execute(&state_a.db)
+        .await
+        .unwrap();
+
+    let devices = client
+        .get(format!("{hub_a}/identity/{}/device-keys", bob.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(devices.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        send("two").await.unwrap().status(),
+        reqwest::StatusCode::CREATED
+    );
+    wait_for_federated_dms(&client, &state_a, &hub_c, &bob_token, &conv.id, 2).await;
+}
