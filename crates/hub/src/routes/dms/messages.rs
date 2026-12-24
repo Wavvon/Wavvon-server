@@ -328,6 +328,7 @@ pub async fn send_dm(
 
     let _ = state.dm_tx.send(DmEvent::Message {
         conversation_id: conversation_id.clone(),
+        message_id: message_id.clone(),
         sender: user.public_key.clone(),
         sender_name: sender_name.clone(),
         content: ws_content,
@@ -840,10 +841,13 @@ pub async fn receive_federated_dm(
 
     let _ = state.dm_tx.send(DmEvent::Message {
         conversation_id: req.conversation_id.clone(),
+        message_id: req.message_id.clone(),
         sender: req.sender.clone(),
         sender_name,
         content: ws_content,
-        timestamp: req.created_at.max(now),
+        // The stored time, not the arrival: a client knows a late copy of a
+        // message already read by it.
+        timestamp: req.created_at,
     });
     // A mirror copy was already pushed by the home hub that accepted it.
     if !req.mirror {

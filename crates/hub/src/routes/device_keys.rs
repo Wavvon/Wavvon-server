@@ -668,6 +668,28 @@ pub async fn get_device_keys(
     } else {
         crate::routes::dms::master_of(&state, &key).await
     };
+    let forwarded = headers.contains_key(FORWARDED_LOOKUP);
+    // Every hub a person is on is told their home hub list: one that is not in
+    // it asks those that are, and answers from what it holds when none does.
+    if let (Some(master), false) = (&master, forwarded) {
+        if let Some(hubs) = home_hubs_elsewhere(&state, master).await? {
+            let own = local_list(&state, master, false).await?;
+            if !is_owner_session(&state, &headers, master).await {
+                let vouched = has_session(&state, &headers).await;
+                let mut refused = None;
+                for hub in hubs {
+                    match remote_list(&state, master, &hub, vouched).await {
+                        Ok(list) => return Ok(Json(list)),
+                        Err(e) => refused = Some(e),
+                    }
+                }
+                if let (Some(e), true) = (refused, own.devices.is_empty()) {
+                    return Err(e);
+                }
+                return Ok(Json(own));
+            }
+        }
+    }
     // A remote peer this hub has only talked to has a stub `users` row too:
     // that is not where its devices are. The local list answers for an
     // identity this hub is a home hub of, or holds devices of (#704).
@@ -681,7 +703,6 @@ pub async fn get_device_keys(
     // hub a conversation recorded for them. A lookup another hub makes on its
     // caller's behalf is answered from here only, so two hubs that each point
     // at the other cannot send a request round in circles.
-    let forwarded = headers.contains_key(FORWARDED_LOOKUP);
     let hint = match (&q.hub, forwarded) {
         (Some(h), _) => Some(h.clone()),
         (None, false) => member_hub_of(&state.db, &key, master.as_deref()).await?,
@@ -751,6 +772,29 @@ async fn has_session(state: &AppState, headers: &HeaderMap) -> bool {
     .fetch_one(&state.db)
     .await
     .unwrap_or(false)
+}
+
+/// The home hubs of `master` when this hub knows them and is not one of them.
+/// `None` too when it does not know its own address, so it cannot tell.
+async fn home_hubs_elsewhere(
+    state: &AppState,
+    master: &str,
+) -> Result<Option<Vec<String>>, (StatusCode, String)> {
+    let hubs_json: Option<String> =
+        sqlx::query_scalar("SELECT hubs_json FROM home_hub_designations WHERE identity_id = $1")
+            .bind(master)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(db_err)?;
+    let hubs: Vec<String> = hubs_json
+        .and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok())
+        .unwrap_or_default()
+        .iter()
+        .map(|h| h.trim_end_matches('/').to_string())
+        .collect();
+    let own = state.public_url().await;
+    let elsewhere = !own.is_empty() && !hubs.is_empty() && !hubs.contains(&own);
+    Ok(elsewhere.then_some(hubs))
 }
 
 /// Whether this hub is a home hub of `master` or holds a device record of it.
@@ -845,11 +889,16 @@ async fn remote_list(
     merged.devices.retain(|d| d.record.identity_id == master);
     merged.detached.retain(|d| d.record.identity_id == master);
     merged.retirements.retain(|r| r.identity_id == master);
-    state
-        .remote_device_keys
-        .write()
-        .await
-        .insert(key.to_string(), (Instant::now(), merged.clone()));
+    // An empty list is about to change: someone who has just chosen a home hub
+    // publishes the first device there. Kept, it would leave the answers of
+    // that device unreadable here.
+    if !merged.devices.is_empty() {
+        state
+            .remote_device_keys
+            .write()
+            .await
+            .insert(key.to_string(), (Instant::now(), merged.clone()));
+    }
     Ok(merged)
 }
 

@@ -903,6 +903,7 @@ pub enum WsServerMessage {
     #[serde(rename = "dm")]
     DirectMessage {
         conversation_id: String,
+        message_id: String,
         sender: String,
         sender_name: Option<String>,
         content: String,

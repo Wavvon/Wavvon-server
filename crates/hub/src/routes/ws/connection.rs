@@ -539,9 +539,9 @@ pub(super) async fn handle_socket(
                     }
                     let reply = match dm {
                         crate::state::DmEvent::Message {
-                            conversation_id, sender, sender_name, content, timestamp,
+                            conversation_id, message_id, sender, sender_name, content, timestamp,
                         } => WsServerMessage::DirectMessage {
-                            conversation_id, sender, sender_name, content, timestamp,
+                            conversation_id, message_id, sender, sender_name, content, timestamp,
                         },
                         crate::state::DmEvent::Typing {
                             conversation_id, sender, sender_name, typing,

@@ -797,14 +797,6 @@ async fn a_remote_identitys_devices_are_read_from_its_home_hubs() {
     let owner = Owner::new();
     join_and_designate(&hub_a, &owner, std::slice::from_ref(&hub_a)).await;
     let laptop = device(&owner, "laptop");
-    client
-        .put(format!("{hub_a}/identity/{}/device-keys", owner.id))
-        .json(&json!({ "record": laptop.record(&owner, T0) }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
 
     let url = format!("{hub_b}/identity/{}/device-keys?hub={hub_a}", owner.id);
     // B only follows a hint that names a hub it already knows.
@@ -845,6 +837,24 @@ async fn a_remote_identitys_devices_are_read_from_its_home_hubs() {
     .execute(&state_b.db)
     .await
     .unwrap();
+    let empty: DeviceKeysResponse = client
+        .get(&plain)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(empty.devices.is_empty());
+    // The first device is seen at once: an empty list is not kept.
+    client
+        .put(format!("{hub_a}/identity/{}/device-keys", owner.id))
+        .json(&json!({ "record": laptop.record(&owner, T0) }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     let found: DeviceKeysResponse = client
         .get(&plain)
         .send()
@@ -871,6 +881,55 @@ async fn a_remote_identitys_devices_are_read_from_its_home_hubs() {
         .unwrap();
     let cached: DeviceKeysResponse = client.get(&url).send().await.unwrap().json().await.unwrap();
     assert_eq!(cached.devices.len(), 1);
+}
+
+/// Every hub a person is on is told their home hub list. One that is not in it
+/// asks a hub that is, and keeps what it has for when none answers.
+#[tokio::test]
+async fn a_hub_outside_the_home_hub_list_asks_a_home_hub() {
+    let (hub_a, state_a, _ga) = start_real_hub("hub-a").await;
+    let (hub_b, state_b, _gb) = start_real_hub("hub-b").await;
+    *state_a.canonical_url.write().await = Some(hub_a.clone());
+    *state_b.canonical_url.write().await = Some(hub_b.clone());
+    let client = reqwest::Client::new();
+
+    // On both hubs, at home on A.
+    let owner = Owner::new();
+    for hub in [&hub_a, &hub_b] {
+        join_and_designate(hub, &owner, std::slice::from_ref(&hub_a)).await;
+    }
+    // A loopback address is only asked when it is a hub B already talks to.
+    sqlx::query("INSERT INTO peers (public_key, name, url, added_at) VALUES ('p', 'a', $1, 0)")
+        .bind(&hub_a)
+        .execute(&state_b.db)
+        .await
+        .unwrap();
+    let reader = wavvon_identity::Identity::generate();
+    let token = crate::dms_flow::authenticate_http(&hub_b, &reader).await;
+    let read = || async {
+        client
+            .get(format!("{hub_b}/identity/{}/device-keys", owner.id))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<DeviceKeysResponse>()
+            .await
+            .unwrap()
+    };
+    assert!(read().await.devices.is_empty());
+    let laptop = device(&owner, "laptop");
+    client
+        .put(format!("{hub_a}/identity/{}/device-keys", owner.id))
+        .json(&json!({ "record": laptop.record(&owner, T0) }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(read().await.devices.len(), 1);
 }
 
 /// A member's session lets a lookup follow a hint to a hub this one does not
