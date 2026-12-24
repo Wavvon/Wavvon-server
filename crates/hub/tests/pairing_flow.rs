@@ -166,6 +166,37 @@ async fn full_pairing_handshake() {
 }
 
 #[tokio::test]
+async fn an_unclaimed_offer_expires_when_the_control_chain_moves() {
+    let server = common::setup().await;
+    let master = joined(&server).await;
+    let (open, claimed) = (random_token(), random_token());
+    for token in [&open, &claimed] {
+        server
+            .post("/identity/pairing/offer")
+            .json(&make_offer(&master, token, 60))
+            .await
+            .assert_status_ok();
+    }
+    let phone = DeviceSubkey::generate("phone".into());
+    server
+        .post("/identity/pairing/claim")
+        .json(&make_claim(&phone, &claimed, "phone"))
+        .await
+        .assert_status_ok();
+    server
+        .post(&format!("/identity/{}/control", master.id))
+        .json(&master.transfer().records())
+        .await
+        .assert_status_ok();
+
+    let status = |token: String| server.get(&format!("/identity/pairing/status/{token}"));
+    let s: PairingStatus = status(open).await.json();
+    assert!(matches!(s, PairingStatus::Expired), "{s:?}");
+    let s: PairingStatus = status(claimed).await.json();
+    assert!(matches!(s, PairingStatus::Claimed { .. }), "{s:?}");
+}
+
+#[tokio::test]
 async fn offer_rejects_bad_signature() {
     let server = common::setup().await;
     let master = joined(&server).await;
