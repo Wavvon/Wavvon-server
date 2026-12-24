@@ -1376,6 +1376,18 @@ async fn federated_dm_accepts_correctly_signed_plaintext() {
         .await
         .unwrap();
     assert_eq!(stored, 1);
+    // A copy that arrives late is announced with the message's own time.
+    let mut late = payload.clone();
+    let sent_at = wavvon_hub::auth::handlers::unix_timestamp() - 60;
+    late["message_id"] = serde_json::json!("ccccccccddddeeee0000111122223338");
+    late["created_at"] = serde_json::json!(sent_at);
+    let late = common::signed_fed_dm(|b| sender.sign(b).to_bytes(), late);
+    let mut events = state.dm_tx.subscribe();
+    assert_eq!(post(late).await, reqwest::StatusCode::OK);
+    match events.try_recv().expect("a live event") {
+        wavvon_hub::state::DmEvent::Message { timestamp, .. } => assert_eq!(timestamp, sent_at),
+        _ => panic!("expected the message event"),
+    }
     // Into a conversation with members the sender did not sign: refused.
     let mut moved = payload.clone();
     moved["members"] = serde_json::json!([

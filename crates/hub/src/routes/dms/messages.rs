@@ -843,7 +843,9 @@ pub async fn receive_federated_dm(
         sender: req.sender.clone(),
         sender_name,
         content: ws_content,
-        timestamp: req.created_at.max(now),
+        // The stored time, not the arrival: a client knows a late copy of a
+        // message already read by it.
+        timestamp: req.created_at,
     });
     // A mirror copy was already pushed by the home hub that accepted it.
     if !req.mirror {
