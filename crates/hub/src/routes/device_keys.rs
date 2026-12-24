@@ -845,11 +845,16 @@ async fn remote_list(
     merged.devices.retain(|d| d.record.identity_id == master);
     merged.detached.retain(|d| d.record.identity_id == master);
     merged.retirements.retain(|r| r.identity_id == master);
-    state
-        .remote_device_keys
-        .write()
-        .await
-        .insert(key.to_string(), (Instant::now(), merged.clone()));
+    // An empty list is about to change: someone who has just chosen a home hub
+    // publishes the first device there. Kept, it would leave the answers of
+    // that device unreadable here.
+    if !merged.devices.is_empty() {
+        state
+            .remote_device_keys
+            .write()
+            .await
+            .insert(key.to_string(), (Instant::now(), merged.clone()));
+    }
     Ok(merged)
 }
 

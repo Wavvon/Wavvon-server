@@ -797,14 +797,6 @@ async fn a_remote_identitys_devices_are_read_from_its_home_hubs() {
     let owner = Owner::new();
     join_and_designate(&hub_a, &owner, std::slice::from_ref(&hub_a)).await;
     let laptop = device(&owner, "laptop");
-    client
-        .put(format!("{hub_a}/identity/{}/device-keys", owner.id))
-        .json(&json!({ "record": laptop.record(&owner, T0) }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap();
 
     let url = format!("{hub_b}/identity/{}/device-keys?hub={hub_a}", owner.id);
     // B only follows a hint that names a hub it already knows.
@@ -845,6 +837,24 @@ async fn a_remote_identitys_devices_are_read_from_its_home_hubs() {
     .execute(&state_b.db)
     .await
     .unwrap();
+    let empty: DeviceKeysResponse = client
+        .get(&plain)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(empty.devices.is_empty());
+    // The first device is seen at once: an empty list is not kept.
+    client
+        .put(format!("{hub_a}/identity/{}/device-keys", owner.id))
+        .json(&json!({ "record": laptop.record(&owner, T0) }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     let found: DeviceKeysResponse = client
         .get(&plain)
         .send()
