@@ -86,7 +86,7 @@ pub use wire::{
     history_sha256_hex, hub_rotation_signing_bytes, outgoing_webhook_signing_key,
     signed_record_hash, verify_auth_challenge, verify_bound_auth_challenge,
     voice_grant_signing_bytes, webhook_delivery_signing_bytes, webhook_hmac_sha256, DmEnvelopeV3,
-    DmSlot, HomeHubList, PairingClaim, PairingComplete, PairingOffer, PairingStatus,
+    DmSlot, HomeHubList, PairingClaim, PairingComplete, PairingOffer, PairingRefuse, PairingStatus,
     PublicHubEntry, PublicHubProfile, RevocationEntry, SignedPrefsBlob, SubkeyCert,
     AUTH_CHALLENGE_LEN, AUTH_CHALLENGE_SCHEME, BOUND_AUTH_CHALLENGE_SCHEME, HEADER_HUB_PUBKEY,
     HEADER_SIGNATURE_V1, HEADER_TIMESTAMP, HEADER_WEBHOOK_ID,
