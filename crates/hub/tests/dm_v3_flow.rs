@@ -233,6 +233,70 @@ async fn a_missing_slot_is_a_409_carrying_the_current_lists() {
 }
 
 #[tokio::test]
+async fn a_device_cut_off_by_the_recipients_chain_needs_no_slot() {
+    let p = pair().await;
+    // Bob's identity moves on without his phone, as after a recovery.
+    let mut bob = p.bob.transfer();
+    bob.anchor(vec![]);
+    p.server
+        .post(&format!("/identity/{}/control", bob.id))
+        .json(&bob.records())
+        .await
+        .assert_status_ok();
+    let tablet = device(&bob, "tablet");
+    put(
+        &p.server,
+        &bob,
+        &tablet.record(&bob, crate::device_keys_flow::T0),
+        None,
+    )
+    .await
+    .assert_status_ok();
+
+    let env = envelope(
+        &p.conv,
+        &p.alice,
+        &p.alice_laptop,
+        &[&p.alice_phone.device_id, &tablet.device_id],
+    );
+    p.send(&env).await.assert_status(StatusCode::CREATED);
+}
+
+/// The lists of two people with many devices are longer than the refusal
+/// bodies read for a code: they must reach the client whole.
+#[tokio::test]
+async fn a_long_409_keeps_its_body() {
+    let p = pair().await;
+    for i in 0..30 {
+        let d = device(&p.bob, &format!("device {i}"));
+        put(
+            &p.server,
+            &p.bob,
+            &d.record(&p.bob, crate::device_keys_flow::T0),
+            None,
+        )
+        .await
+        .assert_status_ok();
+    }
+    let env = envelope(
+        &p.conv,
+        &p.alice,
+        &p.alice_laptop,
+        &[&p.alice_phone.device_id],
+    );
+    let resp = p.send(&env).await;
+    resp.assert_status(StatusCode::CONFLICT);
+    let text = resp.text();
+    assert!(
+        text.len() > 16 * 1024,
+        "the case under test: {}",
+        text.len()
+    );
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["error"], "devices_changed");
+}
+
+#[tokio::test]
 async fn a_blocked_device_left_out_does_not_stop_the_send_to_the_others() {
     // Wavvon-server#656: one of Bob's two devices is blocked, so Alice seals
     // for the other and names the blocked one as left out.

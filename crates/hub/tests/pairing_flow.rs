@@ -249,6 +249,53 @@ async fn claim_rejects_bad_proof() {
 }
 
 #[tokio::test]
+async fn a_refused_device_is_told_and_cannot_be_completed() {
+    let server = common::setup().await;
+    let master = joined(&server).await;
+    let token = random_token();
+    server
+        .post("/identity/pairing/offer")
+        .json(&make_offer(&master, &token, 60))
+        .await
+        .assert_status_ok();
+    let phone = DeviceSubkey::generate("phone".into());
+    server
+        .post("/identity/pairing/claim")
+        .json(&make_claim(&phone, &token, "phone"))
+        .await
+        .assert_status_ok();
+
+    let refuse = serde_json::json!({ "pairing_token": token });
+    server
+        .post("/identity/pairing/refuse")
+        .json(&refuse)
+        .await
+        .assert_status_ok();
+    let status: PairingStatus = server
+        .get(&format!("/identity/pairing/status/{token}"))
+        .await
+        .json();
+    assert!(matches!(status, PairingStatus::Refused));
+
+    let complete = PairingComplete {
+        pairing_token: token.clone(),
+        cert: make_cert(&master, &phone.public_key_hex(), "phone"),
+        wrapped_blob_key_hex: String::new(),
+        wrapped_history_key_hex: None,
+        history_sha256: None,
+    };
+    let resp = server
+        .post("/identity/pairing/complete")
+        .json(&complete)
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::CONFLICT);
+
+    let unknown = serde_json::json!({ "pairing_token": random_token() });
+    let resp = server.post("/identity/pairing/refuse").json(&unknown).await;
+    assert_eq!(resp.status_code(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn double_claim_is_rejected() {
     let server = common::setup().await;
     let master = joined(&server).await;

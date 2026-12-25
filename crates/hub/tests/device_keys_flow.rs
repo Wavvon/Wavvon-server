@@ -445,6 +445,36 @@ async fn a_policy_from_before_a_transfer_is_dropped_and_can_be_replaced() {
     );
 }
 
+#[tokio::test]
+async fn a_device_the_chain_no_longer_admits_is_not_listed() {
+    let server = common::setup().await;
+    let (owner, _) = join_and_link(&server).await;
+    let laptop = device(&owner, "laptop");
+    put(&server, &owner, &laptop.record(&owner, T0), None)
+        .await
+        .assert_status_ok();
+    assert_eq!(list(&server, &owner, None).await.devices.len(), 1);
+
+    // The new head carries the master device only, as a recovery does with
+    // the device that recovered: the laptop is cut off without a revocation.
+    let mut moved = owner.transfer();
+    moved.anchor(vec![]);
+    server
+        .post(&format!("/identity/{}/control", owner.id))
+        .json(&moved.records())
+        .await
+        .assert_status_ok();
+    assert!(list(&server, &owner, None).await.devices.is_empty());
+
+    let phone = device(&moved, "phone");
+    put(&server, &moved, &phone.record(&moved, T0 + 2), None)
+        .await
+        .assert_status_ok();
+    let after = list(&server, &owner, None).await.devices;
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].record.device_id, phone.device_id);
+}
+
 async fn set_last_seen(state: &AppState, device_id: &str, at: i64) {
     sqlx::query("UPDATE device_keys SET last_seen_at = $2 WHERE device_id = $1")
         .bind(device_id)
