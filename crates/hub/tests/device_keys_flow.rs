@@ -410,7 +410,7 @@ async fn a_policy_from_before_a_transfer_is_dropped_and_can_be_replaced() {
     .await
     .assert_status_ok();
 
-    let moved = owner.transfer();
+    let moved = owner.transfer_with(&[laptop.signer.public_key_hex()]);
     server
         .post(&format!("/identity/{}/control", owner.id))
         .json(&moved.records())

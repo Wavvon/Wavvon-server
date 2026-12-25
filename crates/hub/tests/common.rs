@@ -605,14 +605,21 @@ impl Owner {
     /// The master moves to a new device: a transfer record signed by the
     /// outgoing controller, carrying the old master device's cert alive.
     pub fn transfer(&self) -> Owner {
+        self.transfer_with(&[])
+    }
+
+    /// `transfer`, carrying these linked devices over too.
+    pub fn transfer_with(&self, linked: &[String]) -> Owner {
         let controller = wavvon_identity::ControllerKey::generate();
         let device = wavvon_identity::DeviceSubkey::generate("new master".into());
+        let mut carried = vec![device.public_key_hex(), self.master_device.public_key_hex()];
+        carried.extend_from_slice(linked);
         let record = wavvon_identity::ControlRecord::transfer(
             self.chain.head(),
             &self.controller,
             &controller.public_key_hex(),
             &device.public_key_hex(),
-            vec![device.public_key_hex(), self.master_device.public_key_hex()],
+            carried,
             vec![],
             T0 + 1,
         )

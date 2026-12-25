@@ -268,10 +268,7 @@ pub async fn post_refuse(
     .await
     .map_err(db_err)?;
     if done.rows_affected() == 0 {
-        return Err((
-            StatusCode::NOT_FOUND,
-            "Unknown or completed token".to_string(),
-        ));
+        return Err((StatusCode::NOT_FOUND, "Unknown token".to_string()));
     }
     Ok(StatusCode::OK)
 }
