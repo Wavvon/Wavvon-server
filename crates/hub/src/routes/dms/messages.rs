@@ -226,7 +226,7 @@ pub async fn send_dm(
             if (at - hub_now).abs() > PLAINTEXT_CLOCK_SKEW_SECS {
                 return Err((
                     StatusCode::BAD_REQUEST,
-                    "created_at is too far from the hub's clock".to_string(),
+                    "This device's clock and the hub's do not agree. Check the time on the device, then try again.".to_string(),
                 ));
             }
             (id.to_string(), at)
