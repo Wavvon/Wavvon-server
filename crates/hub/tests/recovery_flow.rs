@@ -2049,6 +2049,48 @@ mod factors {
     }
 
     #[tokio::test]
+    async fn a_friend_whose_hub_is_down_is_asked_later() {
+        let mut t = bare_hub().await;
+        let friend = Friend::new();
+        let salt = "11".repeat(16);
+        let down = "http://127.0.0.1:9";
+        t.server
+            .put(&format!("/identity/{}/recovery/friends", t.owner.id))
+            .authorization_bearer(&t.token)
+            .json(&json!({ "friends": [{
+                "friend_id": friend.owner.id, "salt": salt, "friend_hubs": [down],
+                "acceptance": friend.acceptance(&t.owner.id) }] }))
+            .await
+            .assert_status_ok();
+        t.phrases = vec![("p1".to_string(), RecoveryPhrase::generate())];
+        let factor = Factor {
+            factor_id: "friend-1".into(),
+            kind: FactorKind::Friend,
+            admin_hub: None,
+            public_data: vec![friend_commitment(&salt, &friend.owner.id).unwrap()],
+        };
+        t.set_policy(vec![phrase_factor("p1", &t.phrases[0].1), factor], 2)
+            .await;
+        let (req, _) = t.open(&Claimant::new(), "r").await;
+        t.prove(&req, 0).await;
+
+        let mut waiting: Vec<String> = Vec::new();
+        for _ in 0..200 {
+            waiting = sqlx::query_scalar(
+                "SELECT target_url FROM recovery_outbox WHERE kind = 'approval'",
+            )
+            .fetch_all(&t.server.state().db)
+            .await
+            .unwrap();
+            if !waiting.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(waiting, [down]);
+    }
+
+    #[tokio::test]
     async fn a_recovery_puts_its_friends_back_in_the_table() {
         let mut t = bare_hub().await;
         let friend = Friend::new();
