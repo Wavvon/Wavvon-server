@@ -24,6 +24,7 @@ pub mod push;
 pub use wavvon_rate_limit as rate_limit;
 pub mod device_keys_worker;
 pub mod lang_package;
+pub mod owner;
 pub mod recovery_way_back;
 pub mod recovery_worker;
 pub mod refusal_codes;

@@ -89,6 +89,7 @@ mod name_colors_flow;
 mod needs_flow;
 mod notifications_flow;
 mod outgoing_webhooks_flow;
+mod owner_seat;
 mod pairing_flow;
 mod peer_session_flow;
 mod personal_axis_retention_flow;

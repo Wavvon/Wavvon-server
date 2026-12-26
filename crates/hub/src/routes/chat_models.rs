@@ -1170,7 +1170,12 @@ pub enum WsServerMessage {
     MemberOnline { public_key: String },
     /// A user just went offline (their last WS session disconnected).
     #[serde(rename = "member_offline")]
-    MemberOffline { public_key: String },
+    MemberOffline {
+        public_key: String,
+        /// They are no longer a member: they left, or were kicked or banned.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        left: bool,
+    },
     /// A user changed their display name and/or avatar. Carries the fresh
     /// values so clients update in place without re-fetching /users.
     /// `name_color` is the server-resolved nickname color (member name

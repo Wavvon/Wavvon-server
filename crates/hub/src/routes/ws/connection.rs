@@ -665,6 +665,7 @@ pub(super) async fn handle_socket(
         if !is_invisible {
             let ws_msg = WsServerMessage::MemberOffline {
                 public_key: public_key.clone(),
+                left: false,
             };
             let json: std::sync::Arc<str> =
                 std::sync::Arc::from(serde_json::to_string(&ws_msg).unwrap().as_str());

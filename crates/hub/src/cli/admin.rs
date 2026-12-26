@@ -140,45 +140,15 @@ pub async fn run() -> Result<()> {
                     let pubkey = std::env::args()
                         .nth(4)
                         .context("Usage: admin users set-owner <pubkey>")?;
-                    let pubkey = pubkey.to_lowercase();
-                    if pubkey.len() != 64 || !pubkey.chars().all(|c| c.is_ascii_hexdigit()) {
-                        anyhow::bail!("Invalid pubkey: expected 64 hex characters");
-                    }
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs() as i64;
-                    // Revoke any existing owner first
-                    let prev: Option<String> = sqlx::query_scalar(
-                            "SELECT user_public_key FROM user_roles WHERE role_id = 'builtin-owner' LIMIT 1",
-                        )
-                        .fetch_optional(&db)
-                        .await
-                        .unwrap_or(None);
-                    sqlx::query("DELETE FROM user_roles WHERE role_id = 'builtin-owner'")
-                        .execute(&db)
-                        .await?;
-                    if let Some(p) = prev {
+                    let configured = wavvon_hub::settings::load()
+                        .ok()
+                        .and_then(|s| s.owner_pubkey);
+                    let previous =
+                        wavvon_hub::owner::set_by_hand(&db, &pubkey, configured.as_deref()).await?;
+                    if let Some(p) = previous {
                         println!("Revoked owner from {}…", &p[..16.min(p.len())]);
                     }
-                    // Ensure a minimal user record exists
-                    sqlx::query(
-                            "INSERT INTO users (public_key, first_seen_at, is_member) VALUES ($1, $2, TRUE)
-                         ON CONFLICT (public_key) DO UPDATE SET is_member = TRUE",
-                        )
-                        .bind(&pubkey)
-                        .bind(now)
-                        .execute(&db)
-                        .await?;
-                    sqlx::query(
-                            "INSERT INTO user_roles (user_public_key, role_id, assigned_at) VALUES ($1, 'builtin-owner', $2)
-                             ON CONFLICT (user_public_key, role_id) DO UPDATE SET assigned_at = excluded.assigned_at",
-                        )
-                        .bind(&pubkey)
-                        .bind(now)
-                        .execute(&db)
-                        .await?;
-                    println!("Owner set to {pubkey}");
+                    println!("Owner set to {}", pubkey.to_lowercase());
                 }
                 _ => println!("{USERS_USAGE}"),
             }

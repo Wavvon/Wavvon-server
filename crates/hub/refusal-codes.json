@@ -2344,6 +2344,10 @@
     "template": "An identity has at most {} home hubs"
   },
   {
+    "code": "this_version_of_the_app",
+    "template": "This version of the app is too old for this hub. Update it, then try again."
+  },
+  {
     "code": "this_visit_is_scoped_to_one",
     "template": "This visit is scoped to one channel."
   },

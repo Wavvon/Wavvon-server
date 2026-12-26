@@ -179,10 +179,9 @@ pub async fn end_membership(
     crate::routes::certs::revoke_cert_for(state, target).await?;
     state.close_sessions_of(target).await;
 
-    // MemberOffline prompts clients to drop the row now; the next /users
-    // refetch removes them entirely.
     let ws_msg = crate::routes::chat_models::WsServerMessage::MemberOffline {
         public_key: target.to_string(),
+        left: true,
     };
     let json: std::sync::Arc<str> =
         std::sync::Arc::from(serde_json::to_string(&ws_msg).unwrap().as_str());
