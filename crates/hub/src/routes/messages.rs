@@ -4,7 +4,6 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
-use uuid::Uuid;
 
 use crate::auth::middleware::AuthUser;
 use crate::permissions;
@@ -147,7 +146,28 @@ pub async fn send_message_with(
     req: SendMessageRequest,
     perms: permissions::UserPermissions,
 ) -> Result<(StatusCode, Json<MessageResponse>), (StatusCode, String)> {
+    let id = crate::idempotent::id_or_new(req.id.as_deref())?;
+    let store = store_message(state.clone(), user, channel_id, req, perms, id.clone());
+    crate::idempotent::once(&state.sends, &id, store).await
+}
+
+async fn store_message(
+    state: Arc<AppState>,
+    user: AuthUser,
+    channel_id: String,
+    req: SendMessageRequest,
+    perms: permissions::UserPermissions,
+    id: String,
+) -> Result<(StatusCode, Json<MessageResponse>), (StatusCode, String)> {
     perms.require(permissions::MESSAGES_SEND)?;
+    let stored = sqlx::query_as("SELECT sender, channel_id FROM messages WHERE id = $1")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if crate::idempotent::is_repeat(stored, &user.public_key, &channel_id)? {
+        return Ok((StatusCode::CREATED, Json(load_message(&state, &id).await?)));
+    }
     require_may_post(&state, &user.public_key, &channel_id).await?;
 
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM channels WHERE id = $1")
@@ -169,7 +189,6 @@ pub async fn send_message_with(
     )
     .await?;
 
-    let id = Uuid::new_v4().to_string();
     let now = crate::auth::handlers::unix_timestamp_ms();
 
     // Game-modal launch card (apps.md §2): bot authors only,
@@ -280,6 +299,7 @@ pub async fn send_message_with(
                     masquerade: None,
                     components: None,
                     sticker: None,
+                    poll_id: None,
                 };
                 return Ok((StatusCode::OK, Json(placeholder)));
             }
@@ -389,6 +409,7 @@ pub async fn send_message_with(
         components: None,
         masquerade,
         sticker,
+        poll_id: None,
     };
 
     {
@@ -674,7 +695,7 @@ async fn load_message(
     let row = sqlx::query_as::<_, MessageRow>(
         "SELECT m.id, m.channel_id, m.sender, u.display_name as sender_name,
                 m.content, m.reply_to, m.created_at, m.edited_at,
-                COALESCE(m.reply_count, 0) as reply_count, m.embeds, m.game, m.components, m.masquerade, m.sticker_id
+                COALESCE(m.reply_count, 0) as reply_count, m.embeds, m.game, m.components, m.masquerade, m.sticker_id, m.poll_id
          FROM messages m LEFT JOIN users u ON m.sender = u.public_key
          WHERE m.id = $1",
     )
@@ -716,6 +737,7 @@ async fn load_message(
         components: parse_json(row.components),
         masquerade: parse_json(row.masquerade),
         sticker,
+        poll_id: row.poll_id,
     })
 }
 
@@ -741,7 +763,7 @@ pub async fn get_messages(
         // Thread mode: replies to this root, oldest first, so the cursor
         // pages forward.
         sqlx::query_as::<_, MessageRow>(
-            "SELECT m.id, m.channel_id, m.sender, u.display_name as sender_name, m.content, m.reply_to, m.created_at, m.edited_at, COALESCE(m.reply_count, 0) as reply_count, m.embeds, m.game, m.components, m.masquerade, m.sticker_id
+            "SELECT m.id, m.channel_id, m.sender, u.display_name as sender_name, m.content, m.reply_to, m.created_at, m.edited_at, COALESCE(m.reply_count, 0) as reply_count, m.embeds, m.game, m.components, m.masquerade, m.sticker_id, m.poll_id
              FROM messages m LEFT JOIN users u ON m.sender = u.public_key
              WHERE m.channel_id = $1 AND m.reply_to = $2
                AND (m.visible_to_pubkey IS NULL OR m.visible_to_pubkey = $5)
@@ -786,7 +808,7 @@ pub async fn get_messages(
                     .collect::<Vec<_>>()
                     .join(",");
                 let sql = format!(
-                    "SELECT m.id, m.channel_id, m.sender, u.display_name as sender_name, m.content, m.reply_to, m.created_at, m.edited_at, COALESCE(m.reply_count, 0) as reply_count, m.embeds, m.game, m.components, m.masquerade, m.sticker_id
+                    "SELECT m.id, m.channel_id, m.sender, u.display_name as sender_name, m.content, m.reply_to, m.created_at, m.edited_at, COALESCE(m.reply_count, 0) as reply_count, m.embeds, m.game, m.components, m.masquerade, m.sticker_id, m.poll_id
                      FROM messages m LEFT JOIN users u ON m.sender = u.public_key
                      WHERE m.id IN ({placeholders})
                        AND (m.visible_to_pubkey IS NULL OR m.visible_to_pubkey = ${viewer})
@@ -801,7 +823,7 @@ pub async fn get_messages(
             }
             None => {
                 sqlx::query_as::<_, MessageRow>(
-                    "SELECT m.id, m.channel_id, m.sender, u.display_name as sender_name, m.content, m.reply_to, m.created_at, m.edited_at, COALESCE(m.reply_count, 0) as reply_count, m.embeds, m.game, m.components, m.masquerade, m.sticker_id
+                    "SELECT m.id, m.channel_id, m.sender, u.display_name as sender_name, m.content, m.reply_to, m.created_at, m.edited_at, COALESCE(m.reply_count, 0) as reply_count, m.embeds, m.game, m.components, m.masquerade, m.sticker_id, m.poll_id
                      FROM messages m LEFT JOIN users u ON m.sender = u.public_key
                      WHERE m.channel_id = $1
                        AND (m.visible_to_pubkey IS NULL OR m.visible_to_pubkey = $4)
@@ -865,6 +887,7 @@ pub async fn get_messages(
                     .sticker_id
                     .as_deref()
                     .and_then(|id| sticker_map.get(id).cloned()),
+                poll_id: r.poll_id,
             }
         })
         .collect();
@@ -888,6 +911,7 @@ struct MessageRow {
     components: Option<String>,
     masquerade: Option<String>,
     sticker_id: Option<String>,
+    poll_id: Option<String>,
 }
 
 /// Read one of the optional JSON columns on `messages` (embeds, game,

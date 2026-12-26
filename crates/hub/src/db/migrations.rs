@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 68;
+pub const SCHEMA_VERSION: i32 = 69;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1522,6 +1522,12 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             )
             .execute(&mut *conn)
             .await?;
+        }
+        69 => {
+            // The poll a card message is of (#766).
+            sqlx::query("ALTER TABLE messages ADD COLUMN IF NOT EXISTS poll_id TEXT")
+                .execute(&mut *conn)
+                .await?;
         }
         _ => unreachable!("no schema step {version}"),
     }

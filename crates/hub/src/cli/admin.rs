@@ -7,9 +7,13 @@ const USAGE: &str = "Usage: wavvon-hub admin [stats|users|channels|tokens|backup
 const USERS_USAGE: &str = "Usage: wavvon-hub admin users [list|ban|unban|set-owner] [pubkey]";
 const CHANNELS_USAGE: &str = "Usage: wavvon-hub admin channels [list]";
 
+fn asks_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-h" || a == "--help")
+}
+
 /// The usage line to print when `args` asks for help or names no command.
 fn usage(args: &[String]) -> Option<&'static str> {
-    let help = args.iter().any(|a| a == "-h" || a == "--help");
+    let help = asks_help(args);
     let action = args.get(1).map(String::as_str).unwrap_or_default();
     match args.first().map(String::as_str).unwrap_or_default() {
         "stats" | "tokens" | "backup" | "restore" => help.then_some(USAGE),
@@ -28,8 +32,12 @@ pub async fn run() -> Result<()> {
     // Before the database: opening it can start the bundled PostgreSQL in the
     // current directory (#754).
     if let Some(usage) = usage(&args) {
-        println!("{usage}");
-        return Ok(());
+        if args.is_empty() || asks_help(&args) {
+            println!("{usage}");
+            return Ok(());
+        }
+        eprintln!("{usage}");
+        std::process::exit(2);
     }
     let admin_cmd = args.first().cloned().unwrap_or_default();
     let (db_url, _started) = cli_database_url().await;
@@ -140,45 +148,15 @@ pub async fn run() -> Result<()> {
                     let pubkey = std::env::args()
                         .nth(4)
                         .context("Usage: admin users set-owner <pubkey>")?;
-                    let pubkey = pubkey.to_lowercase();
-                    if pubkey.len() != 64 || !pubkey.chars().all(|c| c.is_ascii_hexdigit()) {
-                        anyhow::bail!("Invalid pubkey: expected 64 hex characters");
-                    }
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs() as i64;
-                    // Revoke any existing owner first
-                    let prev: Option<String> = sqlx::query_scalar(
-                            "SELECT user_public_key FROM user_roles WHERE role_id = 'builtin-owner' LIMIT 1",
-                        )
-                        .fetch_optional(&db)
-                        .await
-                        .unwrap_or(None);
-                    sqlx::query("DELETE FROM user_roles WHERE role_id = 'builtin-owner'")
-                        .execute(&db)
-                        .await?;
-                    if let Some(p) = prev {
+                    let configured = wavvon_hub::settings::load()
+                        .ok()
+                        .and_then(|s| s.owner_pubkey);
+                    let previous =
+                        wavvon_hub::owner::set_by_hand(&db, &pubkey, configured.as_deref()).await?;
+                    if let Some(p) = previous {
                         println!("Revoked owner from {}…", &p[..16.min(p.len())]);
                     }
-                    // Ensure a minimal user record exists
-                    sqlx::query(
-                            "INSERT INTO users (public_key, first_seen_at, is_member) VALUES ($1, $2, TRUE)
-                         ON CONFLICT (public_key) DO UPDATE SET is_member = TRUE",
-                        )
-                        .bind(&pubkey)
-                        .bind(now)
-                        .execute(&db)
-                        .await?;
-                    sqlx::query(
-                            "INSERT INTO user_roles (user_public_key, role_id, assigned_at) VALUES ($1, 'builtin-owner', $2)
-                             ON CONFLICT (user_public_key, role_id) DO UPDATE SET assigned_at = excluded.assigned_at",
-                        )
-                        .bind(&pubkey)
-                        .bind(now)
-                        .execute(&db)
-                        .await?;
-                    println!("Owner set to {pubkey}");
+                    println!("Owner set to {}", pubkey.to_lowercase());
                 }
                 _ => println!("{USERS_USAGE}"),
             }

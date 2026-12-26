@@ -199,6 +199,7 @@ pub(in crate::routes::ws) async fn handle_set_status(
         };
         let ws_msg = WsServerMessage::MemberOffline {
             public_key: cs.public_key.clone(),
+            left: false,
         };
         let json: std::sync::Arc<str> =
             std::sync::Arc::from(serde_json::to_string(&ws_msg).unwrap().as_str());

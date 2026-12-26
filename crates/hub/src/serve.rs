@@ -268,54 +268,10 @@ pub async fn run(
         tracing::warn!("default soundboard not installed: {e}");
     }
 
-    // If owner_pubkey is configured, seed that key as the hub owner before
-    // serving any traffic. Idempotent: skipped if the key is already owner.
-    // The farm sets this when spawning a hub created by a specific user.
-    if let Some(owner_pk) = settings.owner_pubkey.as_deref() {
-        let owner_pk = owner_pk.trim().to_lowercase();
-        if owner_pk.len() == 64 && owner_pk.chars().all(|c| c.is_ascii_hexdigit()) {
-            let current: Option<String> = sqlx::query_scalar(
-                "SELECT user_public_key FROM user_roles WHERE role_id = 'builtin-owner' LIMIT 1",
-            )
-            .fetch_optional(&db)
-            .await
-            .unwrap_or(None);
-
-            if current.as_deref() != Some(&owner_pk) {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                sqlx::query(
-                    "INSERT INTO users (public_key, first_seen_at, is_member) VALUES ($1, $2, TRUE)
-                         ON CONFLICT (public_key) DO UPDATE SET is_member = TRUE",
-                )
-                .bind(&owner_pk)
-                .bind(now)
-                .execute(&db)
-                .await
-                .ok();
-                sqlx::query("DELETE FROM user_roles WHERE role_id = 'builtin-owner'")
-                    .execute(&db)
-                    .await
-                    .ok();
-                sqlx::query(
-                    "INSERT INTO user_roles (user_public_key, role_id, assigned_at) VALUES ($1, 'builtin-owner', $2)
-                     ON CONFLICT (user_public_key, role_id) DO UPDATE SET assigned_at = excluded.assigned_at",
-                )
-                .bind(&owner_pk)
-                .bind(now)
-                .execute(&db)
-                .await
-                .ok();
-                tracing::info!(
-                    "Hub owner seeded from owner_pubkey: {}…",
-                    &owner_pk[..16.min(owner_pk.len())]
-                );
-            }
-        } else {
-            tracing::warn!("owner_pubkey is set but not a valid 64-char hex key; ignoring");
-        }
+    // Before serving any traffic. The farm sets this when spawning a hub
+    // created by a specific user.
+    if let Some(key) = settings.owner_pubkey.as_deref() {
+        wavvon_hub::owner::seat_configured(&db, key).await?;
     }
 
     if settings.owner_pubkey.is_none() {
@@ -494,6 +450,7 @@ pub async fn run(
         voice_pending_binds: RwLock::new(HashMap::new()),
         ws_key_senders: RwLock::new(HashMap::new()),
         rate_limiters: Default::default(),
+        sends: Default::default(),
         preview_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         search,
         reindex_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),

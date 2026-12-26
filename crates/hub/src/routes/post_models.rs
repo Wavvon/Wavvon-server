@@ -178,6 +178,10 @@ pub struct ReplyView {
 /// Create a new post.
 #[derive(Deserialize)]
 pub struct CreatePostRequest {
+    /// The id the client made for this one, a UUID the hub adopts: the same
+    /// request sent again answers with what is stored.
+    #[serde(default)]
+    pub id: Option<String>,
     pub title: String,
     pub body: String,
     /// Ids from `POST /channels/{id}/upload`. Outside URLs are no longer taken.
@@ -209,6 +213,10 @@ pub struct EditPostRequest {
 /// Create a reply in a post's thread.
 #[derive(Deserialize)]
 pub struct CreateReplyRequest {
+    /// The id the client made for this one, a UUID the hub adopts: the same
+    /// request sent again answers with what is stored.
+    #[serde(default)]
+    pub id: Option<String>,
     pub body: String,
     #[serde(default)]
     pub reply_to_id: Option<String>,
@@ -282,6 +290,10 @@ pub struct SearchParams {
 /// Proxied post creation, carrying the asserted author.
 #[derive(Deserialize)]
 pub struct FederatedCreatePostRequest {
+    /// The id the client made for this one, a UUID the hub adopts: the same
+    /// request sent again answers with what is stored.
+    #[serde(default)]
+    pub id: Option<String>,
     pub author_pubkey: String,
     pub title: String,
     pub body: String,
@@ -290,6 +302,10 @@ pub struct FederatedCreatePostRequest {
 /// Proxied reply creation, carrying the asserted author.
 #[derive(Deserialize)]
 pub struct FederatedCreateReplyRequest {
+    /// The id the client made for this one, a UUID the hub adopts: the same
+    /// request sent again answers with what is stored.
+    #[serde(default)]
+    pub id: Option<String>,
     pub author_pubkey: String,
     pub body: String,
     #[serde(default)]

@@ -750,3 +750,22 @@ async fn sessions_expire_unless_used() {
         .await
         .assert_status_unauthorized();
 }
+
+#[tokio::test]
+async fn a_sign_in_this_hub_cannot_read_says_to_update() {
+    let server = common::setup().await;
+    let resp = server
+        .post("/auth/verify")
+        .json(&json!({
+            "public_key": "ab".repeat(32),
+            "challenge": "00",
+            "signature": "00",
+            "subkey_cert": { "master_pubkey": "ab".repeat(32) },
+        }))
+        .await;
+    resp.assert_status(axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        resp.text(),
+        "This version of the app is too old for this hub. Update it, then try again."
+    );
+}

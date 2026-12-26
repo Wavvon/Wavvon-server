@@ -323,6 +323,7 @@ pub async fn dispatch_slash(
             masquerade: None,
             sticker: None,
             components: reply.components.filter(|rows| !rows.is_empty()),
+            poll_id: None,
         };
 
         {
@@ -394,6 +395,7 @@ pub async fn insert_ephemeral_error(
         masquerade: None,
         sticker: None,
         components: None,
+        poll_id: None,
     };
 
     {
@@ -680,6 +682,7 @@ async fn apply_component_response(
             masquerade: None,
             sticker: None,
             components: None,
+            poll_id: None,
         };
 
         {
@@ -742,6 +745,7 @@ async fn load_updated_message(
         components: crate::routes::messages::parse_json(row.8),
         masquerade: crate::routes::messages::parse_json(row.9),
         sticker: None,
+        poll_id: None,
     })
 }
 

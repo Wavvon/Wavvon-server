@@ -837,3 +837,35 @@ async fn a_ws_ticket_opens_one_socket() {
         .unwrap();
     assert_eq!(refused.status(), 401);
 }
+
+/// The member list of everyone else drops a member who is gone, and keeps one
+/// who only closed the app.
+#[tokio::test]
+async fn member_offline_says_when_the_member_is_gone() {
+    let (base, _state, _guard) = start_hub().await;
+    let owner = Identity::generate();
+    let owner_token = authenticate(&base, &owner).await;
+    let away = Identity::generate();
+    let kicked = Identity::generate();
+    let ws_away = connect_ws(&base, &authenticate(&base, &away).await).await;
+    authenticate(&base, &kicked).await;
+    let mut ws_owner = connect_ws(&base, &owner_token).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    drop(ws_away);
+    let evt = wait_for_type(&mut ws_owner, "member_offline").await;
+    assert_eq!(evt["public_key"], away.public_key_hex());
+    assert!(evt.get("left").is_none(), "closing the app is not leaving");
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/moderation/kick"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "target_public_key": kicked.public_key_hex() }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let evt = wait_for_type(&mut ws_owner, "member_offline").await;
+    assert_eq!(evt["public_key"], kicked.public_key_hex());
+    assert_eq!(evt["left"], true);
+}
