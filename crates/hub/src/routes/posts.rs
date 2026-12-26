@@ -407,16 +407,59 @@ pub async fn list_posts_with(
 
 // ── POST /channels/:cid/posts ────────────────────────────────────────────────
 
+async fn created_post(
+    state: &AppState,
+    channel_id: &str,
+    id: &str,
+    viewer: &str,
+    perms: &permissions::UserPermissions,
+) -> Result<(StatusCode, Json<PostDetail>), (StatusCode, String)> {
+    let row = require_post(&state.db, channel_id, id).await?;
+    let can_moderate = perms.has(permissions::FORUM_POSTS_MANAGE);
+    let reactions = load_post_reactions(&state.db, id, viewer).await;
+    let tags = load_post_tags(&state.db, id).await;
+    let attachments =
+        crate::attachments::load_one(&state.db, crate::attachments::Owner::Post, id).await?;
+    let summary = post_to_summary(&row, can_moderate, reactions, tags, attachments);
+    let detail = PostDetail {
+        body: Some(row.body.clone()),
+        replies: Vec::new(),
+        reply_cursor: None,
+        summary,
+    };
+    Ok((StatusCode::CREATED, Json(detail)))
+}
+
 pub async fn create_post(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     Path(channel_id): Path<String>,
     Json(req): Json<CreatePostRequest>,
 ) -> Result<(StatusCode, Json<PostDetail>), (StatusCode, String)> {
+    let id = crate::idempotent::id_or_new(req.id.as_deref())?;
+    let store = store_post(state.clone(), user, channel_id, req, id.clone());
+    crate::idempotent::once(&state.sends, &id, store).await
+}
+
+async fn store_post(
+    state: Arc<AppState>,
+    user: AuthUser,
+    channel_id: String,
+    req: CreatePostRequest,
+    id: String,
+) -> Result<(StatusCode, Json<PostDetail>), (StatusCode, String)> {
     require_forum_channel(&state.db, &channel_id).await?;
 
     let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
     perms.require(permissions::FORUM_POSTS_CREATE)?;
+    let stored = sqlx::query_as("SELECT author_pubkey, channel_id FROM posts WHERE id = $1")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if crate::idempotent::is_repeat(stored, &user.public_key, &channel_id)? {
+        return created_post(&state, &channel_id, &id, &user.public_key, &perms).await;
+    }
     crate::routes::messages::require_may_post(&state, &user.public_key, &channel_id).await?;
 
     let title = req.title.trim().to_string();
@@ -447,7 +490,6 @@ pub async fn create_post(
     )
     .await?;
 
-    let id = Uuid::new_v4().to_string();
     let now = unix_timestamp();
 
     let mut tx = state
@@ -491,20 +533,6 @@ pub async fn create_post(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    let row = require_post(&state.db, &channel_id, &id).await?;
-    let can_moderate = perms.has(permissions::FORUM_POSTS_MANAGE);
-    let reactions = load_post_reactions(&state.db, &id, &user.public_key).await;
-    let tags = load_post_tags(&state.db, &id).await;
-    let attachments =
-        crate::attachments::load_one(&state.db, crate::attachments::Owner::Post, &id).await?;
-    let summary = post_to_summary(&row, can_moderate, reactions, tags, attachments);
-    let detail = PostDetail {
-        body: Some(row.body.clone()),
-        replies: Vec::new(),
-        reply_cursor: None,
-        summary,
-    };
-
     broadcast_forum_event(
         &state,
         &channel_id,
@@ -515,7 +543,7 @@ pub async fn create_post(
         }),
     );
 
-    Ok((StatusCode::CREATED, Json(detail)))
+    created_post(&state, &channel_id, &id, &user.public_key, &perms).await
 }
 
 // ── GET /channels/:cid/posts/:pid ───────────────────────────────────────────
@@ -785,11 +813,39 @@ pub async fn delete_post(
 
 // ── POST /channels/:cid/posts/:pid/replies ───────────────────────────────────
 
+async fn created_reply(
+    state: &AppState,
+    post_id: &str,
+    id: &str,
+    viewer: &str,
+    perms: &permissions::UserPermissions,
+) -> Result<(StatusCode, Json<ReplyView>), (StatusCode, String)> {
+    let reply_row = require_reply(&state.db, post_id, id).await?;
+    let can_moderate = perms.has(permissions::FORUM_POSTS_MANAGE);
+    let reactions = load_reply_reactions(&state.db, id, viewer).await;
+    let attachments =
+        crate::attachments::load_one(&state.db, crate::attachments::Owner::Reply, id).await?;
+    let view = reply_to_view(&reply_row, can_moderate, reactions, attachments);
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
 pub async fn create_reply(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     Path((channel_id, post_id)): Path<(String, String)>,
     Json(req): Json<CreateReplyRequest>,
+) -> Result<(StatusCode, Json<crate::routes::post_models::ReplyView>), (StatusCode, String)> {
+    let id = crate::idempotent::id_or_new(req.id.as_deref())?;
+    let store = store_reply(state.clone(), user, (channel_id, post_id), req, id.clone());
+    crate::idempotent::once(&state.sends, &id, store).await
+}
+
+async fn store_reply(
+    state: Arc<AppState>,
+    user: AuthUser,
+    (channel_id, post_id): (String, String),
+    req: CreateReplyRequest,
+    id: String,
 ) -> Result<(StatusCode, Json<crate::routes::post_models::ReplyView>), (StatusCode, String)> {
     require_forum_channel(&state.db, &channel_id).await?;
 
@@ -799,6 +855,14 @@ pub async fn create_reply(
     // checks across two resolvers.
     let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
     perms.require(permissions::MESSAGES_SEND)?;
+    let stored = sqlx::query_as("SELECT author_pubkey, post_id FROM post_replies WHERE id = $1")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if crate::idempotent::is_repeat(stored, &user.public_key, &post_id)? {
+        return created_reply(&state, &post_id, &id, &user.public_key, &perms).await;
+    }
     crate::routes::messages::require_may_post(&state, &user.public_key, &channel_id).await?;
 
     let row = require_post(&state.db, &channel_id, &post_id).await?;
@@ -837,7 +901,6 @@ pub async fn create_reply(
     )
     .await?;
 
-    let id = Uuid::new_v4().to_string();
     let now = unix_timestamp();
 
     let mut tx = state
@@ -879,13 +942,6 @@ pub async fn create_reply(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    let reply_row = require_reply(&state.db, &post_id, &id).await?;
-    let can_moderate = perms.has(permissions::FORUM_POSTS_MANAGE);
-    let reactions = load_reply_reactions(&state.db, &id, &user.public_key).await;
-    let attachments =
-        crate::attachments::load_one(&state.db, crate::attachments::Owner::Reply, &id).await?;
-    let view = reply_to_view(&reply_row, can_moderate, reactions, attachments);
-
     broadcast_forum_event(
         &state,
         &channel_id,
@@ -897,7 +953,7 @@ pub async fn create_reply(
         }),
     );
 
-    Ok((StatusCode::CREATED, Json(view)))
+    created_reply(&state, &post_id, &id, &user.public_key, &perms).await
 }
 
 // ── PATCH /channels/:cid/posts/:pid/replies/:rid ─────────────────────────────
@@ -1686,6 +1742,27 @@ pub(crate) async fn refuse_local_author(
     Ok(())
 }
 
+async fn created_federated_post(
+    state: &AppState,
+    channel_id: &str,
+    id: &str,
+) -> Result<(StatusCode, Json<PostDetail>), (StatusCode, String)> {
+    let row = require_post(&state.db, channel_id, id).await?;
+    // A freshly-created post is never a moderation-hidden tombstone, so the
+    // viewer_can_moderate flag has no effect here. No tags -- forum.md §10.4:
+    // `FederatedCreatePostRequest` carries no tag field, so a remote-hub
+    // create can never assign the owner's tags. The owner's own
+    // `manage_posts` mods can tag it locally afterward.
+    let summary = post_to_summary(&row, false, Vec::new(), Vec::new(), Vec::new());
+    let detail = PostDetail {
+        body: Some(row.body.clone()),
+        replies: Vec::new(),
+        reply_cursor: None,
+        summary,
+    };
+    Ok((StatusCode::CREATED, Json(detail)))
+}
+
 pub async fn federated_create_post(
     State(state): State<Arc<AppState>>,
     peer: PeerHub,
@@ -1693,11 +1770,32 @@ pub async fn federated_create_post(
     Path(channel_id): Path<String>,
     Json(req): Json<FederatedCreatePostRequest>,
 ) -> Result<(StatusCode, Json<PostDetail>), (StatusCode, String)> {
+    let id = crate::idempotent::id_or_new(req.id.as_deref())?;
+    let store = store_federated_post(state.clone(), peer, headers, channel_id, req, id.clone());
+    crate::idempotent::once(&state.sends, &id, store).await
+}
+
+async fn store_federated_post(
+    state: Arc<AppState>,
+    peer: PeerHub,
+    headers: HeaderMap,
+    channel_id: String,
+    req: FederatedCreatePostRequest,
+    id: String,
+) -> Result<(StatusCode, Json<PostDetail>), (StatusCode, String)> {
     require_forum_channel(&state.db, &channel_id).await?;
 
     federated_visitor_permissions(&state, &peer, &headers, &channel_id)
         .await?
         .require(permissions::FORUM_POSTS_CREATE)?;
+    let stored = sqlx::query_as("SELECT author_pubkey, channel_id FROM posts WHERE id = $1")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if crate::idempotent::is_repeat(stored, req.author_pubkey.trim(), &channel_id)? {
+        return created_federated_post(&state, &channel_id, &id).await;
+    }
     check_forum_federated_rate_limit(&state, &peer.public_key)?;
 
     let author_pubkey = req.author_pubkey.trim().to_string();
@@ -1717,7 +1815,6 @@ pub async fn federated_create_post(
         return Err((StatusCode::BAD_REQUEST, "body_required".to_string()));
     }
 
-    let id = Uuid::new_v4().to_string();
     let now = unix_timestamp();
 
     sqlx::query(
@@ -1736,20 +1833,6 @@ pub async fn federated_create_post(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    let row = require_post(&state.db, &channel_id, &id).await?;
-    // A freshly-created post is never a moderation-hidden tombstone, so the
-    // viewer_can_moderate flag has no effect here. No tags -- forum.md §10.4:
-    // `FederatedCreatePostRequest` carries no tag field, so a remote-hub
-    // create can never assign the owner's tags. The owner's own
-    // `manage_posts` mods can tag it locally afterward.
-    let summary = post_to_summary(&row, false, Vec::new(), Vec::new(), Vec::new());
-    let detail = PostDetail {
-        body: Some(row.body.clone()),
-        replies: Vec::new(),
-        reply_cursor: None,
-        summary,
-    };
-
     broadcast_forum_event(
         &state,
         &channel_id,
@@ -1760,10 +1843,20 @@ pub async fn federated_create_post(
         }),
     );
 
-    Ok((StatusCode::CREATED, Json(detail)))
+    created_federated_post(&state, &channel_id, &id).await
 }
 
 // ── POST /federation/forum/channels/:cid/posts/:pid/replies ─────────────────
+
+async fn created_federated_reply(
+    state: &AppState,
+    post_id: &str,
+    id: &str,
+) -> Result<(StatusCode, Json<ReplyView>), (StatusCode, String)> {
+    let reply_row = require_reply(&state.db, post_id, id).await?;
+    let view = reply_to_view(&reply_row, false, Vec::new(), Vec::new());
+    Ok((StatusCode::CREATED, Json(view)))
+}
 
 pub async fn federated_create_reply(
     State(state): State<Arc<AppState>>,
@@ -1772,11 +1865,39 @@ pub async fn federated_create_reply(
     Path((channel_id, post_id)): Path<(String, String)>,
     Json(req): Json<FederatedCreateReplyRequest>,
 ) -> Result<(StatusCode, Json<ReplyView>), (StatusCode, String)> {
+    let id = crate::idempotent::id_or_new(req.id.as_deref())?;
+    let store = store_federated_reply(
+        state.clone(),
+        peer,
+        headers,
+        (channel_id, post_id),
+        req,
+        id.clone(),
+    );
+    crate::idempotent::once(&state.sends, &id, store).await
+}
+
+async fn store_federated_reply(
+    state: Arc<AppState>,
+    peer: PeerHub,
+    headers: HeaderMap,
+    (channel_id, post_id): (String, String),
+    req: FederatedCreateReplyRequest,
+    id: String,
+) -> Result<(StatusCode, Json<ReplyView>), (StatusCode, String)> {
     require_forum_channel(&state.db, &channel_id).await?;
 
     federated_visitor_permissions(&state, &peer, &headers, &channel_id)
         .await?
         .require(permissions::MESSAGES_SEND)?;
+    let stored = sqlx::query_as("SELECT author_pubkey, post_id FROM post_replies WHERE id = $1")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if crate::idempotent::is_repeat(stored, req.author_pubkey.trim(), &post_id)? {
+        return created_federated_reply(&state, &post_id, &id).await;
+    }
     check_forum_federated_rate_limit(&state, &peer.public_key)?;
 
     let post_row = require_post(&state.db, &channel_id, &post_id).await?;
@@ -1813,7 +1934,6 @@ pub async fn federated_create_reply(
         }
     }
 
-    let id = Uuid::new_v4().to_string();
     let now = unix_timestamp();
 
     sqlx::query(
@@ -1840,9 +1960,6 @@ pub async fn federated_create_reply(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    let reply_row = require_reply(&state.db, &post_id, &id).await?;
-    let view = reply_to_view(&reply_row, false, Vec::new(), Vec::new());
-
     broadcast_forum_event(
         &state,
         &channel_id,
@@ -1854,7 +1971,7 @@ pub async fn federated_create_reply(
         }),
     );
 
-    Ok((StatusCode::CREATED, Json(view)))
+    created_federated_reply(&state, &post_id, &id).await
 }
 
 // ── Federated reactions: add/remove, on a post or a reply ──────────────────

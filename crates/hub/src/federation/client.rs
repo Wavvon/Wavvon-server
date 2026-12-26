@@ -164,12 +164,14 @@ impl FederationClient {
         token: &str,
         vouch: &Vouch<'_>,
         channel_id: &str,
+        id: Option<&str>,
         content: &str,
         attachment_ids: &[String],
         sticker_id: Option<&str>,
     ) -> Result<MessageResponse> {
         let alliance_id = vouch.alliance_id;
-        let mut body = serde_json::json!({ "content": content, "attachment_ids": attachment_ids });
+        let mut body =
+            serde_json::json!({ "id": id, "content": content, "attachment_ids": attachment_ids });
         if let Some(id) = sticker_id {
             body["sticker_id"] = serde_json::json!(id);
         }
@@ -380,6 +382,7 @@ impl FederationClient {
         token: &str,
         vouch: &Vouch<'_>,
         channel_id: &str,
+        id: Option<&str>,
         author_pubkey: &str,
         title: &str,
         body: &str,
@@ -390,6 +393,7 @@ impl FederationClient {
             )))
             .bearer_auth(token)
             .json(&serde_json::json!({
+                "id": id,
                 "author_pubkey": author_pubkey,
                 "title": title,
                 "body": body,
@@ -571,6 +575,7 @@ impl FederationClient {
         vouch: &Vouch<'_>,
         channel_id: &str,
         post_id: &str,
+        id: Option<&str>,
         author_pubkey: &str,
         body: &str,
         reply_to_id: Option<&str>,
@@ -581,6 +586,7 @@ impl FederationClient {
             )))
             .bearer_auth(token)
             .json(&serde_json::json!({
+                "id": id,
                 "author_pubkey": author_pubkey,
                 "body": body,
                 "reply_to_id": reply_to_id,

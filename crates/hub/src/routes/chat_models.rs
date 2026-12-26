@@ -178,6 +178,10 @@ pub struct Attachment {
 
 #[derive(Serialize, Deserialize)]
 pub struct SendMessageRequest {
+    /// The id the client made for this one, a UUID the hub adopts: the same
+    /// request sent again answers with what is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub content: String,
     /// Ids from `POST /channels/{id}/upload`, shown in this order.
     #[serde(default)]
@@ -313,6 +317,10 @@ pub struct MessageResponse {
     /// The sticker sent with this message, persisted as `messages.sticker_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticker: Option<crate::routes::stickers::StickerRef>,
+    /// The poll this message is the card of. Two polls can share a question
+    /// and a second, so the card has to name its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1047,6 +1055,8 @@ pub enum WsServerMessage {
     },
 
     /// Live vote-tally update broadcast after every vote upsert.
+    #[serde(rename = "poll_deleted")]
+    PollDeleted { channel_id: String, poll_id: String },
     #[serde(rename = "poll_vote_updated")]
     PollVoteUpdated {
         channel_id: String,

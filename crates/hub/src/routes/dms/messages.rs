@@ -32,11 +32,56 @@ use super::models::{
     DmMessageRow,
 };
 
+macro_rules! dm_select {
+    () => {
+        "SELECT m.id, m.conversation_id, m.sender,
+                COALESCE(NULLIF(u.display_name, ''), cm.display_name) AS sender_name,
+                m.content, m.attachments, m.created_at,
+                COALESCE(m.is_encrypted, FALSE) AS is_encrypted,
+                m.ciphertext_json,
+                EXISTS (
+                    SELECT 1 FROM dm_outbox o
+                    WHERE o.message_id = m.id AND NOT COALESCE(o.mirror, FALSE)
+                    HAVING bool_and(o.bounced_at IS NOT NULL)
+                ) AS delivery_failed
+         FROM dm_messages m
+         LEFT JOIN users u ON u.public_key = m.sender
+         LEFT JOIN conversation_members cm
+                ON cm.conversation_id = m.conversation_id AND cm.public_key = m.sender"
+    };
+}
+
+/// The id is the sender's: signed in an encrypted message and in a signed
+/// plaintext one.
 pub async fn send_dm(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
     Path(conversation_id): Path<String>,
     Json(req): Json<SendDmRequest>,
+) -> Result<(StatusCode, Json<DmMessageResponse>), (StatusCode, String)> {
+    let id = match &req.encrypted_envelope {
+        Some(env) => env.message_id.clone(),
+        None => match &req.message_id {
+            Some(id) if Uuid::parse_str(id).is_err() => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "message_id must be a UUID".to_string(),
+                ))
+            }
+            Some(id) => id.clone(),
+            None => Uuid::new_v4().to_string(),
+        },
+    };
+    let store = store_dm(state.clone(), user, conversation_id, req, id.clone());
+    crate::idempotent::once(&state.sends, &id, store).await
+}
+
+async fn store_dm(
+    state: Arc<AppState>,
+    user: AuthUser,
+    conversation_id: String,
+    req: SendDmRequest,
+    message_id: String,
 ) -> Result<(StatusCode, Json<DmMessageResponse>), (StatusCode, String)> {
     let members = load_members(&state, &conversation_id).await?;
     if !members.iter().any(|m| m.public_key == user.public_key) {
@@ -50,6 +95,20 @@ pub async fn send_dm(
     // even when they hold an active session token obtained before the ban.
     if crate::routes::moderation::is_federated_banned(&state.db, &user.public_key).await? {
         return Err((StatusCode::FORBIDDEN, "Access denied".to_string()));
+    }
+
+    let stored = sqlx::query_as("SELECT sender, conversation_id FROM dm_messages WHERE id = $1")
+        .bind(&message_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if crate::idempotent::is_repeat(stored, &user.public_key, &conversation_id)? {
+        let row = sqlx::query_as::<_, DmMessageRow>(concat!(dm_select!(), " WHERE m.id = $1"))
+            .bind(&message_id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        return Ok((StatusCode::CREATED, Json(dm_response(row))));
     }
 
     // 30 messages per 60 seconds per user
@@ -83,7 +142,7 @@ pub async fn send_dm(
             return Ok((
                 StatusCode::CREATED,
                 Json(DmMessageResponse {
-                    id: uuid::Uuid::new_v4().to_string(),
+                    id: message_id,
                     conversation_id,
                     sender: user.public_key,
                     sender_name: None,
@@ -215,21 +274,15 @@ pub async fn send_dm(
     // longer federated.
     let hub_now = crate::auth::handlers::unix_timestamp();
     let signs_plaintext = !is_encrypted && req.plaintext_signature.is_some();
-    let (message_id, now) = match (signs_plaintext, req.message_id.as_deref(), req.created_at) {
-        (true, Some(id), Some(at)) => {
-            if Uuid::parse_str(id).is_err() {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "message_id must be a UUID".to_string(),
-                ));
-            }
+    let now = match (signs_plaintext, &req.message_id, req.created_at) {
+        (true, Some(_), Some(at)) => {
             if (at - hub_now).abs() > PLAINTEXT_CLOCK_SKEW_SECS {
                 return Err((
                     StatusCode::BAD_REQUEST,
                     "This device's clock and the hub's do not agree. Check the time on the device, then try again.".to_string(),
                 ));
             }
-            (id.to_string(), at)
+            at
         }
         (true, _, _) => {
             return Err((
@@ -238,15 +291,7 @@ pub async fn send_dm(
                     .to_string(),
             ))
         }
-        // The id of an encrypted message is the sender's: it is signed, and it
-        // is what dedupes mirror copies.
-        (false, _, _) => (
-            req.encrypted_envelope
-                .as_ref()
-                .map(|e| e.message_id.clone())
-                .unwrap_or_else(|| Uuid::new_v4().to_string()),
-            hub_now,
-        ),
+        (false, _, _) => hub_now,
     };
 
     if is_encrypted {
@@ -276,7 +321,7 @@ pub async fn send_dm(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
         .rows_affected();
         if inserted == 0 {
-            return Err((StatusCode::CONFLICT, "message_id_taken".to_string()));
+            return Err((StatusCode::CONFLICT, "id_taken".to_string()));
         }
     } else {
         let content = req.content.as_deref().unwrap_or("");
@@ -513,28 +558,15 @@ pub async fn list_dm_messages(
     // Newest `limit` rows (optionally older than the cursor), then flipped
     // back to ascending — the clients render oldest-first and prepend when
     // paging backwards.
-    let mut rows = sqlx::query_as::<_, DmMessageRow>(
-        "SELECT m.id, m.conversation_id, m.sender,
-                COALESCE(NULLIF(u.display_name, ''), cm.display_name) AS sender_name,
-                m.content, m.attachments, m.created_at,
-                COALESCE(m.is_encrypted, FALSE) AS is_encrypted,
-                m.ciphertext_json,
-                EXISTS (
-                    SELECT 1 FROM dm_outbox o
-                    WHERE o.message_id = m.id AND NOT COALESCE(o.mirror, FALSE)
-                    HAVING bool_and(o.bounced_at IS NOT NULL)
-                ) AS delivery_failed
-         FROM dm_messages m
-         LEFT JOIN users u ON u.public_key = m.sender
-         LEFT JOIN conversation_members cm
-                ON cm.conversation_id = m.conversation_id AND cm.public_key = m.sender
-         WHERE m.conversation_id = $1
+    let mut rows = sqlx::query_as::<_, DmMessageRow>(concat!(
+        dm_select!(),
+        " WHERE m.conversation_id = $1
            AND ($2::text IS NULL OR (m.created_at, m.seq) <
                 ((SELECT created_at FROM dm_messages WHERE id = $2),
                  (SELECT seq FROM dm_messages WHERE id = $2)))
          ORDER BY m.created_at DESC, m.seq DESC
-         LIMIT $3",
-    )
+         LIMIT $3"
+    ))
     .bind(&conversation_id)
     .bind(params.cursor.as_deref())
     .bind(limit)
@@ -543,31 +575,27 @@ pub async fn list_dm_messages(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     rows.reverse();
 
-    let mut responses = Vec::with_capacity(rows.len());
-    for r in rows {
-        let is_enc = r.is_encrypted;
-        let encrypted_envelope = if is_enc {
-            r.ciphertext_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<wavvon_identity::DmEnvelopeV3>(s).ok())
-        } else {
-            None
-        };
-        responses.push(DmMessageResponse {
-            id: r.id,
-            conversation_id: r.conversation_id,
-            sender: r.sender,
-            sender_name: r.sender_name,
-            content: r.content,
-            created_at: r.created_at,
-            attachments: parse_dm_attachments(r.attachments),
-            delivery_failed: r.delivery_failed,
-            is_encrypted: is_enc,
-            encrypted_envelope,
-        });
-    }
+    Ok(Json(rows.into_iter().map(dm_response).collect()))
+}
 
-    Ok(Json(responses))
+fn dm_response(r: DmMessageRow) -> DmMessageResponse {
+    let encrypted_envelope = r
+        .ciphertext_json
+        .as_deref()
+        .filter(|_| r.is_encrypted)
+        .and_then(|s| serde_json::from_str::<wavvon_identity::DmEnvelopeV3>(s).ok());
+    DmMessageResponse {
+        id: r.id,
+        conversation_id: r.conversation_id,
+        sender: r.sender,
+        sender_name: r.sender_name,
+        content: r.content,
+        created_at: r.created_at,
+        attachments: parse_dm_attachments(r.attachments),
+        delivery_failed: r.delivery_failed,
+        is_encrypted: r.is_encrypted,
+        encrypted_envelope,
+    }
 }
 
 /// Hub-to-hub DM delivery endpoint.

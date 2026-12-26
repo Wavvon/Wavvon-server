@@ -64,6 +64,7 @@ mod hub_languages_flow;
 mod hub_theme_flow;
 mod hub_updated_broadcast_flow;
 mod hub_wizard_flow;
+mod idempotent_flow;
 mod identity_flow;
 mod incoming_webhooks_flow;
 mod internal_error_body_flow;

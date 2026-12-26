@@ -186,6 +186,14 @@ reaches `Settings`.
 
 ## Non-obvious constraints
 
+**Every write a user sends is idempotent.** The client makes the UUID and the
+hub adopts it as the id of the row. The same id from the same author in the
+same place answers with what is stored: no second row, broadcast, notification
+or count; an id that belongs to someone else, or somewhere else, is a 409. A
+relay passes the id on. For any new write, ask what happens when the request
+arrives twice, and test it. In the same way, a thing that refers to another
+carries its id: never leave a client to match by text or by time.
+
 **CI's clippy can be newer than yours, and it fails the build.** `build.yml`
 uses `dtolnay/rust-toolchain@…  # stable`, so it picks up new lints the day
 they land. A local toolchain a few weeks old gives a clean

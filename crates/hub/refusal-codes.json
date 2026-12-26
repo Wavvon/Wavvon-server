@@ -1328,8 +1328,12 @@
     "template": "message_id must be the sender's fresh UUID"
   },
   {
-    "code": "message_id_taken",
-    "template": "message_id_taken"
+    "code": "id_must_be_a_uuid",
+    "template": "id must be a UUID"
+  },
+  {
+    "code": "id_taken",
+    "template": "id_taken"
   },
   {
     "code": "message_is_not_in_this_channel",
