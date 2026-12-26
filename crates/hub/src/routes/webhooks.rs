@@ -74,6 +74,9 @@ fn new_secret_token() -> String {
 
 #[derive(Deserialize)]
 pub struct WebhookPostRequest {
+    /// A UUID made by the caller: the same post sent again is stored once.
+    #[serde(default)]
+    pub id: Option<String>,
     pub content: String,
     #[serde(default)]
     pub username: Option<String>,
@@ -292,6 +295,18 @@ pub async fn post_webhook_message(
     Path((webhook_id, token)): Path<(String, String)>,
     Json(req): Json<WebhookPostRequest>,
 ) -> Result<Json<WebhookPostResponse>, (StatusCode, String)> {
+    let id = crate::idempotent::id_or_new(req.id.as_deref())?;
+    let store = store_webhook_message(state.clone(), webhook_id, token, req, id.clone());
+    crate::idempotent::once(&state.sends, &id, store).await
+}
+
+async fn store_webhook_message(
+    state: Arc<AppState>,
+    webhook_id: String,
+    token: String,
+    req: WebhookPostRequest,
+    msg_id: String,
+) -> Result<Json<WebhookPostResponse>, (StatusCode, String)> {
     // Look up webhook.
     #[derive(sqlx::FromRow)]
     struct WebhookRow {
@@ -347,12 +362,20 @@ pub async fn post_webhook_message(
         ));
     }
 
+    let stored = sqlx::query_as("SELECT sender, channel_id FROM messages WHERE id = $1")
+        .bind(&msg_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if crate::idempotent::is_repeat(stored, &webhook_id, &webhook.channel_id)? {
+        return Ok(Json(WebhookPostResponse { id: msg_id }));
+    }
+
     let content = req.content.trim();
     if content.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "content is required".to_string()));
     }
 
-    let msg_id = Uuid::new_v4().to_string();
     let now = crate::auth::handlers::unix_timestamp_ms();
 
     // The sender identity is the webhook id (which has a users row). A
@@ -418,6 +441,7 @@ pub async fn post_webhook_message(
         components: None,
         masquerade,
         sticker: None,
+        poll_id: None,
     };
 
     {

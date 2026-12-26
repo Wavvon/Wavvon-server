@@ -601,8 +601,10 @@ pub async fn post_approval_request(
     Ok(Json(serde_json::json!({ "delivered": delivered })))
 }
 
-/// The home hubs of a friend: from the designation this hub holds, else from
-/// the hubs the master named, each verified against the friend's own chain.
+/// The home hubs of a friend: from the designation this hub holds, else read
+/// from the hubs the master named and verified against the friend's own chain.
+/// When none of those answers with one, the hubs the master named themselves:
+/// one that is down now is asked again later.
 async fn friend_hubs(state: &AppState, friend_id: &str, hints: &[String]) -> Vec<String> {
     if let Ok(Some(list)) = recovery::load_designation(&state.db, friend_id).await {
         return list.hubs;
@@ -625,7 +627,7 @@ async fn friend_hubs(state: &AppState, friend_id: &str, hints: &[String]) -> Vec
             return list.hubs;
         }
     }
-    Vec::new()
+    hints.to_vec()
 }
 
 /// Tells the members who decide admin approvals here (`identity.recovery.approve`,
@@ -683,8 +685,8 @@ pub async fn notify_admins(state: &Arc<AppState>, stored: &StoredRequest) {
 }
 
 /// Asks every friend guardian of the policy to approve a request this hub
-/// runs. One whose home hubs are unknown is not asked, and the master sees
-/// which factors were proven.
+/// runs. One with no known hub is not asked, and the master sees which factors
+/// were proven.
 pub async fn notify_friends(state: &Arc<AppState>, stored: &StoredRequest) {
     let identity_id = &stored.request.identity_id;
     let Ok(Some(policy)) = way_back::policy_of(&state.db, &stored.request).await else {

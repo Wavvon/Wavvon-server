@@ -19,6 +19,10 @@ use crate::state::AppState;
 
 #[derive(Deserialize, Serialize)]
 pub struct CreateEventRequest {
+    /// The id the client made for this one, a UUID the hub adopts: the same
+    /// request sent again answers with what is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// The anchor channel. Taken from the path on an alliance route.
     #[serde(default)]
     pub channel_id: String,
@@ -307,6 +311,7 @@ async fn post_card_message(
         masquerade: None,
         sticker: None,
         components: None,
+        poll_id: None,
     };
 
     let ws_msg = WsServerMessage::ChatMessage {
@@ -571,11 +576,44 @@ pub async fn create_event(
 /// member, with the name it gave them: the cards go out under that hub,
 /// headed by that name.
 pub(crate) async fn insert_event(
-    state: &AppState,
+    state: &Arc<AppState>,
     req: CreateEventRequest,
     creator: &str,
     relayed_by: Option<(&str, Option<&str>)>,
 ) -> Result<EventResponse, (StatusCode, String)> {
+    let id = crate::idempotent::id_or_new(req.id.as_deref())?;
+    let store = {
+        let (state, id, creator) = (state.clone(), id.clone(), creator.to_string());
+        let relayed_by = relayed_by.map(|(hub, l)| (hub.to_string(), l.map(str::to_string)));
+        async move {
+            let relayed_by = relayed_by.as_ref().map(|(hub, l)| (&**hub, l.as_deref()));
+            store_event(&state, id, req, &creator, relayed_by).await
+        }
+    };
+    crate::idempotent::once(&state.sends, &id, store).await
+}
+
+async fn store_event(
+    state: &AppState,
+    id: String,
+    req: CreateEventRequest,
+    creator: &str,
+    relayed_by: Option<(&str, Option<&str>)>,
+) -> Result<EventResponse, (StatusCode, String)> {
+    let stored: Option<EventResponse> = sqlx::query_as(
+        "SELECT id, channel_id, creator_pubkey, title, description, starts_at, ends_at, location, created_at, reminder_minutes, reminder_sent_at, hub_wide, propagate_to_children
+         FROM hub_events WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if let Some(event) = stored {
+        let row = Some((event.creator_pubkey.clone(), event.channel_id.clone()));
+        crate::idempotent::is_repeat(row, creator, &req.channel_id)?;
+        return Ok(event);
+    }
+
     if req.title.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "title is required".to_string()));
     }
@@ -586,7 +624,6 @@ pub(crate) async fn insert_event(
         }
     }
 
-    let id = Uuid::new_v4().to_string();
     let now = crate::auth::handlers::unix_timestamp();
     let description = req.description.unwrap_or_default();
 

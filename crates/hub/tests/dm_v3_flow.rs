@@ -166,8 +166,17 @@ async fn a_message_covering_every_device_is_stored_once_under_the_senders_id() {
     );
     assert_eq!(rows[0]["id"], env["message_id"]);
 
-    // The same id twice is refused, not stored twice.
-    p.send(&env).await.assert_status(StatusCode::CONFLICT);
+    // Sent again after a lost answer, it is the message already stored.
+    let again = p.send(&env).await;
+    again.assert_status(StatusCode::CREATED);
+    let again: Value = again.json();
+    assert_eq!(again["id"], sent["id"]);
+    assert_eq!(again["encrypted_envelope"], sent["encrypted_envelope"]);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dm_messages")
+        .fetch_one(&p.server.state().db)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
 }
 
 #[tokio::test]

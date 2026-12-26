@@ -393,7 +393,7 @@ pub async fn accept_request(
         _ => {}
     }
     if origin == Origin::Direct && (req.opened_at as i64 - now).abs() > OPEN_SKEW_SECS {
-        return Err(bad("opened_at is too far from this hub's clock"));
+        return Err(bad("This device's clock and the hub's do not agree. Check the time on the device, then try again."));
     }
     if chain
         .records()

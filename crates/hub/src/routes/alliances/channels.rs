@@ -579,6 +579,7 @@ pub async fn post_alliance_channel_message(
                 member: &user.public_key,
             },
             &channel_id,
+            req.id.as_deref(),
             &prefixed,
             // Uploaded through this hub to the owning hub already
             // (`upload_alliance_attachment`): these are its ids.
@@ -875,6 +876,7 @@ pub async fn post_alliance_forum_post(
                 member: &user.public_key,
             },
             &channel_id,
+            req.id.as_deref(),
             &user.public_key,
             &req.title,
             &req.body,
@@ -929,6 +931,7 @@ pub async fn post_alliance_forum_reply(
             },
             &channel_id,
             &post_id,
+            req.id.as_deref(),
             &user.public_key,
             &req.body,
             req.reply_to_id.as_deref(),
@@ -1699,7 +1702,7 @@ pub async fn get_alliance_channel_messages(
         let rows = sqlx::query_as::<_, LocalMessageRow>(
             "SELECT m.id, m.channel_id, m.sender, u.display_name as sender_name,
                     m.content, m.created_at, m.edited_at, m.embeds, m.game,
-                    m.masquerade, m.reply_to, m.sticker_id
+                    m.masquerade, m.reply_to, m.sticker_id, m.poll_id
              FROM messages m LEFT JOIN users u ON m.sender = u.public_key
              WHERE m.channel_id = $1
                AND m.visible_to_pubkey IS NULL
@@ -1762,6 +1765,7 @@ pub async fn get_alliance_channel_messages(
                 // Like reply context: shown on the owning hub, where a click
                 // has an app to reach.
                 components: None,
+                poll_id: r.poll_id,
             });
         }
         return Ok(Json(out));

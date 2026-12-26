@@ -47,6 +47,7 @@ pub(super) struct LocalMessageRow {
     pub masquerade: Option<String>,
     pub reply_to: Option<String>,
     pub sticker_id: Option<String>,
+    pub poll_id: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]

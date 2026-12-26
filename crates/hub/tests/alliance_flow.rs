@@ -3807,6 +3807,7 @@ async fn a_poll_in_a_shared_channel_is_created_and_voted_from_an_allied_hub() {
         text.id
     );
     let poll_body = json!({
+        "id": "7f0c6a52-6d0e-4c0f-9d53-1f1f0a3c2b11",
         "question": "Sabato o domenica?",
         "options": [{ "id": "sab", "text": "Sabato" }, { "id": "dom", "text": "Domenica" }],
     });
@@ -3852,6 +3853,11 @@ async fn a_poll_in_a_shared_channel_is_created_and_voted_from_an_allied_hub() {
     let resp = create().await.unwrap();
     assert_eq!(resp.status(), 201);
     let poll: serde_json::Value = resp.json().await.unwrap();
+
+    // Sent again through hub B, it is the same poll on hub A.
+    let again: serde_json::Value = create().await.unwrap().json().await.unwrap();
+    assert_eq!(again, poll);
+    assert_eq!(poll["id"], poll_body["id"]);
     let poll_id = poll["id"].as_str().unwrap().to_string();
     let b_key = poll["creator_pubkey"].as_str().unwrap().to_string();
     assert_ne!(b_key, user_a.public_key_hex());
@@ -3867,9 +3873,13 @@ async fn a_poll_in_a_shared_channel_is_created_and_voted_from_an_allied_hub() {
         .await
         .unwrap();
     assert!(
-        cards.as_array().unwrap().iter().any(|m| m["content"]
-            .as_str()
-            .is_some_and(|c| c.starts_with('[') && c.ends_with("] **Poll:** Sabato o domenica?"))),
+        cards
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"].as_str().is_some_and(
+                |c| c.starts_with('[') && c.ends_with("] **Poll:** Sabato o domenica?")
+            ) && m["poll_id"] == poll["id"]),
         "no named card in {cards}"
     );
 

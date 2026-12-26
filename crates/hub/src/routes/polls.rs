@@ -25,6 +25,10 @@ pub struct PollOption {
 
 #[derive(Deserialize, Serialize)]
 pub struct CreatePollRequest {
+    /// The id the client made for this one, a UUID the hub adopts: the same
+    /// request sent again answers with what is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub question: String,
     pub options: Vec<PollOption>,
     #[serde(default)]
@@ -141,26 +145,28 @@ async fn load_poll_totals(
 }
 
 /// Insert a card message for the poll into the channel and broadcast via WS.
-/// `sender` has a users row here (a member, or the relaying peer hub).
+/// `sender` has a users row here (a member, or the relaying peer hub). `now` is
+/// the poll's own time, in milliseconds: clients pair the card with it.
 async fn post_poll_card(
     state: &AppState,
     channel_id: &str,
     sender: &str,
     label: Option<&str>,
     poll: &PollResponse,
+    now: i64,
 ) -> Result<(), (StatusCode, String)> {
     let content = format!("{}**Poll:** {}", label.unwrap_or(""), poll.question);
     let msg_id = Uuid::new_v4().to_string();
-    let now = crate::auth::handlers::unix_timestamp_ms();
 
     sqlx::query(
-        "INSERT INTO messages (id, channel_id, sender, content, created_at) VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO messages (id, channel_id, sender, content, created_at, poll_id) VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(&msg_id)
     .bind(channel_id)
     .bind(sender)
     .bind(&content)
     .bind(now)
+    .bind(&poll.id)
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -183,6 +189,7 @@ async fn post_poll_card(
         masquerade: None,
         sticker: None,
         components: None,
+        poll_id: Some(poll.id.clone()),
     };
 
     let ws_msg = WsServerMessage::ChatMessage {
@@ -234,7 +241,30 @@ pub async fn create_poll(
 /// users row here, so the card goes out under the relaying hub, headed by the
 /// member's name as that hub gave it (`card_label`), as an alliance message is.
 pub(crate) async fn insert_poll(
+    state: &Arc<AppState>,
+    channel_id: &str,
+    creator: &str,
+    card_sender: &str,
+    card_label: Option<&str>,
+    req: CreatePollRequest,
+) -> Result<PollResponse, (StatusCode, String)> {
+    let id = crate::idempotent::id_or_new(req.id.as_deref())?;
+    let store = {
+        let (state, id) = (state.clone(), id.clone());
+        let (channel_id, creator) = (channel_id.to_string(), creator.to_string());
+        let card_sender = card_sender.to_string();
+        let card_label = card_label.map(str::to_string);
+        async move {
+            let label = card_label.as_deref();
+            store_poll(&state, id, &channel_id, &creator, &card_sender, label, req).await
+        }
+    };
+    crate::idempotent::once(&state.sends, &id, store).await
+}
+
+async fn store_poll(
     state: &AppState,
+    id: String,
     channel_id: &str,
     creator: &str,
     card_sender: &str,
@@ -250,6 +280,20 @@ pub(crate) async fn insert_poll(
         return Err((StatusCode::NOT_FOUND, "Channel not found".to_string()));
     }
 
+    let stored: Option<PollResponse> = sqlx::query_as(
+        "SELECT id, channel_id, creator_pubkey, question, options, ends_at, max_choices, created_at
+         FROM polls WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if let Some(poll) = stored {
+        let row = Some((poll.creator_pubkey.clone(), poll.channel_id.clone()));
+        crate::idempotent::is_repeat(row, creator, channel_id)?;
+        return Ok(poll);
+    }
+
     if req.question.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "question is required".to_string()));
     }
@@ -260,8 +304,8 @@ pub(crate) async fn insert_poll(
         ));
     }
 
-    let id = Uuid::new_v4().to_string();
-    let now = crate::auth::handlers::unix_timestamp();
+    let now_ms = crate::auth::handlers::unix_timestamp_ms();
+    let now = now_ms / 1000;
     let max_choices = req.max_choices.unwrap_or(1).max(1);
     let options_json = serde_json::to_string(
         &req.options
@@ -303,7 +347,7 @@ pub(crate) async fn insert_poll(
         created_at: now,
     };
 
-    post_poll_card(state, channel_id, card_sender, card_label, &poll).await?;
+    post_poll_card(state, channel_id, card_sender, card_label, &poll, now_ms).await?;
     Ok(poll)
 }
 
@@ -585,6 +629,13 @@ pub async fn delete_poll(
         .execute(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+    let ws_msg = WsServerMessage::PollDeleted {
+        channel_id: channel_id.clone(),
+        poll_id,
+    };
+    let json: Arc<str> = Arc::from(serde_json::to_string(&ws_msg).unwrap().as_str());
+    let _ = state.chat_tx.send((ChatEvent::Poll { channel_id }, json));
 
     Ok(StatusCode::NO_CONTENT)
 }

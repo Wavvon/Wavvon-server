@@ -2051,10 +2051,12 @@ async fn encrypted_dm_refuses_attachments_outside_the_ciphertext() {
     resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
 }
 
-/// A hub address where nothing listens.
-async fn dead_hub() -> String {
-    let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    format!("http://{}", free.local_addr().unwrap())
+/// An address nothing answers at. A freed ephemeral port would not do: another
+/// test running at the same time can be given it. These are below that range.
+fn dead_hub() -> String {
+    static PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(2);
+    let port = PORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("http://127.0.0.1:{port}")
 }
 
 /// Alice on one hub, writing to Bob, whose home hubs are `bob_homes`. Answers
@@ -2225,7 +2227,7 @@ async fn a_hub_keeps_no_dm_for_someone_with_no_home_hub() {
 async fn one_home_hub_that_takes_the_dm_is_enough() {
     let (hub_a, state_a, _a) = start_real_hub("hub-a").await;
     let (hub_b, state_b, _b) = start_real_hub("hub-b").await;
-    let dead = dead_hub().await;
+    let dead = dead_hub();
     let bob = Identity::generate();
     authenticate_http(&hub_b, &bob).await;
     common::home_here(&state_b.db, &hub_b, &[&bob.public_key_hex()]).await;
@@ -2263,7 +2265,7 @@ async fn one_home_hub_that_takes_the_dm_is_enough() {
 #[tokio::test]
 async fn the_sender_is_told_when_no_home_hub_takes_the_dm() {
     let (hub_a, state_a, _a) = start_real_hub("hub-a").await;
-    let (one, two) = (dead_hub().await, dead_hub().await);
+    let (one, two) = (dead_hub(), dead_hub());
     let bob = Identity::generate();
     let (conv, token, status, body) =
         alice_writes_to_bob(&hub_a, &state_a, &bob, &[&one, &two]).await;
@@ -2369,7 +2371,7 @@ async fn the_other_home_hub_is_tried_when_the_one_where_they_met_is_down() {
     wait_for_federated_dms(&client, &state_a, &hub_c, &bob_token, &conv.id, 1).await;
 
     // The hub where they met stops answering, and Alice's hub starts again.
-    let gone = dead_hub().await;
+    let gone = dead_hub();
     sqlx::query("UPDATE conversation_members SET hub_url = $1 WHERE public_key = $2")
         .bind(&gone)
         .bind(&bob.id)

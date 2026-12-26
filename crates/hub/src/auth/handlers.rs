@@ -176,8 +176,18 @@ pub async fn challenge(
 pub async fn verify(
     State(state): State<Arc<AppState>>,
     client_ip: Option<axum::Extension<crate::rate_limit::ClientIp>>,
-    Json(req): Json<VerifyRequest>,
+    req: Result<Json<VerifyRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<VerifyResponse>, (StatusCode, String)> {
+    // A client from before a change of the identity records sends a certificate
+    // this hub cannot read, and shows the answer to its user as it is.
+    let Json(req) = req.map_err(|e| {
+        tracing::debug!("unreadable sign-in: {e}");
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This version of the app is too old for this hub. Update it, then try again."
+                .to_string(),
+        )
+    })?;
     let pending = state
         .pending_challenges
         .write()

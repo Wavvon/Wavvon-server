@@ -741,7 +741,7 @@
   },
   {
     "code": "created_at_is_too_far_from",
-    "template": "created_at is too far from the hub's clock"
+    "template": "This device's clock and the hub's do not agree. Check the time on the device, then try again."
   },
   {
     "code": "crest_hub_url_must_be_an",
@@ -1328,8 +1328,12 @@
     "template": "message_id must be the sender's fresh UUID"
   },
   {
-    "code": "message_id_taken",
-    "template": "message_id_taken"
+    "code": "id_must_be_a_uuid",
+    "template": "id must be a UUID"
+  },
+  {
+    "code": "id_taken",
+    "template": "id_taken"
   },
   {
     "code": "message_is_not_in_this_channel",
@@ -1662,10 +1666,6 @@
   {
     "code": "only_version_3_is_accepted",
     "template": "only version 3 is accepted"
-  },
-  {
-    "code": "opened_at_is_too_far_from",
-    "template": "opened_at is too far from this hub's clock"
   },
   {
     "code": "option_ids_must_not_be_empty",
@@ -2342,6 +2342,10 @@
   {
     "code": "an_identity_has_at_most_home_hubs",
     "template": "An identity has at most {} home hubs"
+  },
+  {
+    "code": "this_version_of_the_app",
+    "template": "This version of the app is too old for this hub. Update it, then try again."
   },
   {
     "code": "this_visit_is_scoped_to_one",

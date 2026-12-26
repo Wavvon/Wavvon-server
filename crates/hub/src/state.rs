@@ -524,6 +524,8 @@ pub struct AppState {
     /// Grouped rate limiters (auth per-IP, messages per-user).
     pub rate_limiters: RateLimiters,
 
+    pub sends: crate::idempotent::Sends,
+
     /// In-memory link preview cache: url → (result, inserted_at).
     /// Entries expire after 30 minutes.
     pub preview_cache: crate::routes::preview::PreviewCache,
