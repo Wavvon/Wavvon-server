@@ -141,17 +141,18 @@ async fn load_poll_totals(
 }
 
 /// Insert a card message for the poll into the channel and broadcast via WS.
-/// `sender` has a users row here (a member, or the relaying peer hub).
+/// `sender` has a users row here (a member, or the relaying peer hub). `now` is
+/// the poll's own time, in milliseconds: clients pair the card with it.
 async fn post_poll_card(
     state: &AppState,
     channel_id: &str,
     sender: &str,
     label: Option<&str>,
     poll: &PollResponse,
+    now: i64,
 ) -> Result<(), (StatusCode, String)> {
     let content = format!("{}**Poll:** {}", label.unwrap_or(""), poll.question);
     let msg_id = Uuid::new_v4().to_string();
-    let now = crate::auth::handlers::unix_timestamp_ms();
 
     sqlx::query(
         "INSERT INTO messages (id, channel_id, sender, content, created_at) VALUES ($1, $2, $3, $4, $5)",
@@ -261,7 +262,8 @@ pub(crate) async fn insert_poll(
     }
 
     let id = Uuid::new_v4().to_string();
-    let now = crate::auth::handlers::unix_timestamp();
+    let now_ms = crate::auth::handlers::unix_timestamp_ms();
+    let now = now_ms / 1000;
     let max_choices = req.max_choices.unwrap_or(1).max(1);
     let options_json = serde_json::to_string(
         &req.options
@@ -303,7 +305,7 @@ pub(crate) async fn insert_poll(
         created_at: now,
     };
 
-    post_poll_card(state, channel_id, card_sender, card_label, &poll).await?;
+    post_poll_card(state, channel_id, card_sender, card_label, &poll, now_ms).await?;
     Ok(poll)
 }
 
