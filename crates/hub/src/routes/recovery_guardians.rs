@@ -573,7 +573,7 @@ pub async fn admin_decide(
 
 // --- A friend is asked ---
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub friend_id: String,
     pub identity_id: String,
@@ -595,32 +595,9 @@ pub async fn post_approval_request(
     _peer: PeerHub,
     Json(req): Json<ApprovalRequest>,
 ) -> Result<Json<serde_json::Value>, ApiErr> {
-    let local: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE public_key = $1)")
-            .bind(&req.friend_id)
-            .fetch_one(&state.db)
-            .await
-            .map_err(db_err)?;
-    if !local {
-        return Err((StatusCode::NOT_FOUND, "No such member here".to_string()));
-    }
-    let delivered = state
-        .send_to_user(
-            &req.friend_id,
-            crate::routes::chat_models::WsServerMessage::RecoveryApprovalRequested {
-                friend_id: req.friend_id.clone(),
-                identity_id: req.identity_id,
-                request_id: req.request_id,
-                request_hash: req.request_hash,
-                factor_id: req.factor_id,
-                salt: req.salt,
-                running_hub_url: req.running_hub_url,
-                device_label: req.device_label,
-                opened_at: req.opened_at,
-            },
-        )
-        .await;
-    crate::push::notify_identity(state.clone(), req.friend_id, "recovery_approval");
+    let delivered = take_approval_request(&state, &req)
+        .await?
+        .ok_or((StatusCode::NOT_FOUND, "No such member here".to_string()))?;
     Ok(Json(serde_json::json!({ "delivered": delivered })))
 }
 
@@ -651,9 +628,6 @@ async fn friend_hubs(state: &AppState, friend_id: &str, hints: &[String]) -> Vec
     Vec::new()
 }
 
-/// Asks every friend guardian of the policy to approve a request this hub
-/// runs. Best effort: a friend who cannot be reached is simply not asked, and
-/// the master sees which factors were proven.
 /// Tells the members who decide admin approvals here (`identity.recovery.approve`,
 /// the owner included) that a request names this hub's admin as a guardian.
 /// A socket event and a push; nothing when the policy names no admin here.
@@ -708,6 +682,9 @@ pub async fn notify_admins(state: &Arc<AppState>, stored: &StoredRequest) {
     crate::push::notify_members(state.clone(), deciders, "identity_recovery_admin");
 }
 
+/// Asks every friend guardian of the policy to approve a request this hub
+/// runs. One whose home hubs are unknown is not asked, and the master sees
+/// which factors were proven.
 pub async fn notify_friends(state: &Arc<AppState>, stored: &StoredRequest) {
     let identity_id = &stored.request.identity_id;
     let Ok(Some(policy)) = way_back::policy_of(&state.db, &stored.request).await else {
@@ -736,48 +713,101 @@ pub async fn notify_friends(state: &Arc<AppState>, stored: &StoredRequest) {
             device_label: stored.request.device_label.clone(),
             opened_at: stored.request.opened_at,
         };
-        for url in friend_hubs(state, &friend_id, &hints).await {
-            if url.trim_end_matches('/') == own_url {
-                deliver_locally(state, &msg).await
-            } else {
-                crate::federation::post_authed(
-                    state,
-                    &url,
-                    "/federation/recovery-approval-request",
-                    &msg,
-                )
-                .await
-                .is_ok()
-            };
+        let (here, elsewhere): (Vec<String>, Vec<String>) = friend_hubs(state, &friend_id, &hints)
+            .await
+            .into_iter()
+            .partition(|url| url.trim_end_matches('/') == own_url);
+        if !here.is_empty() {
+            if let Err((_, e)) = take_approval_request(state, &msg).await {
+                tracing::warn!("could not ask a friend guardian here: {e}");
+            }
         }
+        crate::identity_recovery::enqueue_approval(state, elsewhere, &msg);
     }
 }
 
-async fn deliver_locally(state: &Arc<AppState>, msg: &ApprovalRequest) -> bool {
+/// Requests kept for one friend; a new one past this drops the oldest.
+const APPROVAL_REQUESTS_KEPT: i64 = 20;
+
+/// Keeps a request for a member of this hub and tells the devices connected
+/// now: how many heard it, or None when nobody here has that id.
+async fn take_approval_request(
+    state: &Arc<AppState>,
+    msg: &ApprovalRequest,
+) -> Result<Option<usize>, ApiErr> {
     let local: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE public_key = $1)")
             .bind(&msg.friend_id)
             .fetch_one(&state.db)
             .await
-            .unwrap_or(false);
-    if local {
-        state
-            .send_to_user(
-                &msg.friend_id,
-                crate::routes::chat_models::WsServerMessage::RecoveryApprovalRequested {
-                    friend_id: msg.friend_id.clone(),
-                    identity_id: msg.identity_id.clone(),
-                    request_id: msg.request_id.clone(),
-                    request_hash: msg.request_hash.clone(),
-                    factor_id: msg.factor_id.clone(),
-                    salt: msg.salt.clone(),
-                    running_hub_url: msg.running_hub_url.clone(),
-                    device_label: msg.device_label.clone(),
-                    opened_at: msg.opened_at,
-                },
-            )
-            .await;
+            .map_err(db_err)?;
+    if !local {
+        return Ok(None);
+    }
+    let new = sqlx::query(
+        "INSERT INTO recovery_approval_requests
+            (friend_id, request_hash, identity_id, body_json, received_at)
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+    )
+    .bind(&msg.friend_id)
+    .bind(&msg.request_hash)
+    .bind(&msg.identity_id)
+    .bind(serde_json::to_string(msg).map_err(db_err)?)
+    .bind(crate::auth::handlers::unix_timestamp())
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?
+    .rows_affected()
+        == 1;
+    sqlx::query(
+        "DELETE FROM recovery_approval_requests
+          WHERE friend_id = $1 AND request_hash NOT IN
+            (SELECT request_hash FROM recovery_approval_requests WHERE friend_id = $1
+              ORDER BY received_at DESC, request_hash LIMIT $2)",
+    )
+    .bind(&msg.friend_id)
+    .bind(APPROVAL_REQUESTS_KEPT)
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?;
+    let delivered = state
+        .send_to_user(&msg.friend_id, approval_event(msg.clone()))
+        .await;
+    if new {
         crate::push::notify_identity(state.clone(), msg.friend_id.clone(), "recovery_approval");
     }
-    local
+    Ok(Some(delivered))
+}
+
+fn approval_event(msg: ApprovalRequest) -> crate::routes::chat_models::WsServerMessage {
+    crate::routes::chat_models::WsServerMessage::RecoveryApprovalRequested {
+        friend_id: msg.friend_id,
+        identity_id: msg.identity_id,
+        request_id: msg.request_id,
+        request_hash: msg.request_hash,
+        factor_id: msg.factor_id,
+        salt: msg.salt,
+        running_hub_url: msg.running_hub_url,
+        device_label: msg.device_label,
+        opened_at: msg.opened_at,
+    }
+}
+
+/// What a member connecting now may have missed. The app drops the ones it
+/// answered and the ones the running hub says are over.
+pub async fn missed_approval_requests(
+    db: &sqlx::PgPool,
+    friend_id: &str,
+) -> Vec<crate::routes::chat_models::WsServerMessage> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT body_json FROM recovery_approval_requests WHERE friend_id = $1 ORDER BY received_at",
+    )
+    .bind(friend_id)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    rows.iter()
+        .filter_map(|r| serde_json::from_str(r).ok())
+        .map(approval_event)
+        .collect()
 }

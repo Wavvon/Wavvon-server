@@ -78,6 +78,14 @@ async fn clock(state: &Arc<AppState>, now: i64) {
         tracing::warn!("recovery_worker: could not expire requests: {e}");
     }
 
+    if let Err(e) = sqlx::query("DELETE FROM recovery_approval_requests WHERE received_at < $1")
+        .bind(now - recovery::OUTBOX_MAX_AGE_SECS)
+        .execute(&state.db)
+        .await
+    {
+        tracing::warn!("recovery_worker: {e}");
+    }
+
     if let Err((_, e)) = crate::recovery_way_back::purge(state, now).await {
         tracing::warn!("recovery_worker: {e}");
     }

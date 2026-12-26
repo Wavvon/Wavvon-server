@@ -55,7 +55,8 @@ pub struct DetachedEntry {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct DeviceKeysResponse {
-    /// Live records: not retired, not detached, signer not revoked.
+    /// Live records: not retired, not detached, signer not revoked and still
+    /// admitted by the control chain.
     pub devices: Vec<DeviceEntry>,
     pub retirements: Vec<DeviceKeyRetirement>,
     pub detached: Vec<DetachedEntry>,
@@ -611,8 +612,11 @@ pub async fn local_list(
     .await
     .map_err(db_err)?;
 
+    let control = crate::identity_chain::load_records(&state.db, master).await?;
+    let chain = wavvon_identity::verify_control_chain(master, &control).ok();
+    let now = unix_timestamp() as u64;
     let mut out = DeviceKeysResponse {
-        control: crate::identity_chain::load_records(&state.db, master).await?,
+        control,
         ..Default::default()
     };
     for row in rows {
@@ -621,6 +625,15 @@ pub async fn local_list(
         }
         let record: DeviceKeyRecord = serde_json::from_str(&row.get::<String, _>("record_json"))
             .map_err(|e| db_err(format!("record_json: {e}")))?;
+        // A recovery cuts off devices without revoking them one by one, and a
+        // cert can run out after it was stored. Every client leaves both out,
+        // so counting one here would refuse each of its sends (#756).
+        let cert = &record.signer_cert;
+        if chain.as_ref().is_some_and(|c| c.verify_cert(cert).is_err())
+            || cert.not_after.is_some_and(|exp| now >= exp)
+        {
+            continue;
+        }
         let idle_policy: Option<DeviceIdlePolicy> = row
             .get::<Option<String>, _>("idle_policy_json")
             .and_then(|j| serde_json::from_str(&j).ok());

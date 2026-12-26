@@ -393,7 +393,16 @@ pub enum PairingStatus {
         #[serde(default)]
         history_sha256: Option<String>,
     },
+    /// The master turned the claiming device down.
+    Refused,
     Expired,
+}
+
+/// The master ends an offer whose claim it does not recognise. The token is
+/// the proof, as for the status route.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingRefuse {
+    pub pairing_token: String,
 }
 
 /// Lowercase hex SHA-256 of a history bundle ciphertext, the value of

@@ -53,7 +53,8 @@ async fn scrub_internal_error(resp: Response, id: &str) -> Response {
 }
 
 /// Names a refusal by its fixed code (`refusal_codes`), leaving the body as
-/// it was. Only small text and JSON bodies are read.
+/// it was. Only small text and JSON bodies are read; a longer one (the device
+/// lists of a `devices_changed`) goes through untouched.
 async fn attach_refusal_code(resp: Response) -> Response {
     let readable = resp
         .headers()
@@ -63,8 +64,13 @@ async fn attach_refusal_code(resp: Response) -> Response {
     if !readable {
         return resp;
     }
+    const MAX: usize = 16 * 1024;
+    let size = axum::body::HttpBody::size_hint(resp.body()).upper();
+    if size.is_none_or(|n| n > MAX as u64) {
+        return resp;
+    }
     let (mut parts, body) = resp.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024).await else {
+    let Ok(bytes) = axum::body::to_bytes(body, MAX).await else {
         parts.headers.remove(axum::http::header::CONTENT_LENGTH);
         return Response::from_parts(parts, axum::body::Body::empty());
     };
@@ -1113,6 +1119,10 @@ pub fn create_router_full(
         )
         .route("/identity/pairing/offer", post(routes::pairing::post_offer))
         .route("/identity/pairing/claim", post(routes::pairing::post_claim))
+        .route(
+            "/identity/pairing/refuse",
+            post(routes::pairing::post_refuse),
+        )
         .route(
             "/identity/pairing/complete",
             post(routes::pairing::post_complete),

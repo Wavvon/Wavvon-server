@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 67;
+pub const SCHEMA_VERSION: i32 = 68;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1502,6 +1502,22 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                     identity_id TEXT PRIMARY KEY,
                     hubs_json   TEXT NOT NULL,
                     updated_at  BIGINT NOT NULL
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        68 => {
+            // Recoveries a member here is asked to approve as a friend, sent on
+            // every connection: the member may be offline when one starts.
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS recovery_approval_requests (
+                    friend_id    TEXT NOT NULL,
+                    request_hash TEXT NOT NULL,
+                    identity_id  TEXT NOT NULL,
+                    body_json    TEXT NOT NULL,
+                    received_at  BIGINT NOT NULL,
+                    PRIMARY KEY (friend_id, request_hash)
                 )",
             )
             .execute(&mut *conn)
