@@ -7,9 +7,13 @@ const USAGE: &str = "Usage: wavvon-hub admin [stats|users|channels|tokens|backup
 const USERS_USAGE: &str = "Usage: wavvon-hub admin users [list|ban|unban|set-owner] [pubkey]";
 const CHANNELS_USAGE: &str = "Usage: wavvon-hub admin channels [list]";
 
+fn asks_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-h" || a == "--help")
+}
+
 /// The usage line to print when `args` asks for help or names no command.
 fn usage(args: &[String]) -> Option<&'static str> {
-    let help = args.iter().any(|a| a == "-h" || a == "--help");
+    let help = asks_help(args);
     let action = args.get(1).map(String::as_str).unwrap_or_default();
     match args.first().map(String::as_str).unwrap_or_default() {
         "stats" | "tokens" | "backup" | "restore" => help.then_some(USAGE),
@@ -28,8 +32,12 @@ pub async fn run() -> Result<()> {
     // Before the database: opening it can start the bundled PostgreSQL in the
     // current directory (#754).
     if let Some(usage) = usage(&args) {
-        println!("{usage}");
-        return Ok(());
+        if args.is_empty() || asks_help(&args) {
+            println!("{usage}");
+            return Ok(());
+        }
+        eprintln!("{usage}");
+        std::process::exit(2);
     }
     let admin_cmd = args.first().cloned().unwrap_or_default();
     let (db_url, _started) = cli_database_url().await;
