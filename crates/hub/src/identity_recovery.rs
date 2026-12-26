@@ -985,6 +985,7 @@ pub fn forward_cancel(
 const OUTBOX_PROOF: &str = "proof";
 const OUTBOX_CANCEL: &str = "cancel";
 const OUTBOX_DESIGNATION: &str = "designation";
+const OUTBOX_APPROVAL: &str = "approval";
 
 /// Owes each hub in `targets` the new home hub list: a hub it drops forgets
 /// the identity's recovery, a hub it names learns that it is a home hub. Either
@@ -1033,6 +1034,7 @@ pub async fn forget_recovery(db: &PgPool, identity_id: &str) -> Result<(), ApiEr
         "recovery_friend_guardians",
         "recovery_totp",
         "recovery_outbox",
+        "recovery_approval_requests",
     ] {
         sqlx::query(&format!("DELETE FROM {table} WHERE identity_id = $1"))
             .bind(identity_id)
@@ -1044,7 +1046,7 @@ pub async fn forget_recovery(db: &PgPool, identity_id: &str) -> Result<(), ApiEr
 }
 /// The longest a request can stay open: the longest wait (30 days) plus the
 /// expiry after it. Past that nothing owed is worth sending.
-const OUTBOX_MAX_AGE_SECS: i64 = 30 * 86_400 + REQUEST_EXPIRY_SECONDS as i64;
+pub const OUTBOX_MAX_AGE_SECS: i64 = 30 * 86_400 + REQUEST_EXPIRY_SECONDS as i64;
 const OUTBOX_MAX_BACKOFF_SECS: i64 = 6 * 3600;
 /// How long a pass holds the rows it took: another pass (the worker's, or one
 /// started by a fresh row) leaves them alone until then. A pass that died with
@@ -1054,6 +1056,25 @@ const OUTBOX_LEASE_SECS: i64 = 600;
 const OUTBOX_PARALLEL_HUBS: usize = 8;
 const OUTBOX_COLUMNS: &str =
     "id, target_url, identity_id, kind, request_id, body_json, attempts, created_at";
+
+/// Asks a friend guardian at their other home hubs, one that is down included.
+pub fn enqueue_approval(
+    state: &Arc<AppState>,
+    targets: Vec<String>,
+    msg: &crate::routes::recovery_guardians::ApprovalRequest,
+) {
+    let Ok(body) = serde_json::to_string(msg) else {
+        return;
+    };
+    enqueue(
+        state,
+        targets,
+        msg.identity_id.clone(),
+        OUTBOX_APPROVAL,
+        Some(msg.request_id.clone()),
+        body,
+    );
+}
 
 fn enqueue(
     state: &Arc<AppState>,
@@ -1242,6 +1263,24 @@ async fn send_row(state: &Arc<AppState>, row: &OutboxRow) -> anyhow::Result<()> 
             }
             Err(e) => Err(anyhow::anyhow!("unreadable home hub list: {e}")),
         },
+        (OUTBOX_APPROVAL, Some(request_id)) => {
+            // Nothing to ask once the request is over.
+            let open = load_request(&state.db, identity_id, request_id)
+                .await
+                .map_err(|(_, e)| anyhow::anyhow!("{e}"))?
+                .is_some_and(|r| r.is_open());
+            if !open {
+                return Ok(());
+            }
+            let msg: serde_json::Value = serde_json::from_str(body)?;
+            crate::federation::post_authed(
+                state,
+                url,
+                "/federation/recovery-approval-request",
+                &msg,
+            )
+            .await
+        }
         _ => Err(anyhow::anyhow!("unknown outbox row {kind}")),
     }
 }
@@ -1264,9 +1303,10 @@ async fn settle(
                 tracing::info!("{url} refused a recovery {kind} for good ({s})");
                 true
             }
-            None if e
-                .chain()
-                .all(|c| c.downcast_ref::<reqwest::Error>().is_none()) =>
+            // A hub this one cannot sign in to may only be down.
+            None if kind != OUTBOX_APPROVAL
+                && e.chain()
+                    .all(|c| c.downcast_ref::<reqwest::Error>().is_none()) =>
             {
                 tracing::warn!("recovery outbox row {id}: {e}");
                 true

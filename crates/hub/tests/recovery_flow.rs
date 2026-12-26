@@ -1980,9 +1980,47 @@ mod factors {
         .await;
 
         let claimant = Claimant::new();
+        // The friend is a member here, with no device connected when it starts.
+        let state = t.server.state();
+        sqlx::query(
+            "INSERT INTO users (public_key, first_seen_at, is_member) VALUES ($1, 0, TRUE)",
+        )
+        .bind(&friend.owner.id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        t.server
+            .post(&format!("/identity/{}/control", friend.owner.id))
+            .json(&friend.owner.records())
+            .await
+            .assert_status_ok();
+        t.server
+            .post(&format!("/identity/{}/designation", friend.owner.id))
+            .json(&designation(&friend.owner, &[HUB_URL], 1))
+            .await
+            .assert_status_ok();
         let (req, _) = t.open(&claimant, "req-1").await;
         let hash = req.request_hash().unwrap();
         t.prove(&req, 0).await;
+
+        // The hub kept it, and sends it on every connection (#758).
+        let mut kept = Vec::new();
+        for _ in 0..100 {
+            kept = wavvon_hub::routes::recovery_guardians::missed_approval_requests(
+                &state.db,
+                &friend.owner.id,
+            )
+            .await;
+            if !kept.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let kept = serde_json::to_value(&kept).unwrap();
+        assert_eq!(kept.as_array().unwrap().len(), 1);
+        assert_eq!(kept[0]["type"], "recovery_approval_requested");
+        assert_eq!(kept[0]["request_hash"], hash);
+        assert_eq!(kept[0]["salt"], salt);
 
         // An approval by a friend who is not the committed one is refused.
         let stranger = Friend::new();

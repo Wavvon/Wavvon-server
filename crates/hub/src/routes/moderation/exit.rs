@@ -124,6 +124,7 @@ pub async fn end_membership_records(
         "DELETE FROM recovery_policies WHERE identity_id = ANY($1)",
         "DELETE FROM recovery_passkey_registrations WHERE identity_id = ANY($1)",
         "DELETE FROM recovery_friend_guardians WHERE identity_id = ANY($1)",
+        "DELETE FROM recovery_approval_requests WHERE friend_id = ANY($1)",
     ] {
         sqlx::query(sql).bind(&keys).execute(&mut *tx).await?;
     }
