@@ -6,7 +6,9 @@ use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use sqlx::Row;
-use wavvon_identity::{PairingClaim, PairingComplete, PairingOffer, PairingStatus, SubkeyCert};
+use wavvon_identity::{
+    PairingClaim, PairingComplete, PairingOffer, PairingRefuse, PairingStatus, SubkeyCert,
+};
 
 use crate::auth::handlers::unix_timestamp;
 use crate::routes::identity::{bad, db_err};
@@ -250,6 +252,27 @@ pub async fn post_complete(
     Ok(StatusCode::OK)
 }
 
+/// The master turned the claiming device down: that device stops waiting, and
+/// the offer can no longer be claimed or completed. A completed one stands.
+pub async fn post_refuse(
+    State(state): State<Arc<AppState>>,
+    Json(refuse): Json<PairingRefuse>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let done = sqlx::query(
+        "UPDATE pairing_offers SET state = 'refused', updated_at = $1
+         WHERE pairing_token = $2 AND state <> 'complete'",
+    )
+    .bind(unix_timestamp())
+    .bind(&refuse.pairing_token)
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?;
+    if done.rows_affected() == 0 {
+        return Err((StatusCode::NOT_FOUND, "Unknown token".to_string()));
+    }
+    Ok(StatusCode::OK)
+}
+
 pub async fn get_status(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
@@ -279,6 +302,7 @@ pub async fn get_status(
         // The new device would refuse it: the control chain moved on since.
         "pending" if row.get("outdated") => PairingStatus::Expired,
         "pending" => PairingStatus::Pending,
+        "refused" => PairingStatus::Refused,
         "claimed" => {
             let subkey_pubkey: String = row.get("subkey_pubkey");
             let device_label: String = row.get("device_label");

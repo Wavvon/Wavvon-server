@@ -79,7 +79,7 @@ pub(super) async fn handle_socket(
         .await
         .entry(public_key.clone())
         .or_default()
-        .insert(session_id.clone(), key_tx);
+        .insert(session_id.clone(), key_tx.clone());
 
     if is_app {
         state
@@ -128,6 +128,16 @@ pub(super) async fn handle_socket(
     // "every readable channel" auto-subscribe and DM-membership load
     // entirely in that case.
     let is_mini_app = mini_app_channel_id.is_some();
+    if !is_mini_app {
+        for msg in
+            crate::routes::recovery_guardians::missed_approval_requests(&state.db, &public_key)
+                .await
+        {
+            let _ = key_tx.try_send(msg);
+        }
+    }
+    // The session ends when the hub drops its sender, so none is kept here.
+    drop(key_tx);
 
     // Load DM conversation memberships (once at connect time). Never for a
     // mini-app session — see above.
