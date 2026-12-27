@@ -117,6 +117,7 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
             .and_then(|v| v.parse().ok());
 
     Json(InfoResponse {
+        now: crate::auth::handlers::unix_timestamp(),
         created_at,
         name: branding.name,
         description: branding.description,
@@ -159,6 +160,10 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
 
 #[derive(Serialize, Deserialize)]
 pub struct InfoResponse {
+    /// This hub's clock, unix seconds. A client signs with it wherever the hub
+    /// compares the signed time with its own: a device's clock may be off.
+    #[serde(default)]
+    pub now: i64,
     /// When the hub was created, unix seconds; absent when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
