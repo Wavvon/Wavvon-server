@@ -45,3 +45,16 @@ async fn known_capabilities_keep_their_spelling() {
         );
     }
 }
+
+/// What a client signs with where the hub checks the time it signed: its own
+/// clock may be off.
+#[tokio::test]
+async fn info_says_what_time_it_is_here() {
+    let server = common::setup().await;
+    let before = wavvon_hub::auth::handlers::unix_timestamp();
+    let info: serde_json::Value = server.get("/info").await.json();
+    let after = wavvon_hub::auth::handlers::unix_timestamp();
+
+    let now = info["now"].as_i64().expect("now is unix seconds");
+    assert!((before..=after).contains(&now));
+}
