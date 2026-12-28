@@ -73,7 +73,17 @@ pub fn spawn(state: Arc<AppState>) {
                             task.abort();
                         }
                         empty_rooms(&state, &key).await;
-                        state.allied.allies.write().await.remove(&key);
+                        let mut allies = state.allied.allies.write().await;
+                        if now.contains_key(&key) {
+                            // Only its address changed. Forgetting the channels
+                            // here would hide who left them from the readers.
+                            if let Some(ally) = allies.get_mut(&key) {
+                                (ally.up, ally.out) = (false, None);
+                            }
+                        } else {
+                            allies.remove(&key);
+                        }
+                        drop(allies);
                         channels_changed(&state);
                     }
                     for (key, url) in now {

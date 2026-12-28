@@ -1158,8 +1158,11 @@ async fn a_visitors_soundboard_clip_is_announced_on_every_hub() {
 
     let mut on_a = socket(&a.url, &a.owner).await;
     let mut on_c = socket(&c.url, &carl).await;
-    let (status, text) = call(&b.url, &bea, "POST", &path, body).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    eventually("the grant to reach the other hub", || async {
+        let (status, _) = call(&b.url, &bea, "POST", &path, body.clone()).await;
+        status == StatusCode::NO_CONTENT
+    })
+    .await;
     for ws in [&mut on_a, &mut on_c] {
         let e = wait_for(ws, "soundboard_played", |_| true).await;
         assert_eq!(e["public_key"], bea_key);
