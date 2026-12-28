@@ -1170,11 +1170,21 @@ pub async fn get_unread_counts(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
         .unwrap_or(0);
 
+        // A forum's posts and replies are news as messages are; they are dated
+        // in seconds, the marker in milliseconds.
         let unread_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM messages WHERE channel_id = $1 AND created_at > $2",
+            "SELECT (SELECT COUNT(*) FROM messages WHERE channel_id = $1 AND created_at > $2)
+                  + (SELECT COUNT(*) FROM posts
+                      WHERE channel_id = $1 AND created_at * 1000 > $2
+                        AND deleted_at IS NULL AND author_pubkey <> $3)
+                  + (SELECT COUNT(*) FROM post_replies r JOIN posts p ON p.id = r.post_id
+                      WHERE p.channel_id = $1 AND r.created_at * 1000 > $2
+                        AND r.deleted_at IS NULL AND p.deleted_at IS NULL
+                        AND r.author_pubkey <> $3)",
         )
         .bind(&channel_id)
         .bind(last_read_at)
+        .bind(&user.public_key)
         .fetch_one(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;

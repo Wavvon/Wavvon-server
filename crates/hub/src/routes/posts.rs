@@ -541,6 +541,7 @@ async fn store_post(
             "type": "post_created",
             "channel_id": channel_id,
             "post_id": id,
+            "author_pubkey": user.public_key,
         }),
     );
 
@@ -960,6 +961,7 @@ async fn store_reply(
             "channel_id": channel_id,
             "post_id": post_id,
             "reply_id": id,
+            "author_pubkey": user.public_key,
         }),
     );
 

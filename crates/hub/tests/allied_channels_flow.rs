@@ -801,6 +801,46 @@ async fn unread_and_mentions_reach_a_visitor_through_their_own_hub() {
 }
 
 #[tokio::test]
+async fn a_forum_s_posts_and_replies_are_unread_until_its_channel_is_read() {
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (_, forum) = ally(&a, &[&b], "forum").await;
+    let (bea, bea_key) = join(&b.url, "Bea").await;
+    listed(&a, &forum, "Bea").await;
+    let mut on_b = socket(&b.url, &bea).await;
+    let unread = |url: String, token: String, forum: String| async move {
+        let (_, v) = get(&url, &token, "/channels/unread").await;
+        let row = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["channel_id"] == *forum);
+        row.map(|c| c["unread_count"].as_i64().unwrap())
+    };
+    let of_bea = || unread(b.url.clone(), bea.clone(), forum.clone());
+    let posts = format!("/channels/{forum}/posts");
+    let post = json!({ "title": "Raid", "body": "Sunday" });
+    let (s, p) = call(&a.url, &a.owner, "POST", &posts, post).await;
+    assert_eq!(s, 201, "{p}");
+    let replies = format!("{posts}/{}/replies", p["id"].as_str().unwrap());
+    let reply = json!({ "body": "at nine" });
+    assert_eq!(call(&a.url, &a.owner, "POST", &replies, reply).await.0, 201);
+    assert_eq!(of_bea().await, Some(2));
+
+    // What someone writes is not news to them, and the event says who wrote it.
+    let mine = json!({ "body": "I am in" });
+    assert_eq!(call(&b.url, &bea, "POST", &replies, mine).await.0, 201);
+    wait_for(&mut on_b, "forum_event", |e| {
+        e["event"]["type"] == "reply_created" && e["event"]["author_pubkey"] == bea_key
+    })
+    .await;
+    assert_eq!(of_bea().await, Some(2));
+
+    let read = format!("/channels/{forum}/read");
+    assert_eq!(call(&b.url, &bea, "POST", &read, Value::Null).await.0, 200);
+    assert_eq!(of_bea().await, Some(0));
+}
+
+#[tokio::test]
 async fn a_member_of_both_hubs_is_not_spoken_for() {
     let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
     let (_, ch) = ally(&a, &[&b], "text").await;
