@@ -957,6 +957,20 @@ async fn say(ws: &mut Socket, msg: Value) {
 
 /// A socket at the owner for `who`, admitted to `channel` by their own hub.
 async fn visit(from: &Hub, to: &Hub, alliance: &str, channel: &str, who: &Identity) -> Socket {
+    socket(
+        &to.url,
+        &visit_token(from, to, alliance, channel, who).await,
+    )
+    .await
+}
+
+async fn visit_token(
+    from: &Hub,
+    to: &Hub,
+    alliance: &str,
+    channel: &str,
+    who: &Identity,
+) -> String {
     let home = session(&from.url, who).await;
     let path = format!("/alliances/{alliance}/voice-grant");
     let (s, minted) = call(
@@ -995,7 +1009,101 @@ async fn visit(from: &Hub, to: &Hub, alliance: &str, channel: &str, who: &Identi
         .json()
         .await
         .unwrap();
-    socket(&to.url, v["token"].as_str().expect("admitted")).await
+    v["token"].as_str().expect("admitted").to_string()
+}
+
+#[tokio::test]
+async fn a_visitor_asks_for_the_floor_and_gives_it_when_their_role_may() {
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (alliance, room) = ally(&a, &[&b], "voice").await;
+    let base = format!("alleati-{alliance}");
+    let other = share(&a, &alliance, "text").await;
+    let (s, _) = call(
+        &a.url,
+        &a.owner,
+        "PATCH",
+        &format!("/channels/{room}"),
+        json!({ "min_talk_power": 50 }),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (bea, ben) = (Identity::generate(), Identity::generate());
+    join_as(&b.url, &bea, "Bea").await;
+    join_as(&b.url, &ben, "Ben").await;
+    let mut enter = Vec::new();
+    for who in [&bea, &ben] {
+        let token = visit_token(&b, &a, &alliance, &room, who).await;
+        let mut ws = socket(&a.url, &token).await;
+        say(&mut ws, json!({ "type": "voice_join", "channel_id": room })).await;
+        let joined = wait_for(&mut ws, "voice_joined", |_| true).await;
+        assert_eq!(joined["may_speak"], false);
+        enter.push((token, ws));
+    }
+    let (ben_token, _ben_ws) = enter.pop().unwrap();
+    let (bea_token, mut bea_ws) = enter.pop().unwrap();
+    let bea_key = bea.public_key_hex();
+    let ask = |token: String, method: &'static str, path: String| {
+        let url = a.url.clone();
+        async move {
+            call(
+                &url,
+                &token,
+                method,
+                &format!("/channels/{path}"),
+                Value::Null,
+            )
+            .await
+            .0
+        }
+    };
+
+    assert_eq!(
+        ask(bea_token.clone(), "POST", format!("{room}/raise-hand")).await,
+        201
+    );
+    wait_for(&mut bea_ws, "voice_hands", |e| {
+        e["public_keys"] == json!([bea_key])
+    })
+    .await;
+    // Only in the room they were let into.
+    assert_eq!(
+        ask(bea_token.clone(), "POST", format!("{other}/raise-hand")).await,
+        403
+    );
+    let own = format!("{room}/raise-hand/{bea_key}");
+    assert_eq!(ask(ben_token.clone(), "DELETE", own.clone()).await, 403);
+    assert_eq!(ask(bea_token.clone(), "DELETE", own.clone()).await, 204);
+    ask(bea_token.clone(), "POST", format!("{room}/raise-hand")).await;
+
+    let floor = format!("{room}/talk-grants/{bea_key}");
+    let pin = format!("{room}/voice-pins/{bea_key}");
+    assert_eq!(ask(ben_token.clone(), "POST", floor.clone()).await, 403);
+    assert_eq!(ask(ben_token.clone(), "POST", pin.clone()).await, 403);
+    let may = [
+        "messages.read",
+        "voice.join",
+        "moderation.mute",
+        "voice.stage",
+    ];
+    grant(&a, &room, &base, &may).await;
+    assert_eq!(ask(ben_token.clone(), "POST", pin.clone()).await, 204);
+    wait_for(&mut bea_ws, "voice_pins", |e| {
+        e["public_keys"] == json!([bea_key])
+    })
+    .await;
+    assert_eq!(ask(ben_token.clone(), "DELETE", pin).await, 204);
+    assert!(a.state.voice_talk_blocked.read().await.contains(&bea_key));
+    assert_eq!(ask(ben_token.clone(), "POST", floor).await, 204);
+    assert!(!a.state.voice_talk_blocked.read().await.contains(&bea_key));
+    assert_eq!(
+        ask(
+            ben_token,
+            "POST",
+            format!("{room}/talk-grants/{}", a.owner_key)
+        )
+        .await,
+        403
+    );
 }
 
 #[tokio::test]

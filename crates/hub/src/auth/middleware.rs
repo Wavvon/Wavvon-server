@@ -154,8 +154,10 @@ fn alliance_voice_prefix_allowed(path: &str) -> bool {
         ["channels", _, "voice-kick", _]
             | ["channels", _, "voice-mutes"]
             | ["channels", _, "voice-mutes", _]
-            | ["channels", _, "raise-hands"]
+            | ["channels", _, "raise-hands" | "raise-hand"]
+            | ["channels", _, "raise-hand" | "talk-grants", _]
             | ["channels", _, "voice-pins"]
+            | ["channels", _, "voice-pins", _]
     )
 }
 
