@@ -362,13 +362,17 @@ pub async fn profile_from(
     let resp = state
         .http_client
         .get(format!("{url}/federation/members/{public_key}/profile"))
-        .bearer_auth(token)
+        .bearer_auth(&token)
         .timeout(Duration::from_secs(10))
         .send()
         .await
         .map_err(|_| down())?;
     match resp.status().as_u16() {
         200 => resp.json().await.map_err(|_| down()),
+        401 => {
+            crate::federation::forget_peer_token(state, url, &token).await;
+            Err(down())
+        }
         404 => Err((StatusCode::NOT_FOUND, "User not found".to_string())),
         _ => Err(down()),
     }

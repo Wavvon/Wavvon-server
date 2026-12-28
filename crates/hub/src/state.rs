@@ -309,6 +309,8 @@ pub struct AppState {
     pub chat_tx: broadcast::Sender<(ChatEvent, Arc<str>)>,
     pub federation_client: FederationClient,
     pub peer_tokens: RwLock<HashMap<String, String>>,
+    /// Held per hub URL while logging in there, see `federation::peer_token`.
+    pub peer_logins: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Plain HTTP client for outbound requests that don't go through the
     /// federation protocol (e.g. sending push invites to foreign hubs).
     pub http_client: reqwest::Client,

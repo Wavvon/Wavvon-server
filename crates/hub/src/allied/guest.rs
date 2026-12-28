@@ -136,8 +136,6 @@ async fn hold(state: Arc<AppState>, key: String, url: String) {
             empty_rooms(&state, &key).await;
             channels_changed(&state);
         }
-        // The token may be what was refused.
-        crate::federation::forget_peer_token(&state, &url).await;
         if began.elapsed() > RETRY_MOST {
             wait = RETRY_FIRST;
         }
@@ -195,13 +193,16 @@ async fn connect(
     let resp = state
         .link_client
         .get(format!("{base}/federation/link"))
-        .bearer_auth(token)
+        .bearer_auth(&token)
         .header("connection", "Upgrade")
         .header("upgrade", "websocket")
         .header("sec-websocket-version", "13")
         .header("sec-websocket-key", nonce)
         .send()
         .await?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        crate::federation::forget_peer_token(state, base, &token).await;
+    }
     if resp.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
         anyhow::bail!("answered {}", resp.status());
     }

@@ -141,9 +141,11 @@ async fn forward(state: &Arc<AppState>, channel: &str, req: Request) -> Result<R
         .await?
     } else {
         let stream = reqwest::Body::wrap_stream(body.into_data_stream());
-        request(
+        let token = session(state, &access).await?;
+        let resp = request(
             state,
             &access,
+            &token,
             &user.public_key,
             &parts.method,
             &path,
@@ -154,7 +156,12 @@ async fn forward(state: &Arc<AppState>, channel: &str, req: Request) -> Result<R
         .body(stream)
         .send()
         .await
-        .map_err(unreachable)?
+        .map_err(unreachable)?;
+        // What was streamed is gone, so it is the next one that gets through.
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            crate::federation::forget_peer_token(state, &access.remote.hub_url, &token).await;
+        }
+        resp
     };
     if marks_all && resp.status().is_success() && path.starts_with("/channels/") {
         // This hub's inbox reads the same marker.
@@ -180,22 +187,27 @@ fn unreachable(e: reqwest::Error) -> ApiErr {
     )
 }
 
+/// This hub's own session with the owner.
+async fn session(state: &AppState, access: &Access) -> Result<String, ApiErr> {
+    crate::federation::peer_token(state, &access.remote.hub_url)
+        .await
+        .ok_or((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "allied_hub_unreachable".to_string(),
+        ))
+}
+
 /// The call as this hub makes it for `member`: its own session, and what it
 /// vouches for. Nothing the client sent about itself is passed on.
 async fn request(
     state: &AppState,
     access: &Access,
+    token: &str,
     member: &str,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
 ) -> Result<reqwest::RequestBuilder, ApiErr> {
-    let token = crate::federation::peer_token(state, &access.remote.hub_url)
-        .await
-        .ok_or((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "allied_hub_unreachable".to_string(),
-        ))?;
     let name: Option<String> =
         sqlx::query_scalar("SELECT display_name FROM users WHERE public_key = $1")
             .bind(member)
@@ -232,7 +244,8 @@ async fn call(
     body: Bytes,
 ) -> Result<reqwest::Response, ApiErr> {
     for attempt in 0..2 {
-        let mut rb = request(state, access, member, method, path, headers)
+        let token = session(state, access).await?;
+        let mut rb = request(state, access, &token, member, method, path, headers)
             .await?
             .timeout(TIMEOUT);
         if !body.is_empty() {
@@ -244,7 +257,7 @@ async fn call(
         }
         // Our session there ended, not the member's here: their client must
         // never take this for its own being refused.
-        crate::federation::forget_peer_token(state, &access.remote.hub_url).await;
+        crate::federation::forget_peer_token(state, &access.remote.hub_url, &token).await;
         if attempt == 1 {
             break;
         }

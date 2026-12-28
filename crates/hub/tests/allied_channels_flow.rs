@@ -1167,3 +1167,29 @@ async fn a_visitors_soundboard_clip_is_announced_on_every_hub() {
         assert_eq!(e["clip_name"], "Tromba");
     }
 }
+
+#[tokio::test]
+async fn a_lost_session_with_an_ally_is_replaced_once_and_nobody_notices() {
+    let (a, b) = (hub("a").await, hub("b").await);
+    let (_, ch) = ally(&a, &[&b], "text").await;
+    let peer = b.state.hub_identity.public_key_hex();
+    let sessions = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sessions WHERE public_key = $1")
+            .bind(&peer)
+            .fetch_one(&a.state.db)
+            .await
+            .unwrap()
+    };
+    sqlx::query("DELETE FROM sessions WHERE public_key = $1")
+        .bind(&peer)
+        .execute(&a.state.db)
+        .await
+        .unwrap();
+
+    let path = format!("/channels/{ch}/messages");
+    let asked = (0..12).map(|_| get(&b.url, &b.owner, &path));
+    for (status, body) in futures_util::future::join_all(asked).await {
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_eq!(sessions().await, 1, "twelve at once log in once");
+}

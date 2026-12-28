@@ -1271,7 +1271,7 @@ async fn deliver_federated_dm(
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         // Our session there ended; the outbox retries with a fresh one.
-        crate::federation::forget_peer_token(state, hub_url).await;
+        crate::federation::forget_peer_token(state, hub_url, &token).await;
     }
     if !resp.status().is_success() {
         let status = resp.status();

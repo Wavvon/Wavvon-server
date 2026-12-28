@@ -139,7 +139,7 @@ async fn merge_last_seen(state: &AppState, master: &str, hub: &str) {
         Err(_) => return,
     };
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        crate::federation::forget_peer_token(state, hub).await;
+        crate::federation::forget_peer_token(state, hub, &token).await;
         return;
     }
     let Ok(seen) = resp.json::<Vec<DeviceSeen>>().await else {

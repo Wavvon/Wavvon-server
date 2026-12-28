@@ -145,7 +145,7 @@ async fn deliver(state: &AppState, hub_url: &str, op: &FederatedFriendOp) -> Res
         .await
         .map_err(|e| format!("deliver: {e}"))?;
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        crate::federation::forget_peer_token(state, hub_url).await;
+        crate::federation::forget_peer_token(state, hub_url, &token).await;
     }
     if !resp.status().is_success() {
         let status = resp.status();
