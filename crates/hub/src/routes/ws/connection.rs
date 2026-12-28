@@ -1223,8 +1223,9 @@ async fn recheck_media(cs: &ConnState, state: &Arc<AppState>) {
 }
 
 /// Drop the channels this connection can no longer read, and leave voice it
-/// can no longer join: the answer is what to tell the client then. A room it was moved into keeps it there: the move was
-/// the authorization, the same exception the voice-join gate makes.
+/// can no longer join: the answer is what to tell the client then. A room it was
+/// moved into keeps it there: the move was the authorization, the same
+/// exception the voice-join gate makes.
 async fn recheck_access(cs: &mut ConnState, state: &Arc<AppState>) -> Option<WsServerMessage> {
     recheck_media(cs, state).await;
     let mut lost = Vec::new();
