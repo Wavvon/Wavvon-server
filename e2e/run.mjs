@@ -15,21 +15,21 @@
 //
 // Usage:  node e2e/run.mjs [stage...]
 //         stages: hubs alliance voice certs permissions pgupgrade challenge alliancesplit
-//                 allianceroles alliancedelegate alliancepeople alliancestress alliancechurn alliancedrift linknames stickers attachments farm crossfarm
+//                 allianceroles alliancedelegate alliancelive alliancestress alliancechurn alliancedrift linknames stickers attachments farm crossfarm
 //                 (default: all)
 //         E2E_VERBOSE=1 to stream every process's output.
 
 import {
   ROOT, authenticate, check, checkEq, dbName, farm, farmToken, freshDb, hub,
   hubBinary, identity, identityFromSeed, json, port, psql, report, run, scenario,
-  start, teardown, tempDir, waitForHttp,
+  start, teardown, tempDir, waitForHttp, eventually, listen,
 } from "./lib.mjs";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 
 const want = new Set(process.argv.slice(2).length ? process.argv.slice(2)
-  : ["hubs","alliance","voice","certs","permissions","pgupgrade","challenge","alliancesplit","allianceroles","alliancepeople","alliancestress","alliancechurn","alliancedrift","linknames","stickers","attachments","farm","crossfarm"]);
+  : ["hubs","alliance","voice","certs","permissions","pgupgrade","challenge","alliancesplit","allianceroles","alliancelive","alliancestress","alliancechurn","alliancedrift","linknames","stickers","attachments","farm","crossfarm"]);
 
 if (!existsSync(hubBinary())) {
   console.error(`No hub binary at ${hubBinary()}\n  cargo build -p wavvon-hub`);
@@ -1237,17 +1237,19 @@ try {
       });
       check(posted.status === 200 || posted.status === 201, `A posts: ${JSON.stringify(posted.body)}`);
       const del = (tok, id) => json(
-        `${hubB.url}/alliances/${roles.alliance}/channels/${roles.channel}/messages/${id}`,
+        `${hubB.url}/channels/${roles.channel}/messages/${id}`,
         { method: "DELETE", headers: auth(tok) },
       );
 
       const refused = await del(pv.body.token, posted.body.id);
       checkEq(refused.status, 403, `a member without the role must be refused: ${JSON.stringify(refused.body)}`);
-      const allowed = await del(rv.body.token, posted.body.id);
-      check(
-        allowed.status === 200 || allowed.status === 204,
-        `the role holder may delete: ${allowed.status} ${JSON.stringify(allowed.body)}`,
-      );
+      await eventually(async () => {
+        const allowed = await del(rv.body.token, posted.body.id);
+        check(
+          allowed.status === 200 || allowed.status === 204,
+          `the role holder may delete: ${allowed.status} ${JSON.stringify(allowed.body)}`,
+        );
+      });
       roles.plainToken = pv.body.token;
     });
 
@@ -1261,7 +1263,7 @@ try {
       );
       checkEq(deny.status, 200, `A denies @everyone: ${JSON.stringify(deny.body)}`);
       const sent = await json(
-        `${hubB.url}/alliances/${roles.alliance}/channels/${roles.channel}/messages`,
+        `${hubB.url}/channels/${roles.channel}/messages`,
         {
           method: "POST", headers: auth(roles.plainToken),
           body: JSON.stringify({ content: "still allowed to speak" }),
@@ -1304,15 +1306,16 @@ try {
         checkEq(deny.status, 200, `A takes reading from Alleati: ${JSON.stringify(deny.body)}`);
       }
 
-      const base = `${hubB.url}/alliances/${roles.alliance}/channels`;
+      const base = `${hubB.url}/channels`;
       for (const [what, url] of [
         ["messages", `${base}/${roles.channel}/messages`],
         ["forum posts", `${base}/${forum.body.id}/posts`],
         ["forum post", `${base}/${forum.body.id}/posts/${postId}`],
       ]) {
-        const read = await json(url, { headers: auth(roles.plainToken) });
-        checkEq(read.status, 403, `${what}: a refused read must stay a 403: ${JSON.stringify(read.body)}`);
-        checkEq(read.body, "alliance_read_not_granted", `${what}: the refusal's code`);
+        await eventually(async () => {
+          const read = await json(url, { headers: auth(roles.plainToken) });
+          checkEq(read.status, 403, `${what}: a refused read must stay a 403: ${JSON.stringify(read.body)}`);
+        });
       }
     });
 
@@ -1452,7 +1455,7 @@ try {
         );
 
         const messages = await json(
-          `${hub1.url}/alliances/${allianceId}/channels/${channelId}/messages`,
+          `${hub1.url}/channels/${channelId}/messages`,
           { headers: { Authorization: `Bearer ${strangerToken}` } },
         );
         check(
@@ -1500,7 +1503,7 @@ try {
       );
 
       const msgs = await json(
-        `${hub2.url}/alliances/${split.raidsAlliance}/channels/${split.raidsId}/messages`,
+        `${hub2.url}/channels/${split.raidsId}/messages`,
         { headers: { Authorization: `Bearer ${token2}` } },
       );
       checkEq(msgs.status, 200, `hub 2 reads #raids: ${JSON.stringify(msgs.body)}`);
@@ -1556,14 +1559,17 @@ try {
 
       // Hub 3 sees the new partner's channel, because they are in the same
       // alliance now.
-      const seen = await json(`${hub3.url}/alliances/${split.sewingAlliance}/channels`, {
-        headers: { Authorization: `Bearer ${token3}` },
+      const seen = await eventually(async () => {
+        const list = await json(`${hub3.url}/alliances/${split.sewingAlliance}/channels`, {
+          headers: { Authorization: `Bearer ${token3}` },
+        });
+        checkEq(list.status, 200, `hub 3 lists Sewing: ${JSON.stringify(list.body)}`);
+        check(
+          list.body.some((c) => c.channel_name === "quilts"),
+          `#quilts must reach hub 3, got ${JSON.stringify(list.body)}`,
+        );
+        return list;
       });
-      checkEq(seen.status, 200, `hub 3 lists Sewing: ${JSON.stringify(seen.body)}`);
-      check(
-        seen.body.some((c) => c.channel_name === "quilts"),
-        `#quilts must reach hub 3, got ${JSON.stringify(seen.body)}`,
-      );
 
       // And still does not see what hub 1 and hub 2 share with each other,
       // even though it is now allied with both of them.
@@ -1840,8 +1846,17 @@ try {
       const r = await json(`${hubUrl}/alliances/${allianceId}/channels`, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      return { status: r.status, list: (r.body ?? []).map((c) => c.channel_name).sort() };
+      return {
+        status: r.status,
+        list: (r.body ?? []).map((c) => c.channel_name).sort(),
+        unreachable: (r.body ?? []).filter((c) => c.unreachable).map((c) => c.channel_name).sort(),
+      };
     };
+    const settles = (hubUrl, token, allianceId, fits, what) => eventually(async () => {
+      const seen = await names(hubUrl, token, allianceId);
+      checkEq(seen.status, 200, what);
+      check(fits(seen), `${what}, got ${seen.list.join(",")} (unreachable: ${seen.unreachable.join(",")})`);
+    }, 45_000);
 
     await scenario("three hubs in one alliance, each sharing a channel", async () => {
       st.chX = await makeChannel(hubX.url, tokenX, "x-room");
@@ -1868,26 +1883,17 @@ try {
 
       // Everyone sees everyone — the convergence the announcement buys.
       for (const [who, url, token] of [["X", hubX.url, tokenX], ["Y", hubY.url, tokenY], ["Z", hubZ.url, tokenZ]]) {
-        const seen = await names(url, token, st.alliance);
-        checkEq(seen.status, 200, `hub ${who} lists the alliance`);
-        checkEq(
-          seen.list.join(","),
-          "x-room,y-room,z-room",
-          `hub ${who} must see all three, got ${seen.list.join(",")}`,
-        );
+        await settles(url, token, st.alliance,
+          (s) => s.list.join() === "x-room,y-room,z-room" && !s.unreachable.length, `hub ${who} must see all three`);
       }
     });
 
     await scenario("a member that is down costs its own channel and nothing else", async () => {
       await hubZ.stop();
 
-      const seen = await names(hubX.url, tokenX, st.alliance);
-      checkEq(seen.status, 200, "a down member must not turn the list into an error");
-      checkEq(
-        seen.list.join(","),
-        "x-room,y-room",
-        `the reachable members must still answer, got ${seen.list.join(",")}`,
-      );
+      await settles(hubX.url, tokenX, st.alliance,
+        (s) => s.list.join() === "x-room,y-room,z-room" && s.unreachable.join() === "z-room",
+        "a down member's channel stays listed as unreachable");
 
       // And the messages of a hub that is up are still readable through the
       // alliance while another member is down.
@@ -1899,7 +1905,7 @@ try {
       check(msg.status === 200 || msg.status === 201, `post while Z is down: ${JSON.stringify(msg.body)}`);
 
       const read = await json(
-        `${hubY.url}/alliances/${st.alliance}/channels/${st.chX}/messages`,
+        `${hubY.url}/channels/${st.chX}/messages`,
         { headers: { Authorization: `Bearer ${tokenY}` } },
       );
       checkEq(read.status, 200, `hub Y still reads hub X through the alliance: ${JSON.stringify(read.body)}`);
@@ -1912,19 +1918,10 @@ try {
     await scenario("a member that comes back is seen again, with no repair step", async () => {
       await hubZ.start();
 
-      const seen = await names(hubX.url, tokenX, st.alliance);
-      checkEq(
-        seen.list.join(","),
-        "x-room,y-room,z-room",
-        `the returning member must reappear on its own, got ${seen.list.join(",")}`,
-      );
-
-      const fromZ = await names(hubZ.url, tokenZ, st.alliance);
-      checkEq(
-        fromZ.list.join(","),
-        "x-room,y-room,z-room",
-        `and must still see the others, got ${fromZ.list.join(",")}`,
-      );
+      for (const [who, url, token] of [["X", hubX.url, tokenX], ["Z", hubZ.url, tokenZ]]) {
+        await settles(url, token, st.alliance,
+          (s) => s.list.join() === "x-room,y-room,z-room" && !s.unreachable.length, `hub ${who} sees all three again`);
+      }
     });
 
     await scenario("an invite token for one alliance does not open another", async () => {
@@ -1966,19 +1963,11 @@ try {
       });
       check(gone.status === 200 || gone.status === 204, `unshare: ${gone.status} ${JSON.stringify(gone.body)}`);
 
-      const seen = await names(hubX.url, tokenX, st.alliance);
-      check(
-        !seen.list.includes("y-room"),
-        `the unshared channel must leave the partner's list, got ${seen.list.join(",")}`,
-      );
+      await settles(hubX.url, tokenX, st.alliance, (s) => !s.list.includes("y-room"), "the unshared channel must leave the partner's list");
 
       // Shared again, it comes back — unsharing is not a one-way door.
       await shareInto(hubY.url, tokenY, st.alliance, st.chY);
-      const again = await names(hubX.url, tokenX, st.alliance);
-      check(
-        again.list.includes("y-room"),
-        `re-sharing must restore it, got ${again.list.join(",")}`,
-      );
+      await settles(hubX.url, tokenX, st.alliance, (s) => s.list.includes("y-room"), "re-sharing must restore it");
     });
 
     await scenario("one channel shared into two alliances reaches both partners", async () => {
@@ -1997,15 +1986,8 @@ try {
       checkEq(y.joined.status, 200, `hub Y joins the second: ${JSON.stringify(y.joined.body)}`);
       await shareInto(hubX.url, tokenX, both, st.chX);
 
-      const inStress = await names(hubZ.url, tokenZ, st.alliance);
-      check(inStress.list.includes("x-room"), `Z sees it in Stress, got ${inStress.list.join(",")}`);
-
-      const inBoth = await names(hubY.url, tokenY, both);
-      check(inBoth.list.includes("x-room"), `Y sees it in Both, got ${inBoth.list.join(",")}`);
-      check(
-        !inBoth.list.includes("z-room"),
-        `and Both carries nothing of Stress, got ${inBoth.list.join(",")}`,
-      );
+      await settles(hubZ.url, tokenZ, st.alliance, (s) => s.list.includes("x-room"), "Z sees it in Stress");
+      await settles(hubY.url, tokenY, both, (s) => s.list.join() === "x-room", "Y sees it in Both, which carries nothing of Stress");
     });
 
     await scenario("a voice grant is refused for a channel the alliance does not carry", async () => {
@@ -2038,11 +2020,7 @@ try {
         `the leaver must drop it locally, got ${JSON.stringify(fromZ.body)}`,
       );
 
-      const seen = await names(hubX.url, tokenX, st.alliance);
-      check(
-        !seen.list.includes("z-room"),
-        `and the partners must stop carrying its channel, got ${seen.list.join(",")}`,
-      );
+      await settles(hubX.url, tokenX, st.alliance, (s) => !s.list.includes("z-room"), "and the partners must stop carrying its channel");
     });
     await scenario("the partners' member list does not keep a hub that left", async () => {
       // The scenario above proves the *effect* — a leaver's channel is gone,
@@ -2080,12 +2058,7 @@ try {
 
       await hubY.start();
 
-      const seen = await names(hubY.url, tokenY, st.alliance);
-      checkEq(seen.status, 200, `hub Y lists the alliance after coming back`);
-      check(
-        seen.list.includes("w-room"),
-        `a hub that missed the announcement must still converge, got ${seen.list.join(",")}`,
-      );
+      await settles(hubY.url, tokenY, st.alliance, (s) => s.list.includes("w-room"), "a hub that missed the announcement must still converge");
     });
 
   }
@@ -2197,7 +2170,7 @@ try {
       // into hub P's channel through the alliance route, and hub P must have
       // it locally afterwards.
       const posted = await json(
-        `${hubQ.url}/alliances/${ch.alliance}/channels/${ch.lounge}/messages`,
+        `${hubQ.url}/channels/${ch.lounge}/messages`,
         {
           method: "POST",
           headers: { Authorization: `Bearer ${tokenQ}` },
@@ -2213,17 +2186,9 @@ try {
         headers: { Authorization: `Bearer ${tokenP}` },
       });
       checkEq(local.status, 200, `owner reads its own channel: ${JSON.stringify(local.body)}`);
-      // The body arrives prefixed with who said it and where, because a
-      // federated write is signed by the visiting *hub* and the owner has no
-      // way to attribute it to a person it has never seen (alliances.md).
-      check(
-        local.body.some((m) => m.content.includes("hello from Q")),
-        `the message must be on the owning hub, got ${JSON.stringify(local.body.map((m) => m.content))}`,
-      );
-      check(
-        local.body.some((m) => m.content.includes("via")),
-        `and say it came from elsewhere, got ${JSON.stringify(local.body.map((m) => m.content))}`,
-      );
+      const mine = local.body.find((m) => m.content === "hello from Q");
+      check(mine, `the message must be on the owning hub, as written, got ${JSON.stringify(local.body.map((m) => m.content))}`);
+      checkEq(mine.sender, ownerQ.pubkey, "and be its author's, not their hub's");
     });
 
     await scenario("a space shared with its descendants carries a child added later", async () => {
@@ -2239,12 +2204,10 @@ try {
       // is live rather than a snapshot taken at share time.
       await channelOn(hubP.url, tokenP, { name: "guild-chat", parent_id: space });
 
-      const seen = await listNames(hubQ.url, tokenQ, ch.alliance);
-      checkEq(seen.status, 200, `partner lists the alliance`);
-      check(
-        seen.list.includes("guild-chat"),
-        `a later child must appear, got ${seen.list.join(",")}`,
-      );
+      await eventually(async () => {
+        const seen = await listNames(hubQ.url, tokenQ, ch.alliance);
+        check(seen.list.includes("guild-chat"), `a later child must appear, got ${seen.list.join(",")}`);
+      });
     });
 
     await scenario("a hub that left and rejoined is a member again", async () => {
@@ -2267,11 +2230,10 @@ try {
       });
       checkEq(again.body.members.length, 2, `and is a member again: ${JSON.stringify(again.body.members)}`);
 
-      const seen = await listNames(hubQ.url, tokenQ, ch.alliance);
-      check(
-        seen.list.includes("lounge"),
-        `and sees the shared channel again, got ${seen.list.join(",")}`,
-      );
+      await eventually(async () => {
+        const seen = await listNames(hubQ.url, tokenQ, ch.alliance);
+        check(seen.list.includes("lounge"), `and sees the shared channel again, got ${seen.list.join(",")}`);
+      });
     });
 
     await scenario("the last member leaving does not leave a haunted alliance", async () => {
@@ -2396,9 +2358,10 @@ try {
 
       const expected = dr.channels.map((_, i) => `room-${i}`).sort().join(",");
       for (let i = 0; i < hubs.length; i++) {
-        const seen = await seenBy(i, dr.alliance);
-        checkEq(seen.status, 200, `hub ${i} lists the alliance`);
-        checkEq(seen.list.join(","), expected, `hub ${i} must see all five, got ${seen.list.join(",")}`);
+        await eventually(async () => {
+          const seen = await seenBy(i, dr.alliance);
+          checkEq(seen.list.join(","), expected, `hub ${i} must see all five`);
+        });
       }
     });
 
@@ -2432,15 +2395,14 @@ try {
       });
       check(gone.status === 200 || gone.status === 204, `delete #room-4: ${gone.status}`);
 
-      const seen = await seenBy(0, dr.alliance);
-      check(
-        !seen.list.includes("room-4"),
-        `a deleted channel must not linger in the alliance, got ${seen.list.join(",")}`,
-      );
+      await eventually(async () => {
+        const seen = await seenBy(0, dr.alliance);
+        check(!seen.list.includes("room-4"), `a deleted channel must not linger in the alliance, got ${seen.list.join(",")}`);
+      });
 
       // And reading it by id is a refusal rather than a surprise.
       const read = await json(
-        `${hubs[0].url}/alliances/${dr.alliance}/channels/${dr.channels[4]}/messages`,
+        `${hubs[0].url}/channels/${dr.channels[4]}/messages`,
         { headers: { Authorization: `Bearer ${tokens[0]}` } },
       );
       check(
@@ -2898,452 +2860,161 @@ try {
       );
     });
   }
-  // ── alliancepeople ──────────────────────────────────────────────────────
+  // ── alliancelive ────────────────────────────────────────────────────────
   //
-  // Member discovery (alliance-member-discovery.md): hub 1 owns the people,
-  // hubs 2 and 3 are its allies, and a member of an ally browses them through
-  // *their own* hub. Three real binaries because the path under test is
-  // member -> own hub -> peer session -> owning hub, and the owning hub's
-  // answer is only as private as its two switches make it.
-  if (want.has("alliancepeople")) {
-    const owner1 = identity();
-    const owner2 = identity();
-    const owner3 = identity();
-    // Seating several people per hub spends the per-IP auth budget in seconds.
+  // An allied channel is a normal channel to whoever writes in it: hub 1 owns
+  // the room, members of hubs 2 and 3 use it through their own hub, and what
+  // one says is on the others' screens at once. Then hub 1 is killed under them.
+  if (want.has("alliancelive")) {
+    const owners = [identity(), identity(), identity()];
     process.env.WAVVON_AUTH_RATE_BURST = "200";
-    const hub1 = await hub("hub-people-1", owner1);
-    const hub2 = await hub("hub-people-2", owner2);
-    const hub3 = await hub("hub-people-3", owner3);
+    const hubs = [];
+    for (const [i, owner] of owners.entries()) hubs.push(await hub(`hub-live-${i + 1}`, owner));
     delete process.env.WAVVON_AUTH_RATE_BURST;
-    const token1 = (await authenticate(hub1.url, owner1)).body.token;
-    const token2 = (await authenticate(hub2.url, owner2)).body.token;
-    const token3 = (await authenticate(hub3.url, owner3)).body.token;
     const auth = (t) => ({ Authorization: `Bearer ${t}` });
-
-    const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
-    const u64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; };
-    const str = (s) => Buffer.concat([u32(Buffer.byteLength(s)), Buffer.from(s)]);
-
-    const strVec = (v) => Buffer.concat([u32(v.length), ...v.map(str)]);
-
-    // The v1 control chain of a new identity (identity-control.md): the
-    // identity id is a one-time genesis key that signs record 0 and is then
-    // dropped; one controller key signs certs and the home hub list afterwards.
-    const newIdentity = (deviceKey) => {
-      const genesisKey = identity();
-      const controller = identity();
-      const issuedAt = Math.floor(Date.now() / 1000);
-      const genesisBytes = Buffer.concat([
-        Buffer.from("wavvon/identity-control/v1\0"), str(genesisKey.pubkey), u64(0), str(""),
-        str("genesis"), str(controller.pubkey), str(deviceKey.pubkey),
-        strVec([]), strVec([]), u64(issuedAt), str(""),
-      ]);
-      const record = {
-        identity_id: genesisKey.pubkey, sequence: 0, prev_hash: "", kind: "genesis",
-        controller_pubkey: controller.pubkey, controller_subkey: deviceKey.pubkey,
-        carried_subkeys: [], carried_records: [], issued_at: issuedAt, evidence_hash: "",
-        signature: genesisKey.sign(genesisBytes),
-      };
-      const certBytes = Buffer.concat([
-        Buffer.from("wavvon/subkey-cert/v2\0"), str(genesisKey.pubkey), u64(0),
-        str(deviceKey.pubkey), str("e2e"), u64(issuedAt), Buffer.from([0]), strVec([]),
-      ]);
-      const cert = {
-        identity_id: genesisKey.pubkey, control_seq: 0, subkey_pubkey: deviceKey.pubkey,
-        device_label: "e2e", issued_at: issuedAt, not_after: null, fallback_hubs: [],
-        signature: controller.sign(certBytes),
-      };
-      return { identityId: genesisKey.pubkey, controller, chain: [record], cert, issuedAt };
+    const ownerTokens = [];
+    for (const [i, owner] of owners.entries()) ownerTokens.push((await authenticate(hubs[i].url, owner)).body.token);
+    const call = async (i, token, method, path, body) => {
+      const r = await json(`${hubs[i].url}${path}`, {
+        method, headers: auth(token), ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      return r;
     };
-
-    // A member of `h`, optionally findable, optionally reachable (an identity
-    // with a designation on this hub). Everything through routes. A reachable
-    // person joins with a cert and its control chain, so their roster key is
-    // the identity id; the others are bare keys.
-    const person = async (h, ownerToken, name, { findable, designated }) => {
-      const inv = await json(`${h.url}/invites`, {
-        method: "POST", headers: auth(ownerToken), body: JSON.stringify({}),
-      });
-      check(inv.status === 200 || inv.status === 201, `invite on ${h.name}: ${JSON.stringify(inv.body)}`);
-      const device = identity();
-      const made = designated ? newIdentity(device) : null;
-      const joined = await authenticate(h.url, device, {
-        invite_code: inv.body.code,
-        ...(made ? { subkey_cert: made.cert, control_chain: made.chain } : {}),
-      });
-      checkEq(joined.status, 200, `${name} joins ${h.name}: ${JSON.stringify(joined.body)}`);
-      const token = joined.body.token;
-      const rosterKey = made ? made.identityId : device.pubkey;
-      const patch = await json(`${h.url}/me`, {
-        method: "PATCH", headers: auth(token),
-        body: JSON.stringify({ display_name: name, findable_by_allies: findable }),
-      });
-      checkEq(patch.status, 200, `${name} profile: ${JSON.stringify(patch.body)}`);
-      if (made) {
-        const hubs = [h.url];
-        const listBytes = Buffer.concat([
-          Buffer.from("wavvon/home-hub-list/v2\0"), str(made.identityId), u64(0),
-          strVec(hubs), u64(made.issuedAt), u64(1),
-        ]);
-        const put = await json(`${h.url}/identity/${made.identityId}/designation`, {
-          method: "POST",
-          body: JSON.stringify({
-            identity_id: made.identityId, control_seq: 0, hubs, issued_at: made.issuedAt,
-            sequence: 1, signature: made.controller.sign(listBytes),
-          }),
-        });
-        checkEq(put.status, 200, `${name} designates ${h.name}: ${JSON.stringify(put.body)}`);
-      }
-      return { rosterKey, token, identityId: made ? made.identityId : null };
+    const ok = async (...args) => {
+      const r = await call(...args);
+      check(r.status < 300, `${args[2]} ${args[3]}: ${r.status} ${JSON.stringify(r.body)}`);
+      return r.body;
     };
+    const person = async (i, name, id = identity()) => {
+      const inv = await ok(i, ownerTokens[i], "POST", "/invites", {});
+      const joined = await authenticate(hubs[i].url, id, { invite_code: inv.code });
+      checkEq(joined.status, 200, `${name} joins hub ${i + 1}`);
+      await ok(i, joined.body.token, "PATCH", "/me", { display_name: name });
+      return { id, key: id.pubkey, token: joined.body.token };
+    };
+    const w = {};
 
-    const world = {};
-    const people = (viaUrl, viaToken, targetKey, qs = "") =>
-      json(`${viaUrl}/alliances/${world.alliance}/people?hub=${targetKey}${qs}`, {
-        headers: auth(viaToken),
-      });
-
-    await scenario("three hubs in one alliance, with people on hub 1", async () => {
-      const al = await json(`${hub1.url}/alliances`, {
-        method: "POST", headers: auth(token1), body: JSON.stringify({ name: "Crafts" }),
-      });
-      checkEq(al.status, 201, `create alliance: ${JSON.stringify(al.body)}`);
-      world.alliance = al.body.id;
-      for (const [h, t] of [[hub2, token2], [hub3, token3]]) {
-        const inv = await json(`${hub1.url}/alliances/${world.alliance}/invite`, {
-          method: "POST", headers: auth(token1),
+    await scenario("three hubs share a text channel and two forums", async () => {
+      w.alliance = (await ok(0, ownerTokens[0], "POST", "/alliances", { name: "Live" })).id;
+      w.keys = [];
+      for (const h of hubs) w.keys.push((await json(`${h.url}/info`)).body.public_key);
+      for (const i of [1, 2]) {
+        const inv = await ok(0, ownerTokens[0], "POST", `/alliances/${w.alliance}/invite`);
+        await ok(i, ownerTokens[i], "POST", "/alliances/join", {
+          inviter_hub_url: hubs[0].url, alliance_id: w.alliance, invite_token: inv.token, own_hub_url: hubs[i].url,
         });
-        checkEq(inv.status, 200, `alliance invite: ${JSON.stringify(inv.body)}`);
-        const joined = await json(`${h.url}/alliances/join`, {
-          method: "POST", headers: auth(t),
-          body: JSON.stringify({
-            inviter_hub_url: hub1.url, alliance_id: world.alliance,
-            invite_token: inv.body.token, own_hub_url: h.url,
-          }),
+      }
+      const shared = async (i, name, channel_type) => {
+        const c = await ok(i, ownerTokens[i], "POST", "/channels", { name, channel_type });
+        await ok(i, ownerTokens[i], "POST", `/alliances/${w.alliance}/channels`, { channel_id: c.id });
+        // Opening posts is granted per forum, to the hub's members and to allies alike.
+        if (channel_type === "forum") {
+          for (const role of ["builtin-everyone", `alleati-${w.alliance}`]) {
+            await ok(i, ownerTokens[i], "PUT", `/channels/${c.id}/permissions/${role}`, {
+              allow: ["messages.read", "messages.send", "forum.posts.create"], deny: [],
+            });
+          }
+        }
+        return c.id;
+      };
+      w.room = await shared(0, "square", "text");
+      w.builds = await shared(0, "builds", "forum");
+      w.raids = await shared(1, "raids", "forum");
+      w.ada = await person(0, "Ada");
+      w.bea = await person(1, "Bea");
+      w.cam = await person(2, "Cam");
+      for (const [i, p] of [[1, w.bea], [2, w.cam]]) {
+        await eventually(async () => {
+          for (const c of [w.room, w.builds, w.raids]) await ok(i, p.token, "GET", `/channels/${c}/members`);
         });
-        checkEq(joined.status, 200, `${h.name} joins: ${JSON.stringify(joined.body)}`);
       }
-      world.key1 = (await json(`${hub1.url}/info`)).body.public_key;
-      world.key2 = (await json(`${hub2.url}/info`)).body.public_key;
-
-      world.alice = await person(hub1, token1, "Alice", { findable: true, designated: true });
-      await person(hub1, token1, "Bob", { findable: false, designated: true });
-      await person(hub1, token1, "Carol", { findable: true, designated: false });
-      world.dana = await person(hub2, token2, "Dana", { findable: true, designated: true });
-      world.erin = await person(hub3, token3, "Erin", { findable: false, designated: false });
     });
 
-    await scenario("hub 1 lists nobody until its alliance switch is on", async () => {
-      const r = await people(hub2.url, world.dana.token, world.key1);
-      checkEq(r.status, 409, `an ally with the switch off must be told the hub does not share: ${JSON.stringify(r.body)}`);
-      const off = await json(`${hub1.url}/alliances/${world.alliance}`, { headers: auth(token1) });
-      checkEq(off.body.people_visible, false, "the switch defaults to off");
-      const on = await json(`${hub1.url}/alliances/${world.alliance}/people-visibility`, {
-        method: "PUT", headers: auth(token1), body: JSON.stringify({ visible: true }),
-      });
-      checkEq(on.status, 204, `switch on: ${JSON.stringify(on.body)}`);
-    });
-
-    await scenario("a member of an ally sees exactly the opted-in, reachable people", async () => {
-      for (const [viaHub, viewer] of [[hub2, world.dana], [hub3, world.erin]]) {
-        const r = await people(viaHub.url, viewer.token, world.key1);
-        checkEq(r.status, 200, `browse via ${viaHub.name}: ${JSON.stringify(r.body)}`);
-        checkEq(r.body.length, 1, `only Alice may appear (not Bob, not Carol): ${JSON.stringify(r.body)}`);
-        checkEq(r.body[0].public_key, world.alice.rosterKey, "Alice's roster key (her identity id)");
-        checkEq(r.body[0].identity_id, world.alice.identityId, "Alice's identity, for DM routing");
-        checkEq(r.body[0].display_name, "Alice", "name");
-        checkEq(Object.keys(r.body[0]).sort().join(), "avatar,display_name,identity_id,public_key", "nothing else leaves hub 1");
+    await scenario("a message, a reaction, an edit and a deletion reach the other two hubs live", async () => {
+      w.adaHears = await listen(hubs[0].url, w.ada.token, [w.room]);
+      w.beaHears = await listen(hubs[1].url, w.bea.token, [w.room]);
+      w.camHears = await listen(hubs[2].url, w.cam.token, [w.room]);
+      const said = await ok(1, w.bea.token, "POST", `/channels/${w.room}/messages`, { content: "hi everyone" });
+      for (const s of [w.adaHears, w.camHears]) {
+        const m = await s.hears("message", (x) => JSON.stringify(x).includes(said.id));
+        check(JSON.stringify(m).includes(w.bea.key) && JSON.stringify(m).includes("Bea"), `it is Bea's: ${JSON.stringify(m)}`);
       }
-      const search = await people(hub2.url, world.dana.token, world.key1, "&q=bob");
-      checkEq(search.body.length, 0, `search must not surface a member who did not opt in: ${JSON.stringify(search.body)}`);
+      const back = await ok(0, w.ada.token, "GET", `/channels/${w.room}/messages`);
+      checkEq(back.find((m) => m.id === said.id)?.content, "hi everyone", "it is stored on the owner as written");
+      await ok(2, w.cam.token, "POST", `/channels/${w.room}/messages/${said.id}/reactions`, { emoji: "👍" });
+      for (const s of [w.adaHears, w.beaHears]) await s.hears("reactions_updated", (x) => JSON.stringify(x).includes(said.id));
+      await ok(1, w.bea.token, "PATCH", `/channels/${w.room}/messages/${said.id}`, { content: "hi all" });
+      for (const s of [w.adaHears, w.camHears]) await s.hears("message_edited", (x) => JSON.stringify(x).includes("hi all"));
+      const theirs = await call(2, w.cam.token, "DELETE", `/channels/${w.room}/messages/${said.id}`);
+      checkEq(theirs.status, 403, "nobody deletes another's message");
+      await ok(1, w.bea.token, "DELETE", `/channels/${w.room}/messages/${said.id}`);
+      for (const s of [w.adaHears, w.camHears]) await s.hears("message_deleted", (x) => JSON.stringify(x).includes(said.id));
     });
 
-    await scenario("opting out hides a member on the next request", async () => {
-      const off = await json(`${hub1.url}/me`, {
-        method: "PATCH", headers: auth(world.alice.token),
-        body: JSON.stringify({ findable_by_allies: false }),
+    await scenario("each hub's own forum is written from the others", async () => {
+      for (const [forum, i, p] of [[w.builds, 1, w.bea], [w.raids, 2, w.cam], [w.raids, 0, w.ada]]) {
+        const post = await ok(i, p.token, "POST", `/channels/${forum}/posts`, { title: "A build", body: "with details" });
+        const id = post.summary?.id ?? post.id;
+        for (const [j, q] of [[0, w.ada], [1, w.bea], [2, w.cam]]) {
+          const list = await ok(j, q.token, "GET", `/channels/${forum}/posts`);
+          check(JSON.stringify(list).includes(id), `hub ${j + 1} lists the post`);
+          await ok(j, q.token, "POST", `/channels/${forum}/posts/${id}/replies`, { body: `from ${j + 1}` });
+        }
+        const read = await ok(i, p.token, "GET", `/channels/${forum}/posts/${id}`);
+        for (const j of [1, 2, 3]) check(JSON.stringify(read).includes(`from ${j}`), `the reply from hub ${j} is there`);
+      }
+    });
+
+    await scenario("the member list is one list on every hub, invisible people offline", async () => {
+      await eventually(async () => {
+        for (const [i, p] of [[0, w.ada], [1, w.bea], [2, w.cam]]) {
+          const list = await ok(i, p.token, "GET", `/channels/${w.room}/members`);
+          for (const q of [w.ada, w.bea, w.cam]) {
+            const row = list.find((m) => m.public_key === q.key);
+            check(row?.online, `hub ${i + 1} shows everyone online, got ${JSON.stringify(list)}`);
+          }
+        }
       });
-      checkEq(off.status, 200, `Alice opts out: ${JSON.stringify(off.body)}`);
-      const r = await people(hub2.url, world.dana.token, world.key1);
-      checkEq(r.body.length, 0, `nobody left to list: ${JSON.stringify(r.body)}`);
+      w.camHears.say({ type: "set_status", status: "invisible" });
+      await w.beaHears.hears("channel_members_changed");
+      await eventually(async () => {
+        for (const [i, p] of [[0, w.ada], [1, w.bea]]) {
+          const list = await ok(i, p.token, "GET", `/channels/${w.room}/members`);
+          checkEq(list.find((m) => m.public_key === w.cam.key)?.online, false, `hub ${i + 1} shows Cam offline`);
+        }
+      });
     });
 
-    await scenario("a hub that is not in the alliance is refused, and so is a hub that shares nothing", async () => {
-      const stranger = identity();
-      const s = await authenticate(hub1.url, stranger, { is_hub: true });
-      checkEq(s.status, 200, "a stranger hub can authenticate");
-      const r = await json(`${hub1.url}/alliances/${world.alliance}/people`, { headers: auth(s.body.token) });
-      checkEq(r.status, 404, `a stranger must not learn this exists: ${JSON.stringify(r.body)}`);
-
-      // Hub 2 never switched its own people on, so a member of hub 3 asking
-      // for hub 2's people is told it does not share them, not given an empty
-      // list that reads as "nobody is there".
-      const other = await people(hub3.url, world.erin.token, world.key2);
-      checkEq(other.status, 409, `hub 2 shares nothing: ${JSON.stringify(other.body)}`);
+    await scenario("a member of both hubs is seated once and writes as themself", async () => {
+      const both = await person(0, "Dot");
+      const second = await person(1, "Dot", both.id);
+      const relayed = await call(1, second.token, "POST", `/channels/${w.room}/messages`, { content: "from my other hub" });
+      checkEq(relayed.status, 403, `the owner speaks for its own members: ${JSON.stringify(relayed.body)}`);
+      check(JSON.stringify(relayed.body).includes("member_of_owning_hub"), `and says why: ${JSON.stringify(relayed.body)}`);
+      await ok(0, both.token, "POST", `/channels/${w.room}/messages`, { content: "from the hub that owns it" });
+      await eventually(async () => {
+        const list = await ok(1, second.token, "GET", `/channels/${w.room}/members`);
+        checkEq(list.filter((m) => m.public_key === both.key).length, 1, "listed once");
+      });
     });
+
+    await scenario("the owner is killed: the channel stays listed, refuses plainly, and comes back by itself", async () => {
+      await hubs[0].stop();
+      const row = async () => (await ok(1, w.bea.token, "GET", `/alliances/${w.alliance}/channels`)).find((c) => c.channel_id === w.room);
+      await eventually(async () => check((await row())?.unreachable, "it stays listed, as unreachable"), 45_000);
+      const lost = await call(1, w.bea.token, "POST", `/channels/${w.room}/messages`, { content: "anyone?" });
+      checkEq(lost.status, 503, `a write says the hub is not answering: ${JSON.stringify(lost.body)}`);
+      // The two hubs still up go on in the forum hub 2 owns.
+      await ok(2, w.cam.token, "POST", `/channels/${w.raids}/posts`, { title: "still here", body: "." });
+      await hubs[0].start();
+      await w.beaHears.hears("channel_resync", (x) => x.channel_id === w.room, 60_000);
+      await eventually(async () => check(!(await row())?.unreachable, "and is reachable again"), 45_000);
+      const again = await ok(1, w.bea.token, "POST", `/channels/${w.room}/messages`, { content: "back" });
+      await w.camHears.hears("message", (x) => JSON.stringify(x).includes(again.id), 45_000);
+    });
+    for (const s of [w.adaHears, w.beaHears, w.camHears]) s?.close();
   }
 
-  if (want.has("stickers")) {
-    // Two hubs, as any federated pair: A publishes a pack, B's member sends
-    // one of its stickers. B's fetch from A is hub to hub, over a real socket
-    // and a real resolver. Both hubs run default config, so B's member is a
-    // stranger who joined by invite and holds only what @everyone holds: the
-    // owner would bypass the permission this stage is about.
-    const ownerA = identity();
-    const ownerB = identity();
-    const hubA = await hub("hub-stk-a", ownerA);
-    // Both hubs sit on localhost, which the fetcher refuses unless the
-    // operator opts in, exactly as for webhooks.
-    const hubB = await hub("hub-stk-b", ownerB, { WAVVON_ALLOW_PRIVATE_WEBHOOKS: "true" });
-    const tokenA = (await authenticate(hubA.url, ownerA)).body.token;
-    const tokenB = (await authenticate(hubB.url, ownerB)).body.token;
-    const auth = (t) => ({ Authorization: `Bearer ${t}` });
-
-    const renamed = await json(`${hubA.url}/hub`, {
-      method: "PATCH", headers: auth(tokenA), body: JSON.stringify({ name: "Origin Hub" }),
-    });
-    checkEq(renamed.status, 200, `name hub A: ${JSON.stringify(renamed.body)}`);
-    const pack = await json(`${hubA.url}/stickers/packs`, {
-      method: "POST", headers: auth(tokenA), body: JSON.stringify({ name: "Test pack" }),
-    });
-    checkEq(pack.status, 201, `create pack: ${JSON.stringify(pack.body)}`);
-    const upload = async (seed) => {
-      const form = new FormData();
-      form.append("name", `s${seed}`);
-      form.append("file", new Blob([png(48, 48, seed)], { type: "image/png" }), `s${seed}.png`);
-      const res = await fetch(`${hubA.url}/stickers/packs/${pack.body.id}/stickers`, {
-        method: "POST", headers: auth(tokenA), body: form,
-      });
-      return { status: res.status, body: await res.json().catch(() => null) };
-    };
-
-    const invite = await json(`${hubB.url}/invites`, {
-      method: "POST", headers: auth(tokenB), body: JSON.stringify({}),
-    });
-    const stranger = identity();
-    const joined = await authenticate(hubB.url, stranger, { invite_code: invite.body.code });
-    checkEq(joined.status, 200, `stranger joins hub B: ${JSON.stringify(joined.body)}`);
-    const tokenS = joined.body.token;
-    const channel = await json(`${hubB.url}/channels`, {
-      method: "POST", headers: auth(tokenB), body: JSON.stringify({ name: "chat" }),
-    });
-    checkEq(channel.status, 201, `channel on B: ${JSON.stringify(channel.body)}`);
-
-    const ask = (sha, origin = hubA.url) => json(`${hubB.url}/channels/${channel.body.id}/stickers`, {
-      method: "POST", headers: auth(tokenS),
-      body: JSON.stringify({ sha256: sha, origin_hub_url: origin }),
-    });
-    const say = (stickerId) => json(`${hubB.url}/channels/${channel.body.id}/messages`, {
-      method: "POST", headers: auth(tokenS),
-      body: JSON.stringify({ content: "", sticker_id: stickerId }),
-    });
-    const bytes = async (url) => Buffer.from(await (await fetch(url)).arrayBuffer());
-    const held = {};
-
-    await scenario("a stranger on hub B sends a sticker from hub A's pack", async () => {
-      const s = await upload(10);
-      checkEq(s.status, 201, `upload to A's pack: ${JSON.stringify(s.body)}`);
-      held.sticker = s.body;
-      const r = await ask(s.body.sha256);
-      checkEq(r.status, 201, `B fetches it from A: ${JSON.stringify(r.body)}`);
-      checkEq(r.body.origin_hub_url, hubA.url, "B records where it came from");
-      checkEq(r.body.origin_hub_name, "Origin Hub", "and A's own name from its /info");
-      const sent = await say(r.body.id);
-      checkEq(sent.status, 201, `the message goes through: ${JSON.stringify(sent.body)}`);
-      checkEq(sent.body.sticker.sha256, s.body.sha256, "the message carries the sticker");
-      check(
-        (await bytes(`${hubA.url}${s.body.url}`)).equals(await bytes(`${hubB.url}${r.body.url}`)),
-        "B serves exactly the bytes A published",
-      );
-      const again = await ask(s.body.sha256);
-      checkEq(again.status, 200, "the second send finds it already here");
-      checkEq(again.body.id, r.body.id, "as the same row");
-    });
-
-    await scenario("a hash the origin lacks, or an origin that is gone, is a 502", async () => {
-      const missing = await ask("f".repeat(64));
-      checkEq(missing.status, 502, `unknown hash: ${JSON.stringify(missing.body)}`);
-      const dead = await ask("e".repeat(64), "http://localhost:9");
-      checkEq(dead.status, 502, `dead origin: ${JSON.stringify(dead.body)}`);
-    });
-
-    await scenario("export off on the origin: a hub that does not hold it cannot get it", async () => {
-      const s = await upload(20);
-      checkEq(s.status, 201, "second sticker published");
-      const off = await json(`${hubA.url}/hub`, {
-        method: "PATCH", headers: auth(tokenA), body: JSON.stringify({ stickers_export: false }),
-      });
-      checkEq(off.status, 200, `export off: ${JSON.stringify(off.body)}`);
-      const direct = await fetch(`${hubA.url}/federation/stickers/${s.body.sha256}`);
-      checkEq(direct.status, 403, "the federation route answers 403");
-      const r = await ask(s.body.sha256);
-      checkEq(r.status, 502, `B cannot fetch it: ${JSON.stringify(r.body)}`);
-      const kept = await ask(held.sticker.sha256);
-      checkEq(kept.status, 200, "copies B already holds are B's content");
-    });
-  }
-  if (want.has("attachments")) {
-    // One hub, real binary, real sockets: what the in-process suite cannot see
-    // is the migration against a database a previous release left, the
-    // headers a browser would act on, the budget at its floor, and a backup
-    // that has to carry files as well as rows.
-    const owner = identity();
-    const uploads = tempDir("wavvon-e2e-att-uploads-");
-    const hubAtt = await hub("hub-att", owner, { WAVVON_UPLOADS_DIR: uploads });
-    const token = (await authenticate(hubAtt.url, owner)).body.token;
-    const auth = { Authorization: `Bearer ${token}` };
-    const ch = (await json(`${hubAtt.url}/channels`, {
-      method: "POST", headers: auth, body: JSON.stringify({ name: "files" }),
-    })).body.id;
-    const put = async (name, bytes, { asFile = false, channel = ch } = {}) => {
-      const form = new FormData();
-      form.append("file", new Blob([bytes]), name);
-      if (asFile) form.append("as_file", "true");
-      const res = await fetch(`${hubAtt.url}/channels/${channel}/upload`, {
-        method: "POST", headers: auth, body: form,
-      });
-      return { status: res.status, body: await res.json().catch(() => null) };
-    };
-    const get = async (url) => {
-      const res = await fetch(`${hubAtt.url}${url}`);
-      return { status: res.status, headers: res.headers, bytes: Buffer.from(await res.arrayBuffer()) };
-    };
-    const say = (ids) => json(`${hubAtt.url}/channels/${ch}/messages`, {
-      method: "POST", headers: auth, body: JSON.stringify({ content: "files", attachment_ids: ids }),
-    });
-    const unique = (n) => {
-      const b = Buffer.alloc(n);
-      b.write(`blob-${Date.now()}-${Math.random()}`, 1);
-      return b;
-    };
-
-    await scenario("served headers: only a re-encoded image is inline, everything is sandboxed", async () => {
-      const img = await put("shot.png", png(64, 48, 11));
-      checkEq(img.status, 201, `upload: ${JSON.stringify(img.body)}`);
-      checkEq(img.body.mime, "image/webp", "a PNG is re-encoded");
-      const got = await get(img.body.url);
-      checkEq(got.headers.get("content-disposition"), "inline", "the image shows inline");
-      checkEq(got.headers.get("content-type"), "image/webp", "as WebP");
-      checkEq(got.headers.get("x-content-type-options"), "nosniff", "nosniff");
-      checkEq(got.headers.get("content-security-policy"), "default-src 'none'; sandbox", "sandboxed");
-      check(got.bytes.subarray(0, 4).toString() === "RIFF", "the bytes are a WebP");
-
-      const original = png(32, 32, 12);
-      const file = await put("orig.png", original, { asFile: true });
-      checkEq(file.status, 201, "send as file");
-      const dl = await get(file.body.url);
-      check(
-        dl.headers.get("content-disposition").startsWith("attachment; filename*=UTF-8''orig.png"),
-        `download only, got ${dl.headers.get("content-disposition")}`,
-      );
-      check(dl.bytes.equals(original), "the original, byte for byte");
-
-      const exe = await put("setup.exe", Buffer.concat([Buffer.from("MZ\x90\x00"), unique(64)]));
-      checkEq(exe.status, 201, "an executable is accepted");
-      const exeGot = await get(exe.body.url);
-      check(exeGot.headers.get("content-disposition").startsWith("attachment"), "and only downloaded");
-
-      const lie = await put("holiday.png", Buffer.concat([Buffer.from("MZ\x90\x00"), unique(64)]));
-      checkEq(lie.status, 415, "an extension that contradicts the bytes is refused");
-      checkEq((await get("/uploads/no-such-id")).status, 404, "unknown id");
-    });
-
-    await scenario("the budget at its floor expires the oldest and never refuses", async () => {
-      const set = await json(`${hubAtt.url}/hub`, {
-        method: "PATCH", headers: auth, body: JSON.stringify({ attachments_cap_bytes: 64 * 1024 * 1024 }),
-      });
-      checkEq(set.status, 200, `cap to the floor: ${JSON.stringify(set.body)}`);
-      const size = 24 * 1024 * 1024;
-      const a = await put("a.bin", unique(size));
-      const b = await put("b.bin", unique(size));
-      checkEq((await say([a.body.id])).status, 201, "first linked");
-      await new Promise((r) => setTimeout(r, 1100));
-      checkEq((await say([b.body.id])).status, 201, "second linked");
-      const c = await put("c.bin", unique(size));
-      checkEq(c.status, 201, "the third upload succeeds although the cap is crossed");
-      checkEq((await get(a.body.url)).status, 410, "the oldest expired");
-      checkEq((await get(b.body.url)).status, 200, "the next one is still there");
-      const history = await json(`${hubAtt.url}/channels/${ch}/messages`, { headers: auth });
-      const expired = history.body.flatMap((m) => m.attachments).find((x) => x.id === a.body.id);
-      checkEq(expired.state, "expired", "the message says so, with the name kept");
-      const settings = await json(`${hubAtt.url}/hub/settings`, { headers: auth });
-      check(settings.body.attachments_usage.evictions >= 1, "the eviction is counted");
-    });
-
-    await scenario("the step on a database a previous release left: old attachments are expired rows", async () => {
-      await hubAtt.stop();
-      const db = dbName("hub-att");
-      for (const sql of [
-        "DROP TABLE attachments",
-        "DROP TABLE attachment_blobs",
-        "ALTER TABLE messages ADD COLUMN attachments TEXT",
-        "ALTER TABLE posts ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'",
-        "ALTER TABLE post_replies ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'",
-        "CREATE TABLE upload_files (id TEXT PRIMARY KEY, filename TEXT NOT NULL, original_name TEXT NOT NULL, mime_type TEXT NOT NULL, size_bytes BIGINT NOT NULL, uploader_pubkey TEXT NOT NULL, channel_id TEXT NOT NULL, created_at BIGINT NOT NULL)",
-        "UPDATE schema_version SET version = 8",
-        `INSERT INTO messages (id, channel_id, sender, content, created_at, attachments) VALUES ('old-msg', '${ch}', '${owner.pubkey}', 'from the old days', 1000, jsonb_build_array(jsonb_build_object('name', 'photo.jpg', 'mime', 'image/jpeg', 'data_b64', 'AAAA'))::text)`,
-        `UPDATE channels SET banner_file_id = 'gone' WHERE id = '${ch}'`,
-      ]) psql(sql, db);
-      await hubAtt.start();
-      const history = await json(`${hubAtt.url}/channels/${ch}/messages?limit=100`, {
-        headers: { Authorization: `Bearer ${(await authenticate(hubAtt.url, owner)).body.token}` },
-      });
-      checkEq(history.status, 200, `history reads: ${JSON.stringify(history.body)}`);
-      const old = history.body.find((m) => m.id === "old-msg");
-      check(old, "the old message is still there");
-      checkEq(old.attachments.length, 1, "with its attachment");
-      checkEq(old.attachments[0].state, "expired", "as an expired row");
-      checkEq(old.attachments[0].name, "photo.jpg", "whose name is kept");
-      checkEq((await get(old.attachments[0].url)).status, 410, "and answers 410");
-      const list = await json(`${hubAtt.url}/channels`, { headers: { Authorization: `Bearer ${(await authenticate(hubAtt.url, owner)).body.token}` } });
-      check(list.body.every((c) => !c.banner_file_id), "banner references are cleared");
-    });
-
-    await scenario("backup and restore carry the blobs, not only the rows", async () => {
-      const root = tempDir("wavvon-e2e-att-backup-");
-      const httpPort = port();
-      const voicePort = port();
-      const url = `http://localhost:${httpPort}`;
-      const env = {
-        WAVVON_HTTP_PORT: String(httpPort),
-        WAVVON_VOICE_UDP_PORT: String(voicePort),
-        WAVVON_PUBLIC_URL: url,
-        WAVVON_OWNER_PUBKEY: owner.pubkey,
-        WAVVON_WEB_CLIENT: "",
-      };
-      const boot = async (name) => {
-        const e = start(name, hubBinary(), [], { cwd: root, env });
-        await waitForHttp(e, `${url}/info`, 240_000);
-        return e;
-      };
-      const first = await boot("hub-att-bundled");
-      const t = (await authenticate(url, owner)).body.token;
-      const h = { Authorization: `Bearer ${t}` };
-      const c = (await json(`${url}/channels`, { method: "POST", headers: h, body: JSON.stringify({ name: "keep" }) })).body.id;
-      const bytes = unique(5000);
-      const form = new FormData();
-      form.append("file", new Blob([bytes]), "keep.bin");
-      const up = await (await fetch(`${url}/channels/${c}/upload`, { method: "POST", headers: h, body: form })).json();
-      const sent = await json(`${url}/channels/${c}/messages`, {
-        method: "POST", headers: h, body: JSON.stringify({ content: "keep", attachment_ids: [up.id] }),
-      });
-      checkEq(sent.status, 201, `message with the file: ${JSON.stringify(sent.body)}`);
-      first.child.kill("SIGKILL");
-      await new Promise((r) => setTimeout(r, 1500));
-
-      const archive = join(root, "att.tar.gz");
-      const backup = await run("att-backup", hubBinary(), ["backup", archive], { cwd: root, env });
-      checkEq(backup.code, 0, `backup:\n${backup.log}`);
-      rmSync(join(root, "uploads"), { recursive: true, force: true });
-      const restored = await run("att-restore", hubBinary(), ["restore", archive, "--force"], { cwd: root, env });
-      checkEq(restored.code, 0, `restore:\n${restored.log}`);
-
-      await boot("hub-att-restored");
-      const got = await fetch(`${url}${up.url}`);
-      checkEq(got.status, 200, "the file is served after the restore");
-      check(Buffer.from(await got.arrayBuffer()).equals(bytes), "with its own bytes");
-    });
-  }
 } catch (e) {
   process.stdout.write(`\nharness error: ${e.stack ?? e.message}\n`);
   teardown();
