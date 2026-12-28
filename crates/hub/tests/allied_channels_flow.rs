@@ -493,6 +493,7 @@ async fn an_alliance_role_opens_a_channel_only_to_its_holders() {
         .unwrap()
         .clone();
     assert_eq!(bea_row["group_role"], "Officers");
+    assert_eq!(bea_row["hub_url"], b.url, "where to write to her");
 
     // Taken away, it stops at once, on the socket that is already open, and
     // the client is told to look at its channels again.

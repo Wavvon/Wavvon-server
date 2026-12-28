@@ -44,6 +44,9 @@ pub struct ChannelMember {
     /// The hub they are a member of, for their card.
     pub hub_public_key: String,
     pub hub_name: String,
+    /// Where that hub is, to write to them or befriend them from another one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -122,6 +125,7 @@ async fn alliances_of(db: &sqlx::PgPool, channel_id: &str) -> Result<Vec<String>
 async fn everyone(state: &AppState, channel_id: &str) -> Result<Vec<ChannelMember>, ApiErr> {
     let own_key = state.hub_identity.public_key_hex();
     let own_name = crate::routes::hub::current_hub_name(state).await;
+    let own_url = Some(state.public_url().await).filter(|u| !u.is_empty());
     let alliances = alliances_of(&state.db, channel_id).await?;
 
     // Alliance roles, first by age: the order the alliance page lists them in.
@@ -193,6 +197,7 @@ async fn everyone(state: &AppState, channel_id: &str) -> Result<Vec<ChannelMembe
                     group_role_priority,
                     hub_public_key: own_key.clone(),
                     hub_name: own_name.clone(),
+                    hub_url: own_url.clone(),
                 }
             },
         )
@@ -210,13 +215,13 @@ async fn everyone(state: &AppState, channel_id: &str) -> Result<Vec<ChannelMembe
             .map_err(db_err)?
             .into_iter()
             .collect();
-    let names: HashMap<String, String> =
-        sqlx::query_as("SELECT DISTINCT hub_public_key, hub_name FROM alliance_members")
+    let hubs: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT DISTINCT hub_public_key, hub_name, hub_url FROM alliance_members")
             .fetch_all(&state.db)
             .await
-            .map_err(db_err)?
-            .into_iter()
-            .collect();
+            .map_err(db_err)?;
+    let hubs: HashMap<String, (String, String)> =
+        hubs.into_iter().map(|(k, n, u)| (k, (n, u))).collect();
     // Someone who came through two allied hubs is one person: shown online if
     // either says so.
     visitors.sort_by_key(|(_, p)| !p.online);
@@ -235,7 +240,8 @@ async fn everyone(state: &AppState, channel_id: &str) -> Result<Vec<ChannelMembe
             status_custom: p.status_custom,
             group_role,
             group_role_priority,
-            hub_name: names.get(&hub).cloned().unwrap_or_default(),
+            hub_name: hubs.get(&hub).map(|h| h.0.clone()).unwrap_or_default(),
+            hub_url: hubs.get(&hub).map(|h| h.1.clone()),
             hub_public_key: hub,
         });
     }
