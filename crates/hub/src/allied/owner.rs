@@ -9,14 +9,15 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{Grant, GuestFrame, LinkedChannel, OwnerFrame};
+use super::{Grant, GuestFrame, LinkedChannel, OwnerFrame, Room};
 use crate::auth::middleware::PeerHub;
 use crate::permissions;
 use crate::routes::alliance_models::SharedChannelResponse;
-use crate::routes::chat_models::{ChatEvent, WsServerMessage};
+use crate::routes::chat_models::{ChatEvent, HubStreamInfo, WsServerMessage};
 use crate::state::AppState;
 
 const PING_EVERY: Duration = Duration::from_secs(20);
@@ -90,6 +91,7 @@ async fn shared_with(
                     is_category: c.is_category,
                     unreachable: false,
                     accessible: true,
+                    shown: true,
                 },
                 chain,
                 grants: grants
@@ -143,35 +145,81 @@ fn published(shared: &BTreeMap<String, Vec<LinkedChannel>>) -> HashSet<String> {
         .collect()
 }
 
+/// The voice rooms a visitor may see into.
+fn rooms_in(shared: &BTreeMap<String, Vec<LinkedChannel>>) -> HashSet<String> {
+    shared
+        .values()
+        .flatten()
+        .filter(|c| {
+            c.info.channel_type == "voice"
+                && c.grants.iter().any(|g| {
+                    g.allow
+                        && (g.permission == permissions::MESSAGES_READ
+                            || g.permission == permissions::VOICE_JOIN)
+                })
+        })
+        .map(|c| c.info.channel_id.clone())
+        .collect()
+}
+
+async fn room(state: &AppState, channel_id: &str) -> OwnerFrame {
+    let mut participants = crate::routes::ws::get_voice_participants(state, channel_id, None).await;
+    participants.sort_by(|a, b| a.public_key.cmp(&b.public_key));
+    for p in &mut participants {
+        // For the people in the room, who get them from this hub.
+        (p.device_record, p.device_chain, p.sender_id) = (None, None, None);
+    }
+    let mut streams: Vec<HubStreamInfo> = state
+        .screen_shares
+        .read()
+        .await
+        .iter()
+        .filter(|((ch, _), _)| ch == channel_id)
+        .flat_map(|(_, share)| share.streams.iter())
+        .filter(|(_, m)| !m.room_only)
+        .map(|(stream_id, m)| HubStreamInfo {
+            channel_id: channel_id.to_string(),
+            stream_id: stream_id.clone(),
+            sharer_pubkey: m.sharer_pubkey.clone(),
+            kind: m.kind.clone(),
+            mime: m.mime.clone(),
+            has_audio: m.has_audio,
+        })
+        .collect();
+    streams.sort_by(|a, b| a.stream_id.cmp(&b.stream_id));
+    OwnerFrame::Room {
+        channel_id: channel_id.to_string(),
+        room: Room {
+            participants,
+            streams,
+        },
+    }
+}
+
 /// Whether an event goes to every reader of its channel. Whatever is addressed
 /// to one person, or belongs to being inside a voice room, stays here; a new
 /// variant has to be added to be published.
-async fn for_every_reader(state: &AppState, event: &ChatEvent) -> bool {
+fn for_every_reader(event: &ChatEvent) -> bool {
     match event {
         ChatEvent::New { message, .. } => message.visible_to_pubkey.is_none(),
-        ChatEvent::ScreenShareStarted {
-            channel_id,
-            stream_id,
-            sharer_pubkey,
-            ..
-        } => state
-            .screen_shares
-            .read()
-            .await
-            .get(&(channel_id.clone(), sharer_pubkey.clone()))
-            .and_then(|a| a.streams.get(stream_id))
-            .is_some_and(|m| !m.room_only),
         ChatEvent::Edited { .. }
         | ChatEvent::Deleted { .. }
         | ChatEvent::ReactionsUpdated { .. }
         | ChatEvent::Typing { .. }
-        | ChatEvent::ScreenShareStopped { .. }
         | ChatEvent::Forum { .. }
         | ChatEvent::Poll { .. }
         | ChatEvent::MessagePinned { .. }
         | ChatEvent::MessageUnpinned { .. }
         | ChatEvent::ChannelMembers { .. } => true,
         _ => false,
+    }
+}
+
+/// `false` when the link is gone.
+async fn send(tx: &mut SplitSink<WebSocket, Message>, frame: &OwnerFrame) -> bool {
+    match serde_json::to_string(frame) {
+        Ok(json) => tx.send(Message::Text(json.into())).await.is_ok(),
+        Err(_) => true,
     }
 }
 
@@ -184,13 +232,15 @@ async fn serve(socket: WebSocket, state: Arc<AppState>, peer: String) {
     let mut changed = state.allied.watch();
     let mut sent = None;
     let mut open: HashSet<String> = HashSet::new();
+    let mut rooms: HashSet<String> = HashSet::new();
+    let mut watching: HashSet<String> = HashSet::new();
     let mut ping = tokio::time::interval(PING_EVERY);
     let mut seen = std::time::Instant::now();
     let mut refresh = Some(Box::pin(tokio::time::sleep(Duration::ZERO)));
 
     tracing::info!("allied hub linked: {}", &peer[..16.min(peer.len())]);
     loop {
-        let frame = tokio::select! {
+        let frames = tokio::select! {
             _ = async { refresh.as_mut().unwrap().await }, if refresh.is_some() => {
                 refresh = None;
                 let shared = match shared_with(&state, &peer).await {
@@ -204,16 +254,21 @@ async fn serve(socket: WebSocket, state: Arc<AppState>, peer: String) {
                 // Out of every alliance with this hub: it has no business here.
                 if shared.is_empty() { break; }
                 open = published(&shared);
+                let before = std::mem::replace(&mut rooms, rooms_in(&shared));
                 let members = members_of(&state, shared.keys()).await;
                 let hub_name = crate::routes::hub::current_hub_name(&state).await;
                 let now = Some((hub_name.clone(), shared.clone(), members.clone()));
                 if sent == now { continue; }
                 sent = now;
-                OwnerFrame::Channels {
+                let mut frames = vec![OwnerFrame::Channels {
                     hub_name,
                     alliances: shared,
                     members,
+                }];
+                for channel_id in rooms.difference(&before) {
+                    frames.push(room(&state, channel_id).await);
                 }
+                frames
             }
             r = changed.changed() => {
                 if r.is_err() { break; }
@@ -226,41 +281,58 @@ async fn serve(socket: WebSocket, state: Arc<AppState>, peer: String) {
                         refresh.get_or_insert_with(|| Box::pin(tokio::time::sleep(SETTLE)));
                         continue;
                     }
-                    if !open.contains(event.channel_id()) || !for_every_reader(&state, &event).await {
+                    let id = event.channel_id();
+                    if matches!(event, ChatEvent::ScreenShareStarted { .. } | ChatEvent::ScreenShareStopped { .. }) && rooms.contains(id) {
+                        let now = room(&state, id).await;
+                        if send(&mut tx, &now).await { continue } else { break }
+                    }
+                    if !open.contains(id) || !for_every_reader(&event) {
                         continue;
                     }
                     let Ok(value) = serde_json::from_str(&json) else { continue };
-                    OwnerFrame::Event {
+                    vec![OwnerFrame::Event {
                         channel_id: event.channel_id().to_string(),
                         actor: match &event {
                             ChatEvent::Typing { public_key, .. } => Some(public_key.clone()),
                             _ => None,
                         },
                         event: value,
-                    }
+                    }]
                 }
                 Err(RecvError::Lagged(n)) => {
                     tracing::warn!("a link to an allied hub lagged, missed {n} events");
-                    OwnerFrame::Resync
+                    vec![OwnerFrame::Resync]
                 }
                 Err(RecvError::Closed) => break,
             },
             r = voice.recv() => match r {
-                Ok((channel_id, msg)) => {
-                    let roster = matches!(
-                        msg,
-                        WsServerMessage::VoiceParticipantJoined { .. }
-                            | WsServerMessage::VoiceParticipantLeft { .. }
-                    );
-                    if !roster || !open.contains(&channel_id) { continue; }
-                    let Ok(event) = serde_json::to_value(&msg) else { continue };
-                    OwnerFrame::Event { channel_id, actor: None, event }
+                Ok((channel_id, msg)) => match msg {
+                    WsServerMessage::VoiceParticipantJoined { .. }
+                    | WsServerMessage::VoiceParticipantLeft { .. }
+                        if rooms.contains(&channel_id) =>
+                    {
+                        vec![room(&state, &channel_id).await]
+                    }
+                    WsServerMessage::VoiceParticipantSpeaking { .. }
+                    | WsServerMessage::VoiceParticipantSelfState { .. }
+                        if rooms.contains(&channel_id) && watching.contains(&channel_id) =>
+                    {
+                        let Ok(event) = serde_json::to_value(&msg) else { continue };
+                        vec![OwnerFrame::Event { channel_id, actor: None, event }]
+                    }
+                    _ => continue,
+                },
+                Err(RecvError::Lagged(_)) => {
+                    let mut now = Vec::new();
+                    for channel_id in &rooms {
+                        now.push(room(&state, channel_id).await);
+                    }
+                    now
                 }
-                Err(RecvError::Lagged(_)) => OwnerFrame::Resync,
                 Err(RecvError::Closed) => break,
             },
             r = notify.recv() => match r {
-                Ok((hub, frame)) if hub == peer => frame,
+                Ok((hub, frame)) if hub == peer => vec![frame],
                 Ok(_) | Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => break,
             },
@@ -273,6 +345,7 @@ async fn serve(socket: WebSocket, state: Arc<AppState>, peer: String) {
             m = rx.next() => {
                 match m {
                     Some(Ok(Message::Text(text))) => match serde_json::from_str::<GuestFrame>(&text) {
+                        Ok(GuestFrame::Watching { channels }) => watching = channels.into_iter().collect(),
                         Ok(frame) => super::members::receive(&state, &peer, frame).await,
                         Err(e) => tracing::warn!("unreadable frame from an allied hub: {e}"),
                     },
@@ -283,10 +356,11 @@ async fn serve(socket: WebSocket, state: Arc<AppState>, peer: String) {
                 continue;
             }
         };
-        let Ok(json) = serde_json::to_string(&frame) else {
-            continue;
-        };
-        if tx.send(Message::Text(json.into())).await.is_err() {
+        let mut up = true;
+        for frame in &frames {
+            up = up && send(&mut tx, frame).await;
+        }
+        if !up {
             break;
         }
     }

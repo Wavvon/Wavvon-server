@@ -323,6 +323,57 @@ pub async fn visiting_from(state: &AppState, public_key: &str, channel_id: &str)
         .map(|(hub, _)| hub)
 }
 
+/// The allied hub that presents `public_key` as its member, if one does.
+pub async fn presented_by(state: &AppState, public_key: &str) -> Option<String> {
+    state
+        .allied
+        .guests
+        .read()
+        .await
+        .iter()
+        .find(|(_, people)| people.contains_key(public_key))
+        .map(|(hub, _)| hub.clone())
+}
+
+/// The card of a member of an allied hub, asked of that hub.
+pub async fn profile_from(
+    state: &AppState,
+    hub: &str,
+    public_key: &str,
+) -> Result<serde_json::Value, ApiErr> {
+    let down = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "allied_hub_unreachable".to_string(),
+        )
+    };
+    let url: String = sqlx::query_scalar(
+        "SELECT hub_url FROM alliance_members WHERE hub_public_key = $1 LIMIT 1",
+    )
+    .bind(hub)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_err)?
+    .ok_or_else(down)?;
+    let url = url.trim_end_matches('/');
+    let token = crate::federation::peer_token(state, url)
+        .await
+        .ok_or_else(down)?;
+    let resp = state
+        .http_client
+        .get(format!("{url}/federation/members/{public_key}/profile"))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|_| down())?;
+    match resp.status().as_u16() {
+        200 => resp.json().await.map_err(|_| down()),
+        404 => Err((StatusCode::NOT_FOUND, "User not found".to_string())),
+        _ => Err(down()),
+    }
+}
+
 /// What an allied hub says about its members.
 pub(super) async fn receive(state: &Arc<AppState>, peer: &str, frame: GuestFrame) {
     match frame {
@@ -336,6 +387,8 @@ pub(super) async fn receive(state: &Arc<AppState>, peer: &str, frame: GuestFrame
                 people.remove(&public_key);
             }
         }
+        // Kept by the link itself.
+        GuestFrame::Watching { .. } => return,
         GuestFrame::Typing {
             alliance_id,
             channel_id,

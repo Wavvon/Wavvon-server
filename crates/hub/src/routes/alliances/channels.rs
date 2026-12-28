@@ -208,6 +208,7 @@ pub async fn list_shared_channels(
             is_category: r.is_category,
             unreachable: false,
             accessible: true,
+            shown: true,
         })
         .collect();
     if !models::caller_is_peer(&state, &user.public_key).await? {

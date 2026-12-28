@@ -328,7 +328,9 @@ pub async fn verify_grant(
         &p.channel_id,
     )
     .await?;
-    if !perms.has(crate::permissions::VOICE_JOIN) {
+    // Reading is enough to come and watch a shared screen, as for a member;
+    // `voice_join` asks for the rest.
+    if !perms.has(crate::permissions::VOICE_JOIN) && !perms.has(crate::permissions::MESSAGES_READ) {
         return Err(forbid("voice_join_not_granted"));
     }
 
@@ -372,8 +374,8 @@ pub async fn verify_grant(
     })
 }
 
-/// Record the admission. Replaces any previous row for this pubkey, so a
-/// visitor moving between two shared channels holds exactly one visit.
+/// Record the admission. One visit per room: someone can talk in one and watch
+/// a screen shared in another.
 pub async fn record_visit(
     state: &AppState,
     subject_pubkey: &str,
@@ -390,12 +392,11 @@ pub async fn record_visit(
            (subject_pubkey, token, origin_hub_pubkey, origin_hub_url, display_name,
             channel_id, admitted_at, expires_at, alliance_id, alliance_role_ids)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-         ON CONFLICT (subject_pubkey) DO UPDATE SET
+         ON CONFLICT (subject_pubkey, channel_id) DO UPDATE SET
             token             = EXCLUDED.token,
             origin_hub_pubkey = EXCLUDED.origin_hub_pubkey,
             origin_hub_url    = EXCLUDED.origin_hub_url,
             display_name      = EXCLUDED.display_name,
-            channel_id        = EXCLUDED.channel_id,
             admitted_at       = EXCLUDED.admitted_at,
             expires_at        = EXCLUDED.expires_at,
             alliance_id       = EXCLUDED.alliance_id,
@@ -434,47 +435,36 @@ pub async fn resolve_visitor_token(db: &sqlx::PgPool, token: &str) -> Option<(St
     .flatten()
 }
 
-/// The channel a visitor is admitted to, if their visit is still live.
-///
-/// `None` for anyone who is not a current visitor, which is also the answer for
-/// an ordinary member — callers use it to mean "confine this pubkey", never to
-/// mean "this pubkey may join".
-pub async fn admitted_channel(state: &AppState, subject_pubkey: &str) -> Option<String> {
-    sqlx::query_scalar::<_, String>(
-        "SELECT channel_id FROM alliance_voice_visitors
-         WHERE subject_pubkey = $1 AND expires_at > $2",
-    )
-    .bind(subject_pubkey)
-    .bind(crate::auth::handlers::unix_timestamp())
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
-}
-
 /// A live visit: where the visitor came from, the alliance it was admitted
 /// under and the roles its hub vouched for.
 pub struct VisitorContext {
+    pub subject: String,
     pub channel_id: String,
     pub alliance_id: String,
     pub alliance_role_ids: Vec<String>,
     pub origin_hub_pubkey: String,
 }
 
-pub async fn visitor_context(db: &sqlx::PgPool, subject_pubkey: &str) -> Option<VisitorContext> {
-    let (channel_id, alliance_id, roles, origin_hub_pubkey): (String, String, String, String) =
-        sqlx::query_as(
-            "SELECT channel_id, alliance_id, alliance_role_ids, origin_hub_pubkey
-             FROM alliance_voice_visitors WHERE subject_pubkey = $1 AND expires_at > $2",
-        )
-        .bind(subject_pubkey)
-        .bind(crate::auth::handlers::unix_timestamp())
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten()?;
+pub async fn visitor_context(
+    db: &sqlx::PgPool,
+    subject_pubkey: &str,
+    channel_id: &str,
+) -> Option<VisitorContext> {
+    let (alliance_id, roles, origin_hub_pubkey): (String, String, String) = sqlx::query_as(
+        "SELECT alliance_id, alliance_role_ids, origin_hub_pubkey
+             FROM alliance_voice_visitors
+             WHERE subject_pubkey = $1 AND expires_at > $2 AND channel_id = $3",
+    )
+    .bind(subject_pubkey)
+    .bind(crate::auth::handlers::unix_timestamp())
+    .bind(channel_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()?;
     Some(VisitorContext {
-        channel_id,
+        subject: subject_pubkey.to_string(),
+        channel_id: channel_id.to_string(),
         alliance_id,
         alliance_role_ids: roles
             .split(',')
@@ -491,12 +481,13 @@ impl VisitorContext {
         &self,
         db: &sqlx::PgPool,
     ) -> Result<crate::permissions::UserPermissions, (StatusCode, String)> {
-        crate::permissions::visitor_channel_permissions(
-            db,
+        crate::auth::channel_caller::ChannelCaller::visitor(
+            self.subject.clone(),
+            &self.origin_hub_pubkey,
             &self.alliance_id,
-            &self.alliance_role_ids,
-            &self.channel_id,
+            self.alliance_role_ids.clone(),
         )
+        .channel_permissions(db, &self.channel_id)
         .await
     }
 }

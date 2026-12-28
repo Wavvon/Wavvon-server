@@ -1549,10 +1549,29 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             ] {
                 sqlx::query(drop).execute(&mut *conn).await?;
             }
+            // A visit is to one room, and someone may have two open.
+            for change in [
+                "DELETE FROM alliance_voice_visitors",
+                "ALTER TABLE alliance_voice_visitors DROP CONSTRAINT IF EXISTS alliance_voice_visitors_pkey",
+                "ALTER TABLE alliance_voice_visitors ADD PRIMARY KEY (subject_pubkey, channel_id)",
+            ] {
+                sqlx::query(change).execute(&mut *conn).await?;
+            }
             // The list now carries the grants too; an ally sends it again.
             sqlx::query("DELETE FROM alliance_peer_channels")
                 .execute(&mut *conn)
                 .await?;
+            // A member's choice for a channel that has no row here.
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS allied_channel_visibility (
+                     user_public_key TEXT NOT NULL,
+                     channel_id      TEXT NOT NULL,
+                     shown           BOOLEAN NOT NULL,
+                     PRIMARY KEY (user_public_key, channel_id)
+                 )",
+            )
+            .execute(&mut *conn)
+            .await?;
             // Only that there is one: the message stays on the ally's hub. Ids
             // come from the same sequence, so both lists page as one.
             sqlx::query(

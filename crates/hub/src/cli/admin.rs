@@ -49,7 +49,7 @@ pub async fn run() -> Result<()> {
 
     match admin_cmd.as_str() {
         "stats" => {
-            let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_member")
                 .fetch_one(&db)
                 .await
                 .unwrap_or(0);
@@ -82,7 +82,7 @@ pub async fn run() -> Result<()> {
             match action.as_str() {
                 "list" => {
                     let rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
-                            "SELECT public_key, display_name, first_seen_at FROM users ORDER BY first_seen_at DESC LIMIT 50",
+                            "SELECT public_key, display_name, first_seen_at FROM users WHERE is_member ORDER BY first_seen_at DESC LIMIT 50",
                         )
                         .fetch_all(&db)
                         .await

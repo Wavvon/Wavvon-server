@@ -340,11 +340,7 @@ pub(crate) async fn identity_is_known_here(
     db: &sqlx::PgPool,
     identity_id: &str,
 ) -> Result<bool, (StatusCode, String)> {
-    sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM users WHERE public_key = $1)")
-        .bind(identity_id)
-        .fetch_one(db)
-        .await
-        .map_err(db_err)
+    crate::permissions::has_met(db, identity_id).await
 }
 
 fn unknown_identity() -> (StatusCode, String) {

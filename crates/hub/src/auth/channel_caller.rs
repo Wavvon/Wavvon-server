@@ -165,10 +165,11 @@ impl FromRequestParts<Arc<AppState>> for ChannelCaller {
         }
         // A peer speaks for its own members. What it filed here under one of ours
         // would read as theirs, with nothing to tell it apart.
-        if parts.method != axum::http::Method::GET
-            && permissions::is_member(&state.db, &member).await?
-        {
-            return Err((StatusCode::FORBIDDEN, "member_of_owning_hub".to_string()));
+        if parts.method != axum::http::Method::GET {
+            if permissions::is_member(&state.db, &member).await? {
+                return Err((StatusCode::FORBIDDEN, "member_of_owning_hub".to_string()));
+            }
+            limit_writes(state, &user.public_key)?;
         }
         seat_visitor(
             &state.db,
@@ -185,6 +186,26 @@ impl FromRequestParts<Arc<AppState>> for ChannelCaller {
             }),
         })
     }
+}
+
+/// Writes one allied hub may relay in a minute, for all its members together.
+pub const ALLIED_WRITES_PER_MINUTE: u32 = 600;
+
+fn limit_writes(state: &AppState, hub: &str) -> Result<(), ApiErr> {
+    const WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+    let mut map = state
+        .rate_limiters
+        .allied_write
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    map.retain(|_, (_, since)| now.duration_since(*since) <= WINDOW);
+    let (count, _) = map.entry(hub.to_string()).or_insert((0, now));
+    if *count >= ALLIED_WRITES_PER_MINUTE {
+        return Err((StatusCode::TOO_MANY_REQUESTS, "rate_limited".to_string()));
+    }
+    *count += 1;
+    Ok(())
 }
 
 /// Gives a visitor the `users` row that messages, reactions and votes refer to.

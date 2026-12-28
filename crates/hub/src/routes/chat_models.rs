@@ -430,6 +430,7 @@ pub enum ChatEvent {
     Allied {
         channel_id: String,
         actor: Option<String>,
+        kind: AlliedKind,
     },
     /// Who can read a shared channel changed, or how they look.
     ChannelMembers { channel_id: String },
@@ -640,6 +641,15 @@ pub enum WsClientMessage {
 
     #[serde(rename = "video_disable")]
     VideoDisable { channel_id: String },
+
+    /// Asks someone with the camera on for their video, or says it is no
+    /// longer watched. They answer with a `video_offer`.
+    #[serde(rename = "video_request")]
+    VideoRequest {
+        channel_id: String,
+        to_pubkey: String,
+        watch: bool,
+    },
 
     #[serde(rename = "video_offer")]
     VideoOffer {
@@ -980,6 +990,15 @@ pub enum WsServerMessage {
         pubkeys: Vec<String>,
     },
 
+    /// `from_pubkey` opened (or closed) the target's camera.
+    #[serde(rename = "video_request_in")]
+    VideoRequestIn {
+        channel_id: String,
+        from_pubkey: String,
+        to_pubkey: String,
+        watch: bool,
+    },
+
     /// SDP offer forwarded to the target peer (from_pubkey = offerer).
     #[serde(rename = "video_offer_in")]
     VideoOfferIn {
@@ -1311,7 +1330,7 @@ pub enum WsServerMessage {
     },
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
 pub struct VoiceParticipantInfo {
     pub public_key: String,
     pub display_name: Option<String>,
@@ -1415,7 +1434,7 @@ pub struct VoiceKeyBundle {
 }
 
 /// One active stream entry returned by `HubStreams`.
-#[derive(Serialize, Clone)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
 pub struct HubStreamInfo {
     pub channel_id: String,
     pub stream_id: String,
@@ -1423,4 +1442,28 @@ pub struct HubStreamInfo {
     pub kind: String,
     pub mime: String,
     pub has_audio: bool,
+}
+
+impl HubStreamInfo {
+    pub fn started(&self) -> WsServerMessage {
+        WsServerMessage::ScreenShareStarted {
+            channel_id: self.channel_id.clone(),
+            stream_id: self.stream_id.clone(),
+            sharer_pubkey: self.sharer_pubkey.clone(),
+            kind: self.kind.clone(),
+            mime: self.mime.clone(),
+            has_audio: self.has_audio,
+        }
+    }
+}
+
+/// Who an ally's event is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AlliedKind {
+    /// The channel's readers.
+    Channel,
+    /// Whoever sees the voice room listed.
+    Room,
+    /// Whoever has the voice room open.
+    Speaking,
 }

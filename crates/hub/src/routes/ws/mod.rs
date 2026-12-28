@@ -114,7 +114,9 @@ pub async fn ws_handler(
     // expired visit then reads as "not a visitor and not a member", which the
     // dispatch confinement turns into a socket that can do nothing.
     let alliance_voice_channel = if auth.scope == "alliance_voice" {
-        crate::routes::alliances::admitted_channel(&state, &public_key).await
+        crate::routes::alliances::resolve_visitor_token(&state.db, &token)
+            .await
+            .map(|(_, channel)| channel)
     } else {
         None
     };

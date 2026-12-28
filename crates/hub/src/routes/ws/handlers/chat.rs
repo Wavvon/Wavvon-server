@@ -30,7 +30,7 @@ pub(in crate::routes::ws) async fn handle_typing(
         return DispatchResult::Continue;
     }
 
-    if cs.allied_channels.contains(&channel_id) {
+    if cs.allied.readable.contains(&channel_id) {
         crate::allied::typing(state, &cs.public_key, &channel_id, typing).await;
         return DispatchResult::Continue;
     }

@@ -213,13 +213,9 @@ pub struct RateLimiters {
     /// Per-hub-pubkey rate limiter for /federation/badge-offer (20 offers/3600 s).
     /// Keyed by the sender's hub public key hex.
     pub badge_offer: Mutex<HashMap<String, (u32, Instant)>>,
-    /// Per-origin-hub rate limiter for federated forum writes
-    /// (`/federation/forum/...`, forum.md §9 "Threat-model deltas": "Add a
-    /// per-origin-hub rate limiter on federated forum writes"). Keyed by the
-    /// calling hub's public key hex. 30 writes/60 s -- mirrors `badge_offer`'s
-    /// shape (fixed window, same eviction policy) at a cadence sized for
-    /// chat-like content rather than the much rarer badge handshake.
-    pub forum_federated_write: Mutex<HashMap<String, (u32, Instant)>>,
+    /// What each allied hub's members write here, counted per hub: the hub
+    /// names the authors, so a limit per author stops nothing it wants to send.
+    pub allied_write: Mutex<HashMap<String, (u32, Instant)>>,
     /// Web pushes per recipient identity (push.rs, 30/60 s).
     pub push: Mutex<HashMap<String, (u32, Instant)>>,
     /// Per-caller limiter for `GET /alliances/{id}/people` (60 requests/60 s).
@@ -279,7 +275,7 @@ impl Default for RateLimiters {
             slowmode: Mutex::new(HashMap::new()),
             preview: Mutex::new(HashMap::new()),
             badge_offer: Mutex::new(HashMap::new()),
-            forum_federated_write: Mutex::new(HashMap::new()),
+            allied_write: Mutex::new(HashMap::new()),
             push: Mutex::new(HashMap::new()),
             alliance_people: Mutex::new(HashMap::new()),
             app_cooldowns: Mutex::new(HashMap::new()),

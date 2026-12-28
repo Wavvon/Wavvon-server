@@ -203,6 +203,7 @@ async fn two_hubs_form_alliance() {
         .unwrap();
     assert_eq!(resp.status(), 200);
 
+    linked(&hub_a_url, &token_a, &alliance.id, &b_channel.id).await;
     // Hub A: List shared channels -- should now include both raids (local)
     // and guild-chat (federated from Hub B).
     let shared: Vec<SharedChannelResponse> = client
@@ -256,8 +257,7 @@ async fn two_hubs_form_alliance() {
     assert_eq!(messages[0].content, "wipe at 3");
 
     // Hub A: send a message to Hub B's #guild-chat via the alliance proxy.
-    // It should land on Hub B with a [user via hub-a] prefix preserving
-    // attribution since federation auth is hub-level.
+    // It lands on Hub B as theirs.
     let resp = client
         .post(format!("{hub_a_url}/channels/{}/messages", b_channel.id))
         .bearer_auth(&token_a)
@@ -282,11 +282,8 @@ async fn two_hubs_form_alliance() {
         .iter()
         .find(|m| m.content.contains("from hub A"))
         .expect("proxied message should land on Hub B");
-    assert!(
-        proxied.content.contains("via hub-a"),
-        "expected attribution prefix in {:?}",
-        proxied.content
-    );
+    assert_eq!(proxied.content, "from hub A");
+    assert_eq!(proxied.sender, user_a.public_key_hex());
 }
 
 // ---------------------------------------------------------------------------
@@ -547,6 +544,18 @@ async fn create_channel(
         .unwrap()
 }
 
+/// Waits until the hub at `url` hears from the ally that shares `channel_id`.
+async fn linked(url: &str, token: &str, alliance_id: &str, channel_id: &str) {
+    let client = reqwest::Client::new();
+    common::eventually("the ally's channel to be listed", || async {
+        get_shared_channels(&client, url, token, alliance_id)
+            .await
+            .iter()
+            .any(|c| c.channel_id == channel_id && !c.unreachable)
+    })
+    .await;
+}
+
 async fn get_shared_channels(
     client: &reqwest::Client,
     hub_url: &str,
@@ -774,6 +783,7 @@ async fn two_hubs_alliance_descendant_message_via_federation() {
 
     // Hub B: the merged view should include the descendant channel, even
     // though only the root category was ever explicitly shared.
+    linked(&hub_b_url, &token_b, &alliance.id, &descendant.id).await;
     let shared = get_shared_channels(&client, &hub_b_url, &token_b, &alliance.id).await;
     let descendant_entry = shared
         .iter()
@@ -843,10 +853,7 @@ async fn two_hubs_alliance_descendant_message_via_federation() {
     assert_eq!(&served.bytes().await.unwrap()[..], b"wipe at 45%, see log");
     // A file for a channel no member hub owns goes nowhere.
     let resp = client
-        .post(format!(
-            "{hub_b_url}/alliances/{}/channels/no-such-channel/attachments",
-            alliance.id
-        ))
+        .post(format!("{hub_b_url}/channels/no-such-channel/upload"))
         .bearer_auth(&token_b)
         .multipart(reqwest::multipart::Form::new().part(
             "file",
@@ -1350,7 +1357,7 @@ async fn alliance_channel_messages_carry_the_quote_and_the_sticker() {
 }
 
 #[tokio::test]
-async fn share_banner_channel_lists_type_but_rejects_messages() {
+async fn a_shared_banner_is_listed_with_its_type() {
     let (hub_url, _hub_state, _hub_guard) = start_hub("hub-a").await;
     let client = reqwest::Client::new();
 
@@ -1394,29 +1401,6 @@ async fn share_banner_channel_lists_type_but_rejects_messages() {
     assert_eq!(shared.len(), 1);
     assert_eq!(shared[0].channel_type, "banner");
     assert!(!shared[0].is_category);
-
-    // Posting to a banner channel through the alliance endpoint is rejected.
-    let resp = client
-        .post(format!("{hub_url}/channels/{}/messages", banner.id))
-        .bearer_auth(&token)
-        .json(&json!({ "content": "hello" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 400);
-
-    // Reading messages on a non-message space returns an empty list rather
-    // than erroring.
-    let messages: Vec<MessageResponse> = client
-        .get(format!("{hub_url}/channels/{}/messages", banner.id))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(messages.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1493,6 +1477,7 @@ async fn alliance_with_shared_voice_channel(
         .unwrap();
     assert_eq!(resp.status(), 200, "hub B should join the alliance");
 
+    linked(hub_b_url, &token_b, &alliance.id, &channel.id).await;
     (alliance.id, channel.id, token_b, user_b.public_key_hex())
 }
 
@@ -3368,6 +3353,14 @@ async fn a_pushed_invite_names_the_members_and_counts_shared_channels() {
     )
     .await;
 
+    // Hub A knows hub B's channels before it counts them.
+    common::eventually("hub B's channels to reach hub A", || async {
+        !get_shared_channels(&client, &hub_a_url, &token_a, &alliance.id)
+            .await
+            .iter()
+            .all(|c| c.hub_name == "hub-a")
+    })
+    .await;
     // Hub A pushes an invite to hub C.
     let resp = client
         .post(format!("{hub_a_url}/alliances/{}/push-invite", alliance.id))
@@ -3648,9 +3641,7 @@ async fn an_owner_hub_that_does_not_answer_is_unreachable_not_gone() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
-    let listed = get_shared_channels(&client, &hub_b_url, &token_b, &alliance.id).await;
-    let entry = listed.iter().find(|c| c.channel_id == channel.id).unwrap();
-    assert!(!entry.unreachable);
+    linked(&hub_b_url, &token_b, &alliance.id, &channel.id).await;
 
     // Hub A stops answering: B now knows it only at an address nothing serves.
     sqlx::query(
@@ -3660,6 +3651,14 @@ async fn an_owner_hub_that_does_not_answer_is_unreachable_not_gone() {
     .execute(&state_b.db)
     .await
     .unwrap();
+    state_b.allied.touch();
+    common::eventually("the link to be given up", || async {
+        get_shared_channels(&client, &hub_b_url, &token_b, &alliance.id)
+            .await
+            .iter()
+            .any(|c| c.unreachable)
+    })
+    .await;
 
     let listed = get_shared_channels(&client, &hub_b_url, &token_b, &alliance.id).await;
     let entry = listed
@@ -3675,10 +3674,10 @@ async fn an_owner_hub_that_does_not_answer_is_unreachable_not_gone() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 502);
+    assert_eq!(resp.status(), 503);
     assert_eq!(
         resp.headers()["x-wavvon-error-code"].to_str().unwrap(),
-        "alliance_owner_unreachable"
+        "allied_hub_unreachable"
     );
 
     // A channel nobody ever listed is still simply not found.

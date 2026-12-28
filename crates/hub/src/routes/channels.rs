@@ -89,6 +89,26 @@ pub async fn voice_channel_participants(
             out.insert(channel_id.clone(), participants);
         }
     }
+    let reach = crate::allied::reach(&state, &user.public_key).await;
+    for (channel_id, room) in state.allied.rooms().await {
+        if !reach.open.contains(&channel_id) || room.participants.is_empty() {
+            continue;
+        }
+        let people = room
+            .participants
+            .into_iter()
+            .map(|p| VoiceParticipantInfo {
+                public_key: p.public_key,
+                display_name: p.display_name,
+                visiting_from: p.visiting_from,
+                muted: p.muted,
+                deafened: p.deafened,
+                device_record: None,
+                device_chain: None,
+            })
+            .collect();
+        out.insert(channel_id, people);
+    }
     Ok(Json(out))
 }
 

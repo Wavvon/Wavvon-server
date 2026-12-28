@@ -216,6 +216,7 @@ async fn socket(url: &str, token: &str) -> Socket {
 
 /// The next event of `kind` that fits, within what a person calls "at once".
 async fn wait_for(s: &mut Socket, kind: &str, fits: impl Fn(&Value) -> bool) -> Value {
+    let mut seen = Vec::new();
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             let m = s.next().await.expect("socket open").unwrap();
@@ -226,10 +227,11 @@ async fn wait_for(s: &mut Socket, kind: &str, fits: impl Fn(&Value) -> bool) -> 
             if v["type"] == kind && fits(&v) {
                 return v;
             }
+            seen.push(v);
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("no {kind} event arrived"))
+    .unwrap_or_else(|_| panic!("no {kind} event among {seen:?}"))
 }
 
 async fn silent(s: &mut Socket, kind: &str) {
@@ -837,4 +839,284 @@ async fn a_file_and_a_sticker_free_path_go_through_the_readers_own_hub() {
     );
     let got = reqwest::get(format!("{}{url}", b.url)).await.unwrap();
     assert_eq!(got.text().await.unwrap(), "note");
+}
+
+async fn say(ws: &mut Socket, msg: Value) {
+    use futures_util::SinkExt;
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        msg.to_string().into(),
+    ))
+    .await
+    .unwrap();
+}
+
+/// A socket at the owner for `who`, admitted to `channel` by their own hub.
+async fn visit(from: &Hub, to: &Hub, alliance: &str, channel: &str, who: &Identity) -> Socket {
+    let home = session(&from.url, who).await;
+    let path = format!("/alliances/{alliance}/voice-grant");
+    let (s, minted) = call(
+        &from.url,
+        &home,
+        "POST",
+        &path,
+        json!({ "channel_id": channel }),
+    )
+    .await;
+    assert_eq!(s, 200, "{minted}");
+    let c = reqwest::Client::new();
+    let key = who.public_key_hex();
+    let ch: Value = c
+        .post(format!("{}/auth/challenge", to.url))
+        .json(&json!({ "public_key": key }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bytes = hex::decode(ch["challenge"].as_str().unwrap()).unwrap();
+    let sig = who.sign(&wavvon_identity::auth_challenge_signing_bytes(&bytes).unwrap());
+    let v: Value = c
+        .post(format!("{}/auth/verify", to.url))
+        .json(&json!({
+            "public_key": key,
+            "challenge": ch["challenge"],
+            "signature": hex::encode(sig.to_bytes()),
+            "alliance_voice_grant": minted["grant"],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    socket(&to.url, v["token"].as_str().expect("admitted")).await
+}
+
+#[tokio::test]
+async fn a_voice_room_shows_who_is_in_it_and_a_visitor_shares_screen_and_camera() {
+    let (a, b, c) = tokio::join!(hub("alfa"), hub("bravo"), hub("charlie"));
+    let (alliance, room) = ally(&a, &[&b, &c], "voice").await;
+    let base = format!("alleati-{alliance}");
+    let bea = Identity::generate();
+    let bea_key = bea.public_key_hex();
+    join_as(&b.url, &bea, "Bea").await;
+    let (carl, _) = join(&c.url, "Carl").await;
+    let mut on_c = socket(&c.url, &carl).await;
+
+    let mut in_room = visit(&b, &a, &alliance, &room, &bea).await;
+    say(
+        &mut in_room,
+        json!({ "type": "voice_join", "channel_id": room }),
+    )
+    .await;
+    wait_for(&mut in_room, "voice_joined", |_| true).await;
+    // A visit is not a membership.
+    let (_, people) = get(&a.url, &a.owner, "/users").await;
+    assert_eq!(people.as_array().unwrap().len(), 1, "{people}");
+
+    // Carl never opened it, and knows who is inside.
+    let e = wait_for(&mut on_c, "voice_participant_joined", |_| true).await;
+    assert_eq!(e["participant"]["display_name"], "Bea");
+    let (_, rooms) = get(&c.url, &carl, "/voice/participants").await;
+    assert_eq!(rooms[&room][0]["public_key"], bea_key);
+
+    // With the room open he sees who speaks; without, he is not told.
+    let speak = |on: bool| json!({ "type": "voice_speaking", "channel_id": room, "speaking": on });
+    say(&mut in_room, speak(true)).await;
+    silent(&mut on_c, "voice_participant_speaking").await;
+    say(
+        &mut on_c,
+        json!({ "type": "voice_watch", "channel_id": room }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    say(&mut in_room, speak(false)).await;
+    wait_for(&mut on_c, "voice_participant_speaking", |_| true).await;
+
+    // Sharing and the camera are the channel's to grant.
+    let share = json!({ "type": "screen_share_start", "channel_id": room, "stream_id": "s1",
+        "kind": "screen", "mime": "video/webm", "has_audio": false });
+    say(&mut in_room, share.clone()).await;
+    wait_for(&mut in_room, "error", |e| {
+        e["context"] == "screen_share_start"
+    })
+    .await;
+    say(
+        &mut in_room,
+        json!({ "type": "video_enable", "channel_id": room }),
+    )
+    .await;
+    wait_for(&mut in_room, "error", |e| e["context"] == "video_enable").await;
+    let all = [
+        "messages.read",
+        "voice.join",
+        "voice.screen_share",
+        "voice.camera",
+    ];
+    grant(&a, &room, &base, &all).await;
+
+    say(&mut in_room, share).await;
+    let e = wait_for(&mut on_c, "screen_share_started", |_| true).await;
+    assert_eq!(e["sharer_pubkey"], bea_key);
+    // Someone who arrives later is told too.
+    let mut late = socket(&c.url, &c.owner).await;
+    say(&mut late, json!({ "type": "stream_list" })).await;
+    let e = wait_for(&mut late, "hub_streams", |_| true).await;
+    assert_eq!(e["streams"][0]["stream_id"], "s1");
+
+    // Another person in the room opens the camera without having one on.
+    let mut owner = socket(&a.url, &a.owner).await;
+    say(
+        &mut owner,
+        json!({ "type": "voice_join", "channel_id": room }),
+    )
+    .await;
+    wait_for(&mut owner, "voice_joined", |_| true).await;
+    say(
+        &mut in_room,
+        json!({ "type": "video_enable", "channel_id": room }),
+    )
+    .await;
+    wait_for(&mut owner, "video_participant_enabled", |e| {
+        e["pubkey"] == bea_key
+    })
+    .await;
+    let ask =
+        json!({ "type": "video_request", "channel_id": room, "to_pubkey": bea_key, "watch": true });
+    say(&mut owner, ask).await;
+    let e = wait_for(&mut in_room, "video_request_in", |_| true).await;
+    assert_eq!(e["from_pubkey"], a.owner_key);
+
+    // The visit is to that room: the channel's chat comes through her own hub,
+    // and nothing else of this one does.
+    let post = json!({ "content": "x" });
+    call(
+        &a.url,
+        &a.owner,
+        "POST",
+        &format!("/channels/{room}/messages"),
+        post,
+    )
+    .await;
+    silent(&mut in_room, "message").await;
+
+    // Taken away, she is out at once.
+    grant(&a, &room, &base, &["messages.read"]).await;
+    wait_for(&mut on_c, "voice_participant_left", |e| {
+        e["public_key"] == bea_key
+    })
+    .await;
+    drop(in_room);
+    wait_for(&mut on_c, "screen_share_stopped", |_| true).await;
+}
+
+#[tokio::test]
+async fn a_lost_link_shows_the_channel_unreachable_and_heals_with_a_resync() {
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (alliance, room) = ally(&a, &[&b], "voice").await;
+    let (bea, _) = join(&b.url, "Bea").await;
+    let mut in_room = socket(&a.url, &a.owner).await;
+    say(
+        &mut in_room,
+        json!({ "type": "voice_join", "channel_id": room }),
+    )
+    .await;
+    let mut on_b = socket(&b.url, &bea).await;
+    let list = format!("/alliances/{alliance}/channels");
+    eventually("the room to fill", || async {
+        get(&b.url, &bea, "/voice/participants").await.1[&room].is_array()
+    })
+    .await;
+
+    let set_url = |url: String| {
+        let (db, key) = (b.state.db.clone(), a.state.hub_identity.public_key_hex());
+        let state = b.state.clone();
+        async move {
+            sqlx::query("UPDATE alliance_members SET hub_url = $1 WHERE hub_public_key = $2")
+                .bind(url)
+                .bind(key)
+                .execute(&db)
+                .await
+                .unwrap();
+            state.allied.touch();
+        }
+    };
+    set_url("http://127.0.0.1:9".into()).await;
+    wait_for(&mut on_b, "voice_participant_left", |_| true).await;
+    eventually("the channel to be unreachable", || async {
+        get(&b.url, &bea, &list).await.1[0]["unreachable"] == true
+    })
+    .await;
+    let path = format!("/channels/{room}/messages");
+    let (s, e) = call(&b.url, &bea, "POST", &path, json!({ "content": "x" })).await;
+    assert_eq!(
+        (s, e),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!("allied_hub_unreachable")
+        )
+    );
+    call(
+        &a.url,
+        &a.owner,
+        "POST",
+        &path,
+        json!({ "content": "meanwhile" }),
+    )
+    .await;
+
+    set_url(a.url.clone()).await;
+    wait_for(&mut on_b, "channel_resync", |e| e["channel_id"] == *room).await;
+    wait_for(&mut on_b, "voice_participant_joined", |_| true).await;
+    let (_, m) = get(&b.url, &bea, &path).await;
+    assert_eq!(m[0]["content"], "meanwhile");
+}
+
+#[tokio::test]
+async fn cards_search_events_and_the_sidebar_choice_cover_allied_channels() {
+    let (a, b, c) = tokio::join!(hub("alfa"), hub("bravo"), hub("charlie"));
+    let (alliance, ch) = ally(&a, &[&b, &c], "text").await;
+    let (bea, bea_key) = join(&b.url, "Bea").await;
+    let (carl, _) = join(&c.url, "Carl").await;
+    let (s, _) = call(&b.url, &bea, "PATCH", "/me", json!({ "bio": "tank" })).await;
+    assert!(s.is_success());
+    listed(&a, &ch, "Bea").await;
+
+    // Bea's card, from her own hub, through the channel's owner.
+    let card = format!("/users/{bea_key}/profile");
+    let (s, p) = get(&c.url, &carl, &format!("{card}?channel_id={ch}")).await;
+    assert_eq!((s, &p["bio"]), (StatusCode::OK, &json!("tank")), "{p}");
+    let (s, p) = get(&a.url, &a.owner, &card).await;
+    assert_eq!((s, &p["bio"]), (StatusCode::OK, &json!("tank")), "{p}");
+    let (s, _) = get(
+        &c.url,
+        &carl,
+        &format!("/users/{}/profile?channel_id={ch}", "0".repeat(64)),
+    )
+    .await;
+    assert_eq!(s, 404);
+
+    let event = json!({ "channel_id": ch, "title": "Raid", "starts_at": 4_000_000_000i64 });
+    let (s, e) = call(&b.url, &bea, "POST", "/events", event).await;
+    assert_eq!(s, 201, "{e}");
+    let (_, events) = get(&c.url, &carl, "/events?upcoming=true").await;
+    assert_eq!(events[0]["title"], "Raid");
+    let slots = format!(
+        "/events/{}/slots?channel_id={ch}",
+        e["id"].as_str().unwrap()
+    );
+    let (s, slot) = call(&b.url, &bea, "POST", &slots, json!({ "name": "Healer" })).await;
+    assert_eq!(s, 201, "{slot}");
+
+    let (s, found) = get(&c.url, &carl, "/search?q=zz").await;
+    assert_eq!((s, found), (StatusCode::OK, json!([])));
+
+    let visible = |v: Value| v[0]["shown"].clone();
+    let list = format!("/alliances/{alliance}/channels");
+    let choice = format!("/channels/{ch}/visibility");
+    assert_eq!(visible(get(&c.url, &carl, &list).await.1), true);
+    let (s, _) = call(&c.url, &carl, "PUT", &choice, json!({ "shown": false })).await;
+    assert!(s.is_success(), "{s}");
+    assert_eq!(visible(get(&c.url, &carl, &list).await.1), false);
 }

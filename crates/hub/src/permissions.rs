@@ -738,6 +738,19 @@ pub async fn visitor_channel_permissions(
     })
 }
 
+/// Whether this person ever came to this hub themselves. The row kept of an
+/// ally's member, to name what they write, does not count: `left` with no exit.
+pub async fn has_met(db: &PgPool, public_key: &str) -> Result<bool, (StatusCode, String)> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE public_key = $1
+                       AND (is_member OR approval_status <> 'left' OR exit_kind IS NOT NULL))",
+    )
+    .bind(public_key)
+    .fetch_one(db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))
+}
+
 /// The members of this hub who may read `channel_id`. Answered once per set of
 /// roles rather than once per member.
 pub async fn readers_of(

@@ -737,12 +737,13 @@ async fn take_approval_request(
     state: &Arc<AppState>,
     msg: &ApprovalRequest,
 ) -> Result<Option<usize>, ApiErr> {
-    let local: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE public_key = $1)")
-            .bind(&msg.friend_id)
-            .fetch_one(&state.db)
-            .await
-            .map_err(db_err)?;
+    let local: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE public_key = $1 AND is_member)",
+    )
+    .bind(&msg.friend_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err)?;
     if !local {
         return Ok(None);
     }

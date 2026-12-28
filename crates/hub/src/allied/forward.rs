@@ -38,7 +38,9 @@ fn channel_of(path: &str, query: Option<&str>) -> Option<String> {
         // How a member lists a channel for themselves stays with their hub.
         ["channels", _, "visibility"] => None,
         ["channels", id, _, ..] => Some((*id).to_string()),
-        ["polls" | "events", ..] | ["messages", _, "report"] => query_channel(query),
+        ["polls" | "events", ..] | ["messages", _, "report"] | ["users", _, "profile"] => {
+            query_channel(query)
+        }
         _ => None,
     }
 }

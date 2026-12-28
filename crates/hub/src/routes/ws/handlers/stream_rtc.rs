@@ -97,7 +97,8 @@ async fn viewable(cs: &ConnState, state: &AppState, stream_id: &str) -> Result<(
         .await
         .ok_or_else(refused)?;
     let can_view = cs.subscribed.contains(&target.channel_id)
-        || crate::permissions::channel_permissions(&state.db, &cs.public_key, &target.channel_id)
+        || cs
+            .channel_permissions(state, &target.channel_id)
             .await
             .map(|p| {
                 p.has(crate::permissions::MESSAGES_READ) || p.has(crate::permissions::VOICE_JOIN)

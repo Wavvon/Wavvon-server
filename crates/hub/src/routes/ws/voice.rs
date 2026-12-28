@@ -44,14 +44,13 @@ pub(super) fn send_whisper_notification(
 /// bot flag, and — for an alliance-voice visitor — the hub that vouched for
 /// them (alliances.md).
 ///
-/// A visitor has no `users` row here by design, so the plain lookup returns
-/// nothing and, before this, they appeared as a bare key. Their name is
+/// A visitor is not a member here, whatever `users` keeps of them. Their name is
 /// hub-asserted rather than proven, which is why it never travels without the
 /// hub that asserted it: a client renders "name · HubName", never a name that
 /// could pass for a local member's.
 pub async fn voice_identity(state: &AppState, pubkey: &str) -> (Option<String>, Option<String>) {
     let member: Option<Option<String>> =
-        sqlx::query_scalar("SELECT display_name FROM users WHERE public_key = $1")
+        sqlx::query_scalar("SELECT display_name FROM users WHERE public_key = $1 AND is_member")
             .bind(pubkey)
             .fetch_optional(&state.db)
             .await
@@ -65,7 +64,8 @@ pub async fn voice_identity(state: &AppState, pubkey: &str) -> (Option<String>, 
         "SELECT v.display_name, m.hub_name
          FROM alliance_voice_visitors v
          LEFT JOIN alliance_members m ON m.hub_public_key = v.origin_hub_pubkey
-         WHERE v.subject_pubkey = $1",
+         WHERE v.subject_pubkey = $1
+         ORDER BY v.admitted_at DESC LIMIT 1",
     )
     .bind(pubkey)
     .fetch_optional(&state.db)
@@ -197,6 +197,12 @@ pub(super) async fn resolve_whisper_target_pubkeys(
         }
     }
     pks.remove(exclude_pubkey);
+    // A visitor came to one room, and whispers within it.
+    if voice_identity(state, exclude_pubkey).await.1.is_some() {
+        let rooms = state.voice_channels.read().await;
+        let theirs = rooms.values().find(|r| r.contains_key(exclude_pubkey));
+        pks.retain(|pk| theirs.is_some_and(|r| r.contains_key(pk)));
+    }
     pks
 }
 

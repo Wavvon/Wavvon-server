@@ -13,9 +13,9 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
-use super::{Ally, GuestFrame, LinkedChannel, LinkedPerson, OwnerFrame, Remote};
+use super::{Ally, GuestFrame, LinkedChannel, LinkedPerson, OwnerFrame, Remote, Room};
 use crate::permissions;
-use crate::routes::chat_models::{ChatEvent, WsServerMessage};
+use crate::routes::chat_models::{AlliedKind, ChatEvent, WsServerMessage};
 use crate::state::AppState;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,15 +35,13 @@ const PUBLISHABLE: &[&str] = &[
     "message_deleted",
     "reactions_updated",
     "typing",
-    "screen_share_started",
-    "screen_share_stopped",
     "forum_event",
     "poll_deleted",
     "poll_vote_updated",
     "message_pinned",
     "message_unpinned",
-    "voice_participant_joined",
-    "voice_participant_left",
+    "voice_participant_speaking",
+    "voice_participant_self_state",
     "channel_members_changed",
 ];
 
@@ -73,6 +71,7 @@ pub fn spawn(state: Arc<AppState>) {
                         if let Some((_, task)) = links.remove(&key) {
                             task.abort();
                         }
+                        empty_rooms(&state, &key).await;
                         state.allied.allies.write().await.remove(&key);
                         channels_changed(&state);
                     }
@@ -123,6 +122,7 @@ async fn hold(state: Arc<AppState>, key: String, url: String) {
             std::mem::take(&mut ally.up)
         };
         if was_up {
+            empty_rooms(&state, &key).await;
             channels_changed(&state);
         }
         // The token may be what was refused.
@@ -229,7 +229,10 @@ async fn run(state: &Arc<AppState>, key: &str, url: &str) -> anyhow::Result<()> 
                             OwnerFrame::Channels { hub_name, alliances, members } => {
                                 take_channels(state, key, url, &hub_name, alliances, &out).await?;
                                 learn_members(state, members, first_list).await;
-                                if first_list { resync(state, key).await; }
+                                if first_list {
+                                    resync(state, key).await;
+                                    state.allied.send_watching(key).await;
+                                }
                                 first_list = false;
                                 people_due = soon();
                             }
@@ -242,6 +245,9 @@ async fn run(state: &Arc<AppState>, key: &str, url: &str) -> anyhow::Result<()> 
                                 super::members::notified(
                                     state, key, &channel_id, &member, &message_id, &sender, created_at, &kind,
                                 ).await;
+                            }
+                            OwnerFrame::Room { channel_id, room } => {
+                                take_room(state, key, channel_id, room).await;
                             }
                             OwnerFrame::Resync => resync(state, key).await,
                         }
@@ -382,14 +388,26 @@ async fn take_channels(
         .execute(&state.db)
         .await?;
     }
-    state.allied.allies.write().await.insert(
-        key.to_string(),
-        Ally {
-            up: true,
-            channels,
-            out: Some(out.clone()),
-        },
-    );
+    let closed: Vec<String> = {
+        let mut allies = state.allied.allies.write().await;
+        let ally = allies.entry(key.to_string()).or_default();
+        ally.up = true;
+        ally.channels = channels;
+        ally.out = Some(out.clone());
+        ally.rooms
+            .keys()
+            .filter(|id| {
+                !ally
+                    .channels
+                    .iter()
+                    .any(|r| r.channel.info.channel_id == **id)
+            })
+            .cloned()
+            .collect()
+    };
+    for channel_id in closed {
+        change_room(state, key, channel_id, Room::default()).await;
+    }
     channels_changed(state);
     Ok(())
 }
@@ -416,6 +434,84 @@ async fn learn_members(state: &Arc<AppState>, members: BTreeMap<String, Vec<Stri
     }
 }
 
+async fn take_room(state: &AppState, key: &str, channel_id: String, room: Room) {
+    if owned(state, key, &channel_id).await.is_some() {
+        change_room(state, key, channel_id, room).await;
+    }
+}
+
+/// The link is down: nobody can be shown in there, and it is told again whole
+/// when it is back.
+async fn empty_rooms(state: &AppState, key: &str) {
+    let ids: Vec<String> = match state.allied.allies.read().await.get(key) {
+        Some(ally) => ally.rooms.keys().cloned().collect(),
+        None => return,
+    };
+    for channel_id in ids {
+        change_room(state, key, channel_id, Room::default()).await;
+    }
+}
+
+/// Keeps a room and tells the clients what differs, in the events they get for
+/// a room of this hub.
+async fn change_room(state: &AppState, key: &str, channel_id: String, room: Room) {
+    let before = {
+        let mut allies = state.allied.allies.write().await;
+        let Some(ally) = allies.get_mut(key) else {
+            return;
+        };
+        if room == Room::default() {
+            ally.rooms.remove(&channel_id)
+        } else {
+            ally.rooms.insert(channel_id.clone(), room.clone())
+        }
+    }
+    .unwrap_or_default();
+    let mut news = Vec::new();
+    for p in &before.participants {
+        if !room
+            .participants
+            .iter()
+            .any(|n| n.public_key == p.public_key)
+        {
+            news.push(WsServerMessage::VoiceParticipantLeft {
+                channel_id: channel_id.clone(),
+                public_key: p.public_key.clone(),
+            });
+        }
+    }
+    for p in &room.participants {
+        if !before
+            .participants
+            .iter()
+            .any(|o| o.public_key == p.public_key)
+        {
+            news.push(WsServerMessage::VoiceParticipantJoined {
+                channel_id: channel_id.clone(),
+                participant: p.clone(),
+            });
+        }
+    }
+    for s in before.streams.iter().filter(|s| !room.streams.contains(s)) {
+        news.push(WsServerMessage::ScreenShareStopped {
+            channel_id: channel_id.clone(),
+            stream_id: s.stream_id.clone(),
+            sharer_pubkey: s.sharer_pubkey.clone(),
+        });
+    }
+    for s in room.streams.iter().filter(|s| !before.streams.contains(s)) {
+        news.push(s.started());
+    }
+    for msg in news {
+        let event = ChatEvent::Allied {
+            channel_id: channel_id.clone(),
+            actor: None,
+            kind: AlliedKind::Room,
+        };
+        broadcast(state, event, &msg);
+    }
+}
+
 /// Hands an ally's event to the sockets subscribed to that channel.
 async fn deliver(
     state: &AppState,
@@ -427,8 +523,12 @@ async fn deliver(
     let Some(remote) = owned(state, key, channel_id).await else {
         return;
     };
-    let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
-    if !PUBLISHABLE.contains(&kind)
+    let kind = event
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !PUBLISHABLE.contains(&kind.as_str())
         || event.get("channel_id").and_then(Value::as_str) != Some(channel_id)
     {
         tracing::warn!("allied hub sent {kind:?}, which it may not publish");
@@ -439,6 +539,11 @@ async fn deliver(
         ChatEvent::Allied {
             channel_id: channel_id.to_string(),
             actor,
+            kind: if kind.starts_with("voice_") {
+                AlliedKind::Speaking
+            } else {
+                AlliedKind::Channel
+            },
         },
         Arc::from(event.to_string()),
     ));
@@ -471,6 +576,7 @@ async fn resync(state: &AppState, key: &str) {
             ChatEvent::Allied {
                 channel_id: channel_id.clone(),
                 actor: None,
+                kind: AlliedKind::Channel,
             },
             &WsServerMessage::ChannelResync { channel_id },
         );
@@ -486,7 +592,10 @@ type MemberRow = (
 );
 
 /// This hub's members who may read something the hub `key` shares.
-async fn readers(state: &AppState, key: &str) -> anyhow::Result<HashMap<String, LinkedPerson>> {
+pub(crate) async fn readers(
+    state: &AppState,
+    key: &str,
+) -> anyhow::Result<HashMap<String, LinkedPerson>> {
     let mut shared: BTreeMap<String, Vec<Arc<Remote>>> = BTreeMap::new();
     for r in state.allied.all_remotes().await {
         if r.hub_key == key && !r.channel.info.is_category {

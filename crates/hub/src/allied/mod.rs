@@ -23,6 +23,7 @@ use tokio::sync::{broadcast, watch, RwLock};
 
 use crate::permissions::{self, OverwriteRow, UserPermissions};
 use crate::routes::alliance_models::SharedChannelResponse;
+use crate::routes::chat_models::{HubStreamInfo, VoiceParticipantInfo};
 use crate::state::AppState;
 
 type ApiErr = (StatusCode, String);
@@ -60,6 +61,13 @@ pub struct LinkedPerson {
     pub alliances: BTreeMap<String, Vec<String>>,
 }
 
+/// Who is in a voice room and what is being shared there.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Room {
+    pub participants: Vec<VoiceParticipantInfo>,
+    pub streams: Vec<HubStreamInfo>,
+}
+
 /// What the owner of the channels sends.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -88,6 +96,12 @@ pub enum OwnerFrame {
         created_at: i64,
         kind: String,
     },
+    /// A voice room as it is now, sent whole whenever it changes.
+    Room {
+        channel_id: String,
+        #[serde(flatten)]
+        room: Room,
+    },
     /// Events were lost: whatever shows a channel has to read it again.
     Resync,
 }
@@ -103,6 +117,9 @@ pub enum GuestFrame {
     },
     /// Someone no longer on the list.
     PersonGone { public_key: String },
+    /// The voice rooms someone there has open without being in them: only
+    /// these get the speaking events. Replaces the last list.
+    Watching { channels: Vec<String> },
     Typing {
         alliance_id: String,
         channel_id: String,
@@ -162,6 +179,7 @@ impl Remote {
 struct Ally {
     up: bool,
     channels: Vec<Arc<Remote>>,
+    rooms: HashMap<String, Room>,
     /// To the task holding the link.
     out: Option<tokio::sync::mpsc::Sender<GuestFrame>>,
 }
@@ -171,6 +189,8 @@ pub struct Allied {
     allies: RwLock<HashMap<String, Ally>>,
     /// On the owner's side: the people each guest hub presents.
     guests: RwLock<HashMap<String, HashMap<String, LinkedPerson>>>,
+    /// Which of this hub's sessions has which ally's voice room open.
+    watching: std::sync::Mutex<HashMap<String, String>>,
     /// Moves whenever shares, permissions, roles or members may have changed.
     changed: watch::Sender<u64>,
     /// Frames for one linked hub, by its key.
@@ -186,6 +206,7 @@ impl Default for Allied {
             guests: RwLock::default(),
             changed: watch::channel(0).0,
             notify: broadcast::channel(256).0,
+            watching: Default::default(),
             announcing: AtomicBool::new(false),
         }
     }
@@ -202,6 +223,15 @@ impl Allied {
         self.changed.subscribe()
     }
 
+    /// Whether no ally shares anything here.
+    pub async fn is_empty(&self) -> bool {
+        self.allies
+            .read()
+            .await
+            .values()
+            .all(|a| a.channels.is_empty())
+    }
+
     /// Whether `channel_id` is an ally's channel.
     pub async fn knows(&self, channel_id: &str) -> bool {
         self.allies.read().await.values().any(|a| {
@@ -214,14 +244,14 @@ impl Allied {
     /// The channels allies share into `alliance_id`, and whether their hub is
     /// linked now.
     pub async fn shared_into(&self, alliance_id: &str) -> Vec<SharedChannelResponse> {
-        self.into_alliance(alliance_id)
+        self.shared_with(alliance_id)
             .await
             .into_iter()
             .map(|(r, up)| r.listed(up))
             .collect()
     }
 
-    async fn into_alliance(&self, alliance_id: &str) -> Vec<(Arc<Remote>, bool)> {
+    async fn shared_with(&self, alliance_id: &str) -> Vec<(Arc<Remote>, bool)> {
         let allies = self.allies.read().await;
         let mut hubs: Vec<_> = allies.iter().collect();
         hubs.sort_by_key(|(key, _)| key.as_str());
@@ -256,6 +286,49 @@ impl Allied {
             .values()
             .flat_map(|a| a.channels.iter().cloned())
             .collect()
+    }
+
+    /// The voice rooms of allies with someone in them or sharing.
+    pub async fn rooms(&self) -> Vec<(String, Room)> {
+        self.allies
+            .read()
+            .await
+            .values()
+            .flat_map(|a| a.rooms.iter().map(|(id, r)| (id.clone(), r.clone())))
+            .collect()
+    }
+
+    /// `session` opened an ally's voice room (`None`: closed the one it had).
+    pub async fn watch_room(&self, session: &str, channel_id: Option<&str>) {
+        let before = {
+            let mut watching = self.watching.lock().unwrap_or_else(|e| e.into_inner());
+            match channel_id {
+                Some(c) => watching.insert(session.to_string(), c.to_string()),
+                None => watching.remove(session),
+            }
+        };
+        let mut hubs = std::collections::HashSet::new();
+        for c in before.as_deref().into_iter().chain(channel_id) {
+            hubs.extend(self.remotes(c).await.into_iter().map(|r| r.hub_key.clone()));
+        }
+        for hub in hubs {
+            self.send_watching(&hub).await;
+        }
+    }
+
+    async fn send_watching(&self, hub_key: &str) {
+        let open: std::collections::HashSet<String> = {
+            let watching = self.watching.lock().unwrap_or_else(|e| e.into_inner());
+            watching.values().cloned().collect()
+        };
+        let mut channels = Vec::new();
+        for c in open {
+            if self.remotes(&c).await.iter().any(|r| r.hub_key == hub_key) {
+                channels.push(c);
+            }
+        }
+        self.send_to(hub_key, GuestFrame::Watching { channels })
+            .await;
     }
 
     async fn send_to(&self, hub_key: &str, frame: GuestFrame) {
@@ -312,25 +385,37 @@ pub async fn listed_for(
     alliance_id: &str,
 ) -> Result<Vec<SharedChannelResponse>, ApiErr> {
     let roles = crate::routes::alliances::vouch_roles(&state.db, alliance_id, member).await?;
+    let shown = crate::routes::channel_visibility::Visibility::load(&state.db, member)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     Ok(state
         .allied
-        .into_alliance(alliance_id)
+        .shared_with(alliance_id)
         .await
         .into_iter()
         .map(|(r, up)| {
             let p = r.fold(&roles);
             SharedChannelResponse {
                 accessible: p.has(permissions::MESSAGES_READ) || p.has(permissions::VOICE_JOIN),
+                shown: shown.shown(&r.channel.info.channel_id),
                 ..r.listed(up)
             }
         })
         .collect())
 }
 
-/// The allies' channels `member` may read.
-pub async fn readable(state: &AppState, member: &str) -> std::collections::HashSet<String> {
+/// The allies' channels a member reaches.
+#[derive(Default)]
+pub struct Reach {
+    /// Those they may read.
+    pub readable: std::collections::HashSet<String>,
+    /// Those they may read or join: what they are shown.
+    pub open: std::collections::HashSet<String>,
+}
+
+pub async fn reach(state: &AppState, member: &str) -> Reach {
     let mut roles: HashMap<String, Vec<String>> = HashMap::new();
-    let mut out = std::collections::HashSet::new();
+    let mut out = Reach::default();
     for r in state.allied.all_remotes().await {
         if r.channel.info.is_category {
             continue;
@@ -341,13 +426,20 @@ pub async fn readable(state: &AppState, member: &str) -> std::collections::HashS
                 .unwrap_or_default();
             roles.insert(r.alliance_id.clone(), held);
         }
-        if r.fold(&roles[&r.alliance_id])
-            .has(permissions::MESSAGES_READ)
-        {
-            out.insert(r.channel.info.channel_id.clone());
+        let may = r.fold(&roles[&r.alliance_id]);
+        if may.has(permissions::MESSAGES_READ) {
+            out.readable.insert(r.channel.info.channel_id.clone());
+        }
+        if may.has(permissions::MESSAGES_READ) || may.has(permissions::VOICE_JOIN) {
+            out.open.insert(r.channel.info.channel_id.clone());
         }
     }
     out
+}
+
+/// The allies' channels `member` may read.
+pub async fn readable(state: &AppState, member: &str) -> std::collections::HashSet<String> {
+    reach(state, member).await.readable
 }
 
 /// A member started or stopped typing in an ally's channel.
@@ -397,9 +489,9 @@ pub(crate) fn via_this_hub(v: &mut Value, r: &Remote) {
     }
 }
 
-/// Unread counts of the allies' channels `member` may read, asked of their
-/// owners at once. One that does not answer is left out.
-pub async fn unread(state: &AppState, member: &str) -> Vec<crate::routes::channels::UnreadCount> {
+/// `path` asked of every ally with something `member` may read, once per
+/// alliance and all at once. One that does not answer is left out.
+pub(crate) async fn ask_all(state: &AppState, member: &str, path: &str) -> Vec<Value> {
     let mut asked = std::collections::HashSet::new();
     let mut calls = Vec::new();
     for channel_id in readable(state, member).await {
@@ -407,19 +499,28 @@ pub async fn unread(state: &AppState, member: &str) -> Vec<crate::routes::channe
             continue;
         };
         if asked.insert((a.remote.hub_key.clone(), a.remote.alliance_id.clone())) {
-            calls.push(async move { forward::read(state, &a, member, "/channels/unread").await });
+            calls.push(async move {
+                let wait = std::time::Duration::from_secs(5);
+                tokio::time::timeout(wait, forward::read(state, &a, member, path))
+                    .await
+                    .ok()
+                    .flatten()
+            });
         }
     }
-    let answers = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        futures_util::future::join_all(calls),
-    )
-    .await
-    .unwrap_or_default();
+    futures_util::future::join_all(calls)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Unread counts of the allies' channels `member` may read.
+pub async fn unread(state: &AppState, member: &str) -> Vec<crate::routes::channels::UnreadCount> {
+    let answers = ask_all(state, member, "/channels/unread").await;
     let mut seen = std::collections::HashSet::new();
     answers
         .into_iter()
-        .flatten()
         .filter_map(|v| serde_json::from_value::<Vec<crate::routes::channels::UnreadCount>>(v).ok())
         .flatten()
         .filter(|c| seen.insert(c.channel_id.clone()))

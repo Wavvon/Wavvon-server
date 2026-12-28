@@ -2,9 +2,11 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
+use crate::auth::channel_caller::ChannelCaller;
 use crate::auth::middleware::AuthUser;
 use crate::routes::me::{parse_favorite_hubs, FavoriteHub};
 use crate::state::AppState;
@@ -451,12 +453,71 @@ async fn former_member_profile(
     })
 }
 
+#[derive(Deserialize)]
+pub struct ProfileQuery {
+    /// The channel the person was met in. For an ally's channel, the hub that
+    /// owns it is asked: it knows everyone who may read it.
+    pub channel_id: Option<String>,
+}
+
 /// GET /users/:pubkey/profile
 pub async fn get_user_profile(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
+    Path(pubkey): Path<String>,
+    Query(q): Query<ProfileQuery>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let not_found = || (StatusCode::NOT_FOUND, "User not found".to_string());
+    if user.visitor.is_some() {
+        // A visitor meets people only in a channel they both read.
+        let channel = q.channel_id.as_deref().ok_or_else(not_found)?;
+        user.channel_permissions(&state.db, channel)
+            .await?
+            .require(crate::permissions::MESSAGES_READ)?;
+        let there = crate::permissions::readers_of(&state.db, channel)
+            .await?
+            .contains(&pubkey)
+            || crate::allied::members::visiting_from(&state, &pubkey, channel)
+                .await
+                .is_some();
+        if !there {
+            return Err(not_found());
+        }
+    }
+    if !crate::permissions::is_member(&state.db, &pubkey).await? {
+        if let Some(hub) = crate::allied::members::presented_by(&state, &pubkey).await {
+            return crate::allied::members::profile_from(&state, &hub, &pubkey)
+                .await
+                .map(|v| Json(v).into_response());
+        }
+    }
+    member_profile(&state, &user.public_key, pubkey)
+        .await
+        .map(|p| Json(p).into_response())
+}
+
+/// GET /federation/members/{pubkey}/profile: one of this hub's members, for an
+/// ally whose channel they can read.
+pub async fn get_member_profile_for_ally(
+    State(state): State<Arc<AppState>>,
+    peer: crate::auth::middleware::PeerHub,
     Path(pubkey): Path<String>,
 ) -> Result<Json<UserProfileResponse>, (StatusCode, String)> {
+    let reads = crate::allied::guest::readers(&state, &peer.public_key)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
+        .contains_key(&pubkey);
+    if !reads {
+        return Err((StatusCode::NOT_FOUND, "User not found".to_string()));
+    }
+    member_profile(&state, "", pubkey).await.map(Json)
+}
+
+async fn member_profile(
+    state: &AppState,
+    viewer: &str,
+    pubkey: String,
+) -> Result<UserProfileResponse, (StatusCode, String)> {
     let is_member: Option<bool> =
         sqlx::query_scalar("SELECT is_member FROM users WHERE public_key = $1")
             .bind(&pubkey)
@@ -464,9 +525,7 @@ pub async fn get_user_profile(
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     if is_member == Some(false) {
-        return Ok(Json(
-            former_member_profile(&state, &user.public_key, pubkey).await?,
-        ));
+        return former_member_profile(state, viewer, pubkey).await;
     }
 
     let row: Option<UserProfileRow> = sqlx::query_as(
@@ -495,19 +554,18 @@ pub async fn get_user_profile(
 
     // Gate: hide birthday from other members when disabled hub-wide; the
     // profile owner viewing their own profile always sees their real value.
-    let birthday =
-        if user.public_key == pubkey || crate::routes::hub::birthdays_enabled(&state.db).await {
-            birthday_raw
-        } else {
-            None
-        };
+    let birthday = if viewer == pubkey || crate::routes::hub::birthdays_enabled(&state.db).await {
+        birthday_raw
+    } else {
+        None
+    };
 
     let show_hubs = show_hubs_raw.unwrap_or(false);
     // Privacy gate: a hidden favorite-hubs list is never exposed to other
     // members, but the profile owner viewing their own profile always sees
     // their real stored list regardless of show_hubs (the web editor reads
     // its own profile through this endpoint).
-    let favorite_hubs = if show_hubs || user.public_key == pubkey {
+    let favorite_hubs = if show_hubs || viewer == pubkey {
         parse_favorite_hubs(&favorite_hubs_raw)
     } else {
         Vec::new()
@@ -584,7 +642,7 @@ pub async fn get_user_profile(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     let hidden_ids = crate::routes::me::fetch_hidden_badges(&state.db, &pubkey).await?;
-    let own = user.public_key == pubkey;
+    let own = viewer == pubkey;
     let badge_summaries: Vec<BadgeSummary> = badges
         .into_iter()
         .filter_map(|b| {
@@ -604,10 +662,10 @@ pub async fn get_user_profile(
         })
         .collect();
 
-    let crest = crate::routes::crest::worn_crests(&state, std::slice::from_ref(&pubkey))
+    let crest = crate::routes::crest::worn_crests(state, std::slice::from_ref(&pubkey))
         .await
         .remove(&pubkey);
-    Ok(Json(UserProfileResponse {
+    Ok(UserProfileResponse {
         public_key: pubkey,
         display_name,
         avatar,
@@ -627,7 +685,7 @@ pub async fn get_user_profile(
         former_member: false,
         crest,
         exit: None,
-    }))
+    })
 }
 
 #[cfg(test)]

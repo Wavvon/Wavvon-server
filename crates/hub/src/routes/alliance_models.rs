@@ -70,6 +70,9 @@ pub struct SharedChannelResponse {
     /// Whether the caller may enter it: read it, or join it for a voice room.
     #[serde(default = "yes")]
     pub accessible: bool,
+    /// Whether the caller shows it in their channel list.
+    #[serde(default = "yes")]
+    pub shown: bool,
 }
 
 fn yes() -> bool {

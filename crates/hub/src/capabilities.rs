@@ -433,6 +433,9 @@ pub const CAPABILITIES: &[&str] = &[
     // the member lacks them only on a hub that says so; an older hub gates
     // both on `voice.join` alone.
     "voice.media.permissions",
+    // `video_request` asks someone with the camera on for their video, so a
+    // camera is opened by whoever wants to watch it, their own on or not.
+    "voice.camera.request",
     // `voice_self_state` is accepted and relayed as
     // `voice_participant_self_state`, and voice rosters carry `muted` and
     // `deafened`. A client shows a the mute icon of a participant only here: an

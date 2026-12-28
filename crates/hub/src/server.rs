@@ -541,6 +541,10 @@ pub fn create_router_full(
             get(routes::users::get_user_profile),
         )
         .route(
+            "/federation/members/{pubkey}/profile",
+            get(routes::users::get_member_profile_for_ally),
+        )
+        .route(
             "/voice/participants",
             get(routes::channels::voice_channel_participants),
         )

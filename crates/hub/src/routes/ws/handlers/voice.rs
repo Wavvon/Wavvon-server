@@ -121,21 +121,7 @@ pub(in crate::routes::ws) async fn handle_voice_join(
     // somebody with the authority to move people put this one here, and that
     // move is the authorization. Still the single enforcement point that
     // bypasses the gate; the grant is never consulted anywhere else.
-    //
-    // A visitor holds no role here: what the channel grants the alliance's
-    // roles, from the visit's own record, is the whole answer.
-    let gate = if cs.alliance_voice_channel.is_some() {
-        match crate::routes::alliances::visitor_context(&state.db, &cs.public_key).await {
-            Some(ctx) => ctx.permissions(&state.db).await,
-            None => Err((
-                axum::http::StatusCode::FORBIDDEN,
-                "no live visit".to_string(),
-            )),
-        }
-    } else {
-        crate::permissions::channel_permissions(&state.db, &cs.public_key, &channel_id).await
-    };
-    match gate {
+    match cs.channel_permissions(state, &channel_id).await {
         Ok(perms) if !perms.has(crate::permissions::VOICE_JOIN) => {
             let has_grant = state
                 .staging_voice_grants
@@ -1344,12 +1330,10 @@ pub(in crate::routes::ws) async fn handle_video_enable(
     }
 
     // Being in the call is not enough: the camera is its own grant (#277).
-    let may_camera =
-        match crate::permissions::channel_permissions(&state.db, &cs.public_key, &channel_id).await
-        {
-            Ok(perms) => perms.has(crate::permissions::VOICE_CAMERA),
-            Err(_) => false,
-        };
+    let may_camera = match cs.channel_permissions(state, &channel_id).await {
+        Ok(perms) => perms.has(crate::permissions::VOICE_CAMERA),
+        Err(_) => false,
+    };
     if !may_camera {
         return send_error(
             ws_tx,
@@ -1445,6 +1429,43 @@ async fn may_signal_video(
         CameraOn::Target => on(to),
         CameraOn::Either => on(from) || on(to),
     }
+}
+
+pub(in crate::routes::ws) async fn handle_video_request(
+    cs: &ConnState,
+    state: &Arc<AppState>,
+    msg: WsClientMessage,
+) -> DispatchResult {
+    let WsClientMessage::VideoRequest {
+        channel_id,
+        to_pubkey,
+        watch,
+    } = msg
+    else {
+        return DispatchResult::Continue;
+    };
+    if !may_signal_video(
+        state,
+        &channel_id,
+        &cs.public_key,
+        &to_pubkey,
+        CameraOn::Target,
+    )
+    .await
+    {
+        return DispatchResult::Continue;
+    }
+    let reply = WsServerMessage::VideoRequestIn {
+        channel_id: channel_id.clone(),
+        from_pubkey: cs.public_key.clone(),
+        to_pubkey,
+        watch,
+    };
+    let ev = crate::routes::chat_models::ChatEvent::Video { channel_id };
+    let json: std::sync::Arc<str> =
+        std::sync::Arc::from(serde_json::to_string(&reply).unwrap().as_str());
+    let _ = state.chat_tx.send((ev, json));
+    DispatchResult::Continue
 }
 
 pub(in crate::routes::ws) async fn handle_video_offer(

@@ -489,22 +489,22 @@ async fn slot_claimants(
 /// `update_event`/`delete_event` use today. Returns the event's channel id.
 async fn require_slot_management_access(
     state: &AppState,
-    user: &AuthUser,
+    user: &ChannelCaller,
     event_id: &str,
 ) -> Result<String, (StatusCode, String)> {
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT creator_pubkey, channel_id FROM hub_events WHERE id = $1")
-            .bind(event_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT creator_pubkey, channel_id, author_hub FROM hub_events WHERE id = $1",
+    )
+    .bind(event_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    let (creator, channel_id) =
+    let (creator, channel_id, author_hub) =
         row.ok_or((StatusCode::NOT_FOUND, "Event not found".to_string()))?;
 
-    if creator != user.public_key {
-        let perms =
-            permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
+    if !user.wrote(&creator, author_hub.as_deref()) {
         perms.require(permissions::EVENTS_CREATE)?;
     }
 
@@ -671,20 +671,23 @@ pub async fn list_events(
         user.channel_permissions(&state.db, cid)
             .await?
             .require(permissions::MESSAGES_READ)?;
-        return channel_events(
-            &state,
-            cid,
-            &user.public_key,
-            upcoming,
-            limit,
-            user.visitor.is_none(),
-        )
-        .await
-        .map(Json);
+        return channel_events(&state, cid, &user, upcoming, limit, user.visitor.is_none())
+            .await
+            .map(Json);
     }
-    events_page(&state, &user.public_key, upcoming, limit, None, true)
-        .await
-        .map(Json)
+    let mut events = events_page(&state, &user, upcoming, limit, None, true).await?;
+    if user.visitor.is_none() {
+        let path = format!("/events?upcoming={upcoming}&limit={limit}");
+        for theirs in crate::allied::ask_all(&state, &user.public_key, &path).await {
+            events
+                .extend(serde_json::from_value::<Vec<EventWithRsvps>>(theirs).unwrap_or_default());
+        }
+        let mut seen = std::collections::HashSet::new();
+        events.retain(|e| seen.insert(e.event.id.clone()));
+        events.sort_by_key(|e| e.event.starts_at);
+        events.truncate(limit as usize);
+    }
+    Ok(Json(events))
 }
 
 /// The events of one channel's Events tab as `viewer` sees them, their own
@@ -693,7 +696,7 @@ pub async fn list_events(
 pub(crate) async fn channel_events(
     state: &AppState,
     cid: &str,
-    viewer: &str,
+    viewer: &ChannelCaller,
     upcoming: bool,
     limit: i64,
     with_hub_wide: bool,
@@ -715,7 +718,7 @@ pub(crate) async fn channel_events(
 
 async fn events_page(
     state: &AppState,
-    viewer: &str,
+    viewer: &ChannelCaller,
     upcoming: bool,
     limit: i64,
     channel_filter: Option<(String, Vec<String>)>,
@@ -754,19 +757,20 @@ async fn events_page(
     // `hub_wide` event skips this filter entirely -- every member sees it
     // regardless of anchor-channel access.
     let readable = if channel_filter.is_none() {
-        permissions::channels_with_permission(&state.db, viewer, permissions::MESSAGES_READ).await?
+        viewer.readable_channels(&state.db).await?
     } else {
         Default::default()
     };
 
     let mut result = Vec::with_capacity(rows.len());
     for event in rows {
-        if channel_filter.is_none() && !event.hub_wide && !readable.contains(&event.channel_id) {
+        let for_all = event.hub_wide && viewer.visitor.is_none();
+        if channel_filter.is_none() && !for_all && !readable.contains(&event.channel_id) {
             continue;
         }
         let rsvp_counts = load_rsvp_counts(&state.db, &event.id).await?;
         let slots = load_slots(&state.db, &event.id).await?;
-        let my_rsvp = load_my_rsvp(&state.db, &event.id, viewer).await?;
+        let my_rsvp = load_my_rsvp(&state.db, &event.id, &viewer.public_key).await?;
         result.push(EventWithRsvps {
             event,
             rsvp_counts,
@@ -1193,7 +1197,12 @@ pub async fn list_event_assignments(
     // same helper slot management uses. Re-derives the channel id, which we
     // already have, but keeps this endpoint's authorization identical to
     // slot management's rather than hand-rolling a second copy.
-    require_slot_management_access(&state, &user, &event_id).await?;
+    require_slot_management_access(
+        &state,
+        &ChannelCaller::member(user.public_key.as_str()),
+        &event_id,
+    )
+    .await?;
     // Mover gate: channel-scoped VOICE_MOVE_MEMBERS against the anchor channel.
     perms.require(permissions::VOICE_MOVE_MEMBERS)?;
 
@@ -1248,7 +1257,12 @@ pub async fn create_squad_rooms(
     Path(event_id): Path<String>,
     Json(req): Json<CreateSquadRoomsRequest>,
 ) -> Result<(StatusCode, Json<Vec<ChannelResponse>>), (StatusCode, String)> {
-    let channel_id = require_slot_management_access(&state, &user, &event_id).await?;
+    let channel_id = require_slot_management_access(
+        &state,
+        &ChannelCaller::member(user.public_key.as_str()),
+        &event_id,
+    )
+    .await?;
     let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
     perms.require(permissions::VOICE_MOVE_MEMBERS)?;
 
@@ -1392,7 +1406,7 @@ pub async fn create_squad_rooms(
 /// POST /events/:id/slots
 pub async fn create_slot(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(event_id): Path<String>,
     Json(req): Json<CreateSlotRequest>,
 ) -> Result<(StatusCode, Json<SlotResponse>), (StatusCode, String)> {
@@ -1443,7 +1457,7 @@ pub async fn create_slot(
 /// PATCH /events/:id/slots/:slot_id
 pub async fn update_slot(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((event_id, slot_id)): Path<(String, String)>,
     Json(req): Json<UpdateSlotRequest>,
 ) -> Result<Json<SlotResponse>, (StatusCode, String)> {
@@ -1504,7 +1518,7 @@ pub async fn update_slot(
 /// DELETE /events/:id/slots/:slot_id
 pub async fn delete_slot(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((event_id, slot_id)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     require_slot_management_access(&state, &user, &event_id).await?;
