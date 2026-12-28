@@ -329,6 +329,8 @@ async fn member_hubs(state: &AppState, alliance_id: &str) -> Vec<MemberRow> {
 /// like the rest of alliance replication: a hub that is down catches up on its
 /// next `pull_roles`.
 async fn push_entries(state: &AppState, alliance_id: &str, entries: Vec<AllianceRoleEntry>) {
+    // Names, colors and grants in the shared channels follow the roles.
+    crate::allied::guest::channels_changed(state);
     let body = AllianceRolesPush {
         alliance_id: alliance_id.to_string(),
         roles: entries,
@@ -804,6 +806,7 @@ pub async fn receive_alliance_roles(
 ) -> Result<StatusCode, (StatusCode, String)> {
     require_peer_in_alliance(&state, &peer, &req.alliance_id).await?;
     merge_entries(&state.db, &req.alliance_id, &req.roles).await?;
+    crate::allied::guest::channels_changed(&state);
     Ok(StatusCode::OK)
 }
 

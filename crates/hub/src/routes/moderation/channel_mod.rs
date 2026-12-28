@@ -194,6 +194,9 @@ pub async fn channel_ban(
     state
         .recheck_access_of(Some(vec![req.pubkey.clone()]))
         .await;
+    if crate::allied::members::is_visitor(&state, &req.pubkey).await? {
+        crate::allied::guest::channels_changed(&state);
+    }
 
     Ok((
         StatusCode::CREATED,
@@ -221,6 +224,9 @@ pub async fn channel_unban(
         .execute(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if crate::allied::members::is_visitor(&state, &pubkey).await? {
+        crate::allied::guest::channels_changed(&state);
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }

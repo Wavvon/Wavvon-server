@@ -1296,6 +1296,10 @@
     "template": "member_hub_names is too long"
   },
   {
+    "code": "member_of_allied_hub",
+    "template": "member_of_allied_hub"
+  },
+  {
     "code": "member_of_owning_hub",
     "template": "member_of_owning_hub"
   },

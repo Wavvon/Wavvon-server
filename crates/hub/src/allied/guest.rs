@@ -279,7 +279,9 @@ async fn run(state: &Arc<AppState>, key: &str, url: &str) -> anyhow::Result<()> 
                         ChatEvent::MemberOnline { .. }
                             | ChatEvent::MemberOffline { .. }
                             | ChatEvent::MemberUpdated { .. }
-                            | ChatEvent::MemberStatus { .. },
+                            | ChatEvent::MemberStatus { .. }
+                            | ChatEvent::RolesUpdated
+                            | ChatEvent::HubUpdated,
                         _
                     )) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
                 );
@@ -619,6 +621,8 @@ type MemberRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
+    Option<String>,
 );
 
 /// This hub's members who may read something the hub `key` shares.
@@ -649,7 +653,12 @@ pub(crate) async fn readers(
         held.entry((alliance_id, member)).or_default().push(role);
     }
     let members: Vec<MemberRow> = sqlx::query_as(
-        "SELECT public_key, display_name, avatar, presence_status, presence_custom FROM users u
+        "SELECT public_key, display_name, avatar, presence_status, presence_custom, name_color,
+                (SELECT r.color FROM roles r
+                 JOIN member_roles mr ON mr.role_id = r.id
+                 WHERE mr.user_public_key = u.public_key AND r.color IS NOT NULL
+                 ORDER BY r.priority DESC LIMIT 1)
+         FROM users u
          WHERE is_member
            AND NOT EXISTS (SELECT 1 FROM bans b WHERE b.target_public_key = u.public_key)",
     )
@@ -657,10 +666,12 @@ pub(crate) async fn readers(
     .await?;
     let connected: HashSet<String> = state.online_users.read().await.keys().cloned().collect();
 
+    let mode = crate::routes::users::name_color_mode(&state.db).await;
     // Most members hold no alliance role, so the same answer serves them all.
     let mut answers: HashMap<(String, Vec<String>), bool> = HashMap::new();
     let mut out = HashMap::new();
-    for (public_key, display_name, avatar, status, status_custom) in members {
+    for (public_key, display_name, avatar, status, status_custom, own_color, role_color) in members
+    {
         let mut alliances = BTreeMap::new();
         for (alliance_id, remotes) in &shared {
             let roles = held
@@ -694,6 +705,11 @@ pub(crate) async fn readers(
                 online,
                 status: status.filter(|_| online),
                 status_custom: status_custom.filter(|_| online),
+                name_color: crate::routes::users::resolve_name_color(
+                    &mode,
+                    role_color.as_deref(),
+                    own_color.as_deref(),
+                ),
                 alliances,
             },
         );

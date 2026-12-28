@@ -398,7 +398,9 @@ pub(super) async fn handle_socket(
             // ── Channels of allied hubs came, went or changed grants ──────
             Ok(()) = allied_changed.changed(), if !is_mini_app => {
                 if cs.alliance_voice_channel.is_some() {
-                    recheck_access(&mut cs, &state).await;
+                    if !tell(&mut ws_tx, recheck_access(&mut cs, &state).await).await {
+                        break;
+                    }
                     continue;
                 }
                 let reach = crate::allied::reach(&state, &cs.public_key).await;
@@ -428,9 +430,16 @@ pub(super) async fn handle_socket(
                 // Every sender gone means the hub closed this session
                 // (`AppState::close_sessions_of`): ban, kick, leave, or a
                 // recovery that retired the key.
-                let Some(msg) = key_msg else { break };
-                if matches!(msg, WsServerMessage::AccessChanged) {
-                    recheck_access(&mut cs, &state).await;
+                let Some(msg) = key_msg else {
+                    if let Some(channel_id) = cs.voice_channel.clone() {
+                        tell(&mut ws_tx, Some(WsServerMessage::VoiceKicked { channel_id })).await;
+                    }
+                    break;
+                };
+                if matches!(msg, WsServerMessage::AccessChanged)
+                    && !tell(&mut ws_tx, recheck_access(&mut cs, &state).await).await
+                {
+                    break;
                 }
                 if let WsServerMessage::VoiceKicked { channel_id } = &msg {
                     if cs.voice_channel.as_deref() == Some(channel_id.as_str()) {
@@ -1149,10 +1158,75 @@ pub async fn leave_voice(state: &AppState, public_key: &str, channel_id: &str) {
     super::voice::re_resolve_whisper_sessions(state).await;
 }
 
+/// `false` when the socket is gone.
+async fn tell(
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    msg: Option<WsServerMessage>,
+) -> bool {
+    let Some(msg) = msg else { return true };
+    let json = serde_json::to_string(&msg).unwrap();
+    ws_tx.send(Message::Text(json.into())).await.is_ok()
+}
+
+/// End what this connection shares or films where it no longer may.
+async fn recheck_media(cs: &ConnState, state: &Arc<AppState>) {
+    use crate::permissions::{VOICE_CAMERA, VOICE_JOIN, VOICE_SCREEN_SHARE};
+    let mine: Vec<(String, String)> = state
+        .screen_shares
+        .read()
+        .await
+        .iter()
+        .filter(|((_, sharer), _)| sharer == &cs.public_key)
+        .flat_map(|((ch, _), share)| {
+            share
+                .streams
+                .iter()
+                .filter(|(_, m)| m.session_id == cs.session_id)
+                .map(|(id, _)| (ch.clone(), id.clone()))
+        })
+        .collect();
+    for (channel_id, stream_id) in mine {
+        let may = cs
+            .channel_permissions(state, &channel_id)
+            .await
+            .is_ok_and(|p| p.has(VOICE_JOIN) && p.has(VOICE_SCREEN_SHARE));
+        if !may {
+            let _ = screen::handle_screen_share_stop(
+                cs,
+                state,
+                WsClientMessage::ScreenShareStop {
+                    channel_id,
+                    stream_id,
+                },
+            )
+            .await;
+        }
+    }
+    let Some(channel_id) = cs.voice_channel.clone() else {
+        return;
+    };
+    let filming = state
+        .video_channels
+        .read()
+        .await
+        .get(&channel_id)
+        .is_some_and(|on| on.contains(&cs.public_key));
+    let may = cs
+        .channel_permissions(state, &channel_id)
+        .await
+        .is_ok_and(|p| p.has(VOICE_CAMERA));
+    if filming && !may {
+        let _ =
+            voice::handle_video_disable(cs, state, WsClientMessage::VideoDisable { channel_id })
+                .await;
+    }
+}
+
 /// Drop the channels this connection can no longer read, and leave voice it
-/// can no longer join. A room it was moved into keeps it there: the move was
+/// can no longer join: the answer is what to tell the client then. A room it was moved into keeps it there: the move was
 /// the authorization, the same exception the voice-join gate makes.
-async fn recheck_access(cs: &mut ConnState, state: &Arc<AppState>) {
+async fn recheck_access(cs: &mut ConnState, state: &Arc<AppState>) -> Option<WsServerMessage> {
+    recheck_media(cs, state).await;
     let mut lost = Vec::new();
     for ch in cs.subscribed.difference(&cs.allied.readable) {
         let may_read = crate::permissions::channel_permissions(&state.db, &cs.public_key, ch)
@@ -1166,9 +1240,7 @@ async fn recheck_access(cs: &mut ConnState, state: &Arc<AppState>) {
         cs.subscribed.remove(&ch);
     }
 
-    let Some(vc) = cs.voice_channel.clone() else {
-        return;
-    };
+    let vc = cs.voice_channel.clone()?;
     let may_join = cs
         .channel_permissions(state, &vc)
         .await
@@ -1188,8 +1260,11 @@ async fn recheck_access(cs: &mut ConnState, state: &Arc<AppState>) {
             .await
             .unwrap_or(false);
     if muted || (!may_join && !granted) {
-        let _ =
-            voice::handle_voice_leave(cs, state, WsClientMessage::VoiceLeave { channel_id: vc })
-                .await;
+        let leave = WsClientMessage::VoiceLeave {
+            channel_id: vc.clone(),
+        };
+        let _ = voice::handle_voice_leave(cs, state, leave).await;
+        return Some(WsServerMessage::VoiceKicked { channel_id: vc });
     }
+    None
 }

@@ -175,6 +175,16 @@ pub async fn end_membership(
     by: Option<&str>,
 ) -> Result<(), (StatusCode, String)> {
     let db_err = |e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
+    if crate::allied::members::is_visitor(state, target).await? {
+        sqlx::query("DELETE FROM sessions WHERE public_key = $1")
+            .bind(target)
+            .execute(&state.db)
+            .await
+            .map_err(db_err)?;
+        state.close_sessions_of(target).await;
+        crate::allied::guest::channels_changed(state);
+        return Ok(());
+    }
     let master = crate::routes::dms::master_of(state, target).await;
     end_membership_records(&state.db, target, master.as_deref(), exit, by)
         .await

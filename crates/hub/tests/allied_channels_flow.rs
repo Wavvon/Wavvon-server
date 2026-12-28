@@ -1028,14 +1028,137 @@ async fn a_voice_room_shows_who_is_in_it_and_a_visitor_shares_screen_and_camera(
     .await;
     silent(&mut in_room, "message").await;
 
-    // Taken away, she is out at once.
+    // Without the permission what she was already sending ends, and she stays.
+    grant(&a, &room, &base, &["messages.read", "voice.join"]).await;
+    wait_for(&mut on_c, "screen_share_stopped", |_| true).await;
+    wait_for(&mut owner, "video_participant_disabled", |e| {
+        e["pubkey"] == bea_key
+    })
+    .await;
+    silent(&mut on_c, "voice_participant_left").await;
+
+    // Taken away, she is out at once, and her own client is told.
     grant(&a, &room, &base, &["messages.read"]).await;
     wait_for(&mut on_c, "voice_participant_left", |e| {
         e["public_key"] == bea_key
     })
     .await;
-    drop(in_room);
-    wait_for(&mut on_c, "screen_share_stopped", |_| true).await;
+    wait_for(&mut in_room, "voice_kicked", |e| e["channel_id"] == room).await;
+}
+
+#[tokio::test]
+async fn a_banned_visitor_is_shut_out_live_and_let_back_in() {
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (alliance, ch) = ally(&a, &[&b], "text").await;
+    let room = share(&a, &alliance, "voice").await;
+    reachable(&b, &room).await;
+    let id = Identity::generate();
+    let key = id.public_key_hex();
+    let bea = join_as(&b.url, &id, "Bea").await;
+    let (s, _) = call(
+        &b.url,
+        &bea,
+        "PATCH",
+        "/me",
+        json!({ "avatar": "data:image/png;base64,AAAA", "name_color": "#ff66aa" }),
+    )
+    .await;
+    assert!(s.is_success());
+    let me = || async {
+        let (_, v) = get(&a.url, &a.owner, &format!("/channels/{ch}/members")).await;
+        v.as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["public_key"] == key)
+            .cloned()
+    };
+    eventually("her picture and color to cross", || async {
+        me().await.is_some_and(|m| {
+            m["avatar"] == "data:image/png;base64,AAAA" && m["name_color"] == "#ff66aa"
+        })
+    })
+    .await;
+
+    // There is no membership to end: a kick is refused, not pretended.
+    let kick = json!({ "target_public_key": key });
+    let (s, e) = call(&a.url, &a.owner, "POST", "/moderation/kick", kick).await;
+    assert_eq!(
+        (s.as_u16(), e.as_str()),
+        (409, Some("member_of_allied_hub"))
+    );
+
+    let mut home = socket(&b.url, &bea).await;
+    let mut in_room = visit(&b, &a, &alliance, &room, &id).await;
+    say(
+        &mut in_room,
+        json!({ "type": "voice_join", "channel_id": room }),
+    )
+    .await;
+    wait_for(&mut in_room, "voice_joined", |_| true).await;
+
+    let ban = json!({ "target_public_key": key, "reason": "x" });
+    let (s, e) = call(&a.url, &a.owner, "POST", "/moderation/bans", ban).await;
+    assert_eq!(s, 201, "{e}");
+    wait_for(&mut in_room, "voice_kicked", |e| e["channel_id"] == room).await;
+    wait_for(&mut home, "channels_updated", |_| true).await;
+    let entry = || async {
+        let (_, v) = get(&b.url, &bea, &format!("/alliances/{alliance}/channels")).await;
+        v.as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["channel_id"] == ch)
+            .cloned()
+            .unwrap()
+    };
+    eventually("the channel to close on her hub", || async {
+        let c = entry().await;
+        c["accessible"] == false && c["banned"] == true
+    })
+    .await;
+    assert!(me().await.is_none());
+    let path = format!("/channels/{ch}/messages");
+    assert_eq!(get(&b.url, &bea, &path).await.0, 403);
+    let post = || json!({ "content": "x" });
+    call(&a.url, &a.owner, "POST", &path, post()).await;
+    silent(&mut home, "message").await;
+    // Only her: the others there read on.
+    assert_eq!(get(&b.url, &b.owner, &path).await.0, 200);
+
+    let (s, _) = call(
+        &a.url,
+        &a.owner,
+        "DELETE",
+        &format!("/moderation/bans/{key}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(s, 204);
+    eventually("the channel to open again", || async {
+        entry().await["accessible"] == true
+    })
+    .await;
+    let back = me().await.expect("listed again");
+    assert_eq!(back["avatar"], "data:image/png;base64,AAAA");
+    call(&a.url, &a.owner, "POST", &path, post()).await;
+    wait_for(&mut home, "message", |_| true).await;
+
+    // Out of one channel leaves the other.
+    let (s, e) = call(
+        &a.url,
+        &a.owner,
+        "POST",
+        &format!("/channels/{ch}/bans"),
+        json!({ "pubkey": key }),
+    )
+    .await;
+    assert_eq!(s, 201, "{e}");
+    eventually("that channel alone to close", || async {
+        entry().await["banned"] == true && b.state.allied.knows(&room).await
+    })
+    .await;
+    let grant = format!("/alliances/{alliance}/voice-grant");
+    let ask = json!({ "channel_id": room });
+    assert_eq!(call(&b.url, &bea, "POST", &grant, ask).await.0, 200);
 }
 
 #[tokio::test]

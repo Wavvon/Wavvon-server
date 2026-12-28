@@ -186,6 +186,9 @@ pub async fn unban_user(
     crate::ban_evasion::unflag(&state.db, &target_key)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if lifted && crate::allied::members::is_visitor(&state, &target_key).await? {
+        crate::allied::guest::channels_changed(&state);
+    }
 
     // Unbanning someone who was not banned changed nothing, so it records nothing.
     if lifted {
@@ -384,6 +387,12 @@ pub async fn kick_user(
 ) -> Result<StatusCode, (StatusCode, String)> {
     let target = req.target_public_key.to_ascii_lowercase();
     require_can_moderate(&state, &user.public_key, &target, MODERATION_KICK).await?;
+
+    // There is no membership to end, and their own hub keeps showing them the
+    // channel: only a ban keeps a visitor out.
+    if crate::allied::members::is_visitor(&state, &target).await? {
+        return Err((StatusCode::CONFLICT, "member_of_allied_hub".to_string()));
+    }
 
     // A hub kick is a ban that lasts no time: the same cleanup, no ban row.
     // Coming back is a fresh join through the front door.

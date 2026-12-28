@@ -61,6 +61,7 @@ async fn shared_with(
     .await?;
     let hub_key = state.hub_identity.public_key_hex();
     let hub_name = crate::routes::hub::current_hub_name(state).await;
+    let banned = super::members::banned_from(state, peer).await?;
     let mut out = BTreeMap::new();
     for alliance_id in alliances {
         let mut channels = Vec::new();
@@ -80,7 +81,12 @@ async fn shared_with(
             .bind(&chain)
             .fetch_all(&state.db)
             .await?;
+            let mut barred = banned.hub.clone();
+            barred.extend(banned.channels.get(&c.id).into_iter().flatten().cloned());
+            barred.sort();
+            barred.dedup();
             channels.push(LinkedChannel {
+                barred,
                 info: SharedChannelResponse {
                     channel_id: c.id,
                     channel_name: c.name,
@@ -92,6 +98,7 @@ async fn shared_with(
                     look: c.look,
                     unreachable: false,
                     accessible: true,
+                    banned: false,
                     shown: true,
                 },
                 chain,
@@ -342,13 +349,25 @@ async fn serve(socket: WebSocket, state: Arc<AppState>, peer: String) {
                 if seen.elapsed() > DEAD_AFTER || tx.send(Message::Ping(Vec::new().into())).await.is_err() {
                     break;
                 }
+                // Nothing announces a ban that runs out.
+                if sent.as_ref().is_some_and(|(_, shared, _)| {
+                    shared.values().flatten().any(|c| !c.barred.is_empty())
+                }) {
+                    refresh.get_or_insert_with(|| Box::pin(tokio::time::sleep(SETTLE)));
+                }
                 continue;
             }
             m = rx.next() => {
                 match m {
                     Some(Ok(Message::Text(text))) => match serde_json::from_str::<GuestFrame>(&text) {
                         Ok(GuestFrame::Watching { channels }) => watching = channels.into_iter().collect(),
-                        Ok(frame) => super::members::receive(&state, &peer, frame).await,
+                        Ok(frame) => {
+                            // Which of them are banned goes out with the channels.
+                            if matches!(frame, GuestFrame::People { .. }) {
+                                refresh.get_or_insert_with(|| Box::pin(tokio::time::sleep(SETTLE)));
+                            }
+                            super::members::receive(&state, &peer, frame).await;
+                        }
                         Err(e) => tracing::warn!("unreadable frame from an allied hub: {e}"),
                     },
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,

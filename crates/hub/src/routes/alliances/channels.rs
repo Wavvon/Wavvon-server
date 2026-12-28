@@ -215,6 +215,7 @@ pub async fn list_shared_channels(
             look: r.look,
             unreachable: false,
             accessible: true,
+            banned: false,
             shown: true,
         })
         .collect();

@@ -218,10 +218,6 @@ pub struct RateLimiters {
     pub allied_write: Mutex<HashMap<String, (u32, Instant)>>,
     /// Web pushes per recipient identity (push.rs, 30/60 s).
     pub push: Mutex<HashMap<String, (u32, Instant)>>,
-    /// Per-caller limiter for `GET /alliances/{id}/people` (60 requests/60 s).
-    /// Keyed by the asking member on the hub that proxies, and by the asking hub
-    /// on the hub that answers -- the same route, one key space.
-    pub alliance_people: Mutex<HashMap<String, (u32, Instant)>>,
     /// Slash-command cooldowns: (app pubkey, command, invoker) -> when the
     /// invoker last ran it. Per user, so one person's use never blocks another.
     pub app_cooldowns: Mutex<HashMap<(String, String, String), Instant>>,
@@ -277,7 +273,6 @@ impl Default for RateLimiters {
             badge_offer: Mutex::new(HashMap::new()),
             allied_write: Mutex::new(HashMap::new()),
             push: Mutex::new(HashMap::new()),
-            alliance_people: Mutex::new(HashMap::new()),
             app_cooldowns: Mutex::new(HashMap::new()),
             program_badge_calls: Mutex::new(HashMap::new()),
         }

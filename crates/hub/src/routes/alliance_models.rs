@@ -95,6 +95,9 @@ pub struct SharedChannelResponse {
     /// Whether the caller may enter it: read it, or join it for a voice room.
     #[serde(default = "yes")]
     pub accessible: bool,
+    /// The owning hub has banned the caller, which is why it is not accessible.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub banned: bool,
     /// Whether the caller shows it in their channel list.
     #[serde(default = "yes")]
     pub shown: bool,

@@ -43,6 +43,9 @@ pub struct LinkedChannel {
     pub info: SharedChannelResponse,
     /// The channel and its ancestors, root first.
     pub chain: Vec<String>,
+    /// Members of the hub this is sent to whom the owner has banned.
+    #[serde(default)]
+    pub barred: Vec<String>,
     pub grants: Vec<Grant>,
 }
 
@@ -57,6 +60,9 @@ pub struct LinkedPerson {
     pub status: Option<String>,
     #[serde(default)]
     pub status_custom: Option<String>,
+    /// The color of their name on their own hub.
+    #[serde(default)]
+    pub name_color: Option<String>,
     /// Alliance id to the alliance roles they hold in it.
     pub alliances: BTreeMap<String, Vec<String>>,
 }
@@ -158,6 +164,18 @@ impl Remote {
             unreachable: !up,
             ..self.channel.info.clone()
         }
+    }
+
+    fn bars(&self, member: &str) -> bool {
+        self.channel.barred.iter().any(|b| b == member)
+    }
+
+    /// What `member`, holding `roles`, may do here: nothing once banned.
+    fn fold_for(&self, member: &str, roles: &[String]) -> UserPermissions {
+        if self.bars(member) {
+            return UserPermissions::none();
+        }
+        self.fold(roles)
     }
 
     /// The permissions `roles` give a visitor here, folded as the owner does.
@@ -374,7 +392,7 @@ pub async fn access(
     for remote in state.allied.remotes(channel_id).await {
         let roles =
             crate::routes::alliances::vouch_roles(&state.db, &remote.alliance_id, member).await?;
-        let permissions = remote.fold(&roles);
+        let permissions = remote.fold_for(member, &roles);
         if best
             .as_ref()
             .is_none_or(|b| permissions.effective.len() > b.permissions.effective.len())
@@ -405,8 +423,9 @@ pub async fn listed_for(
         .await
         .into_iter()
         .map(|(r, up)| {
-            let p = r.fold(&roles);
+            let p = r.fold_for(member, &roles);
             SharedChannelResponse {
+                banned: r.bars(member),
                 accessible: p.has(permissions::MESSAGES_READ) || p.has(permissions::VOICE_JOIN),
                 shown: shown.shown(&r.channel.info.channel_id),
                 ..r.listed(up)
@@ -437,7 +456,7 @@ pub async fn reach(state: &AppState, member: &str) -> Reach {
                 .unwrap_or_default();
             roles.insert(r.alliance_id.clone(), held);
         }
-        let may = r.fold(&roles[&r.alliance_id]);
+        let may = r.fold_for(member, &roles[&r.alliance_id]);
         if may.has(permissions::MESSAGES_READ) {
             out.readable.insert(r.channel.info.channel_id.clone());
         }

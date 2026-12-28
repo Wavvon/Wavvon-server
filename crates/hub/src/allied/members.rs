@@ -36,6 +36,10 @@ pub struct ChannelMember {
     pub status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_custom: Option<String>,
+    /// The color of their name: their alliance role's in a shared channel,
+    /// else the one their own hub shows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_color: Option<String>,
     /// The role they are listed under: an alliance role in a shared channel,
     /// the hub's own separately displayed role in any other.
     pub group_role: Option<String>,
@@ -64,6 +68,8 @@ type LocalRow = (
     Option<String>,
     Option<String>,
     Option<i64>,
+    Option<String>,
+    Option<String>,
 );
 
 /// GET /channels/{channel_id}/members — by name, a page at a time.
@@ -129,8 +135,8 @@ async fn everyone(state: &AppState, channel_id: &str) -> Result<Vec<ChannelMembe
     let alliances = alliances_of(&state.db, channel_id).await?;
 
     // Alliance roles, first by age: the order the alliance page lists them in.
-    let roles: Vec<(String, String)> = sqlx::query_as(
-        "SELECT id, name FROM alliance_roles WHERE alliance_id = ANY($1) AND NOT deleted
+    let roles: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, name, colour FROM alliance_roles WHERE alliance_id = ANY($1) AND NOT deleted
          ORDER BY name, id",
     )
     .bind(&alliances)
@@ -140,8 +146,16 @@ async fn everyone(state: &AppState, channel_id: &str) -> Result<Vec<ChannelMembe
     let rank = |held: &HashSet<&str>| {
         roles
             .iter()
-            .position(|(id, _)| held.contains(id.as_str()))
+            .position(|(id, ..)| held.contains(id.as_str()))
             .map(|i| (roles[i].1.clone(), (roles.len() - i) as i64))
+    };
+    let mode = crate::routes::users::name_color_mode(&state.db).await;
+    let color = |held: &HashSet<&str>, own: Option<String>| {
+        let role = roles
+            .iter()
+            .filter(|(id, ..)| held.contains(id.as_str()))
+            .find_map(|(_, _, colour)| colour.as_deref());
+        crate::routes::users::resolve_name_color(&mode, role, own.as_deref())
     };
     let holders: Vec<(String, String)> = sqlx::query_as(
         "SELECT user_public_key, role_id FROM alliance_role_holders WHERE role_id = ANY($1)",
@@ -158,7 +172,11 @@ async fn everyone(state: &AppState, channel_id: &str) -> Result<Vec<ChannelMembe
     let readers = permissions::readers_of(&state.db, channel_id).await?;
     let locals: Vec<LocalRow> = sqlx::query_as(
         "SELECT u.public_key, u.display_name, u.avatar, u.presence_status, u.presence_custom,
-                r.name, r.priority
+                r.name, r.priority, u.name_color,
+                (SELECT c.color FROM roles c
+                 JOIN member_roles mr ON mr.role_id = c.id
+                 WHERE mr.user_public_key = u.public_key AND c.color IS NOT NULL
+                 ORDER BY c.priority DESC LIMIT 1)
          FROM users u
          LEFT JOIN LATERAL (
              SELECT r.name, r.priority FROM roles r
@@ -176,17 +194,37 @@ async fn everyone(state: &AppState, channel_id: &str) -> Result<Vec<ChannelMembe
     let mut out: Vec<ChannelMember> = locals
         .into_iter()
         .map(
-            |(public_key, display_name, avatar, status, custom, role, priority)| {
+            |(
+                public_key,
+                display_name,
+                avatar,
+                status,
+                custom,
+                role,
+                priority,
+                own_color,
+                role_color,
+            )| {
                 let is_online = crate::routes::users::reported_online(
                     online.contains_key(&public_key),
                     status.as_deref(),
                 );
+                let here = held.get(public_key.as_str());
+                let at_home = crate::routes::users::resolve_name_color(
+                    &mode,
+                    role_color.as_deref(),
+                    own_color.as_deref(),
+                );
                 let (group_role, group_role_priority) = if alliances.is_empty() {
                     (role, priority)
                 } else {
-                    held.get(public_key.as_str()).and_then(rank).unzip()
+                    here.and_then(rank).unzip()
                 };
                 ChannelMember {
+                    name_color: match here {
+                        Some(roles) => color(roles, at_home),
+                        None => at_home,
+                    },
                     online: is_online,
                     status: status.filter(|_| is_online),
                     status_custom: custom.filter(|_| is_online),
@@ -232,6 +270,7 @@ async fn everyone(state: &AppState, channel_id: &str) -> Result<Vec<ChannelMembe
         let roles: HashSet<&str> = p.alliances.values().flatten().map(String::as_str).collect();
         let (group_role, group_role_priority) = rank(&roles).unzip();
         out.push(ChannelMember {
+            name_color: color(&roles, p.name_color),
             avatar: avatars.remove(&p.public_key).flatten(),
             public_key: p.public_key,
             display_name: p.display_name,
@@ -246,6 +285,71 @@ async fn everyone(state: &AppState, channel_id: &str) -> Result<Vec<ChannelMembe
         });
     }
     Ok(out)
+}
+
+/// The members of one allied hub this one has banned: from everything, and by
+/// channel.
+#[derive(Default)]
+pub(super) struct Banned {
+    pub hub: Vec<String>,
+    pub channels: HashMap<String, Vec<String>>,
+}
+
+pub(super) async fn banned_from(state: &AppState, peer: &str) -> anyhow::Result<Banned> {
+    let keys: Vec<String> = match state.allied.guests.read().await.get(peer) {
+        Some(people) => people.keys().cloned().collect(),
+        None => return Ok(Banned::default()),
+    };
+    let mut out = Banned {
+        hub: sqlx::query_scalar(
+            "SELECT target_public_key FROM bans
+             WHERE target_public_key = ANY($1) AND (expires_at IS NULL OR expires_at > $2)",
+        )
+        .bind(&keys)
+        .bind(crate::auth::handlers::unix_timestamp())
+        .fetch_all(&state.db)
+        .await?,
+        ..Banned::default()
+    };
+    for key in crate::routes::moderation::federally_banned(state).await? {
+        if keys.contains(&key) {
+            out.hub.push(key);
+        }
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT channel_id, target_public_key FROM channel_bans WHERE target_public_key = ANY($1)",
+    )
+    .bind(&keys)
+    .fetch_all(&state.db)
+    .await?;
+    for (channel_id, key) in rows {
+        out.channels.entry(channel_id).or_default().push(key);
+    }
+    Ok(out)
+}
+
+/// Whether `public_key` is known here only as an allied hub's member. There is
+/// no membership to end: their name and picture are what their hub says.
+pub async fn is_visitor(state: &AppState, public_key: &str) -> Result<bool, ApiErr> {
+    let known = state
+        .allied
+        .guests
+        .read()
+        .await
+        .values()
+        .any(|people| people.contains_key(public_key));
+    if !known {
+        return Ok(false);
+    }
+    let seated: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users
+                       WHERE public_key = $1 AND (is_member OR approval_status <> 'left'))",
+    )
+    .bind(public_key)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err)?;
+    Ok(!seated)
 }
 
 /// Members of allied hubs who may read `channel_id`, with their hub.
@@ -266,9 +370,10 @@ async fn visitors_of(
         .collect();
     let banned: HashSet<String> = sqlx::query_scalar(
         "SELECT target_public_key FROM channel_bans WHERE channel_id = $1
-         UNION SELECT target_public_key FROM bans",
+         UNION SELECT target_public_key FROM bans WHERE expires_at IS NULL OR expires_at > $2",
     )
     .bind(channel_id)
+    .bind(crate::auth::handlers::unix_timestamp())
     .fetch_all(&state.db)
     .await
     .map_err(db_err)?
@@ -482,6 +587,9 @@ async fn take_people(
                     .collect::<String>()
             })
             .filter(|n| !n.trim().is_empty());
+        p.name_color = p
+            .name_color
+            .filter(|c| crate::routes::role_models::is_valid_color(c));
         // Names what a visitor writes. A member of this hub is described by
         // this hub, whatever another one says of them.
         sqlx::query(
@@ -633,6 +741,7 @@ pub fn spawn_watch(state: Arc<AppState>) {
                     | ChatEvent::MemberUpdated { .. }
                     | ChatEvent::MemberStatus { .. }
                     | ChatEvent::RolesUpdated
+                    | ChatEvent::HubUpdated
                     | ChatEvent::ChannelsUpdated,
                     _,
                 ))
