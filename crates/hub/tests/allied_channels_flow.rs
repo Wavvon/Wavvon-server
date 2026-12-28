@@ -800,7 +800,7 @@ async fn an_ally_reaches_only_what_is_shared_and_only_for_visitors() {
 }
 
 #[tokio::test]
-async fn a_file_and_a_sticker_free_path_go_through_the_readers_own_hub() {
+async fn a_file_goes_through_the_readers_own_hub_both_ways() {
     let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
     let (alliance, ch) = ally(&a, &[&b], "text").await;
     let (bea, _) = join(&b.url, "Bea").await;
