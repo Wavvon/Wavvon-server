@@ -1792,6 +1792,10 @@
     "template": "question is required"
   },
   {
+    "code": "rate_limit_exceeded",
+    "template": "Rate limit exceeded"
+  },
+  {
     "code": "rate_limited",
     "template": "rate_limited"
   },
