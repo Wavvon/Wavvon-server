@@ -860,6 +860,15 @@ async fn a_member_of_both_hubs_is_not_spoken_for() {
         (s, e),
         (StatusCode::FORBIDDEN, json!("member_of_owning_hub"))
     );
+    // And their client is told before they try.
+    let mine = format!("/channels/{ch}/my-permissions");
+    let (_, there) = call(&b.url, &abroad, "GET", &mine, Value::Null).await;
+    assert_eq!(there["member_of_owner"], true);
+    let may = there["permissions"].as_array().unwrap();
+    assert!(may.contains(&json!("messages.read")));
+    assert!(!may.contains(&json!("messages.send")));
+    let (_, here) = call(&a.url, &at_home, "GET", &mine, Value::Null).await;
+    assert!(here["member_of_owner"].is_null());
     let (s, m) = call(
         &a.url,
         &at_home,
