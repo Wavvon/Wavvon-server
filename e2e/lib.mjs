@@ -10,7 +10,7 @@
 // in the picture.
 
 import { spawn, execSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -126,6 +126,11 @@ export function teardown() {
   try { execSync("taskkill //IM wavvon-hub.exe //F", { stdio: "ignore" }); } catch {}
   try { execSync("taskkill //IM wavvon-farm.exe //F", { stdio: "ignore" }); } catch {}
   for (const d of tempDirs) {
+    // A hub that is killed leaves its bundled PostgreSQL running.
+    try {
+      const pid = Number(readFileSync(join(d, "pgdata", "postmaster.pid"), "utf8").split("\n")[0]);
+      if (pid) execSync(`taskkill /PID ${pid} /T /F`, { stdio: "ignore" });
+    } catch { /* it had none */ }
     try { rmSync(d, { recursive: true, force: true }); } catch {}
   }
 }
