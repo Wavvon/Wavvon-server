@@ -214,3 +214,30 @@ async fn a_webhook_post_sent_again_is_stored_once() {
     let messages = get(&server, &owner, &format!("/channels/{general}/messages")).await;
     assert_eq!(count(&messages), 1);
 }
+
+/// Each send once took a second connection while holding its first: more sends
+/// at once than the pool has connections left all of them waiting for it.
+#[tokio::test]
+async fn more_messages_at_once_than_connections_are_all_stored() {
+    let server = common::setup().await;
+    let owner = common::authenticate(&server, &Identity::generate()).await;
+    let other = common::authenticate(&server, &Identity::generate()).await;
+    let general = channel(&server, &owner, json!({ "name": "general" })).await;
+    let path = format!("/channels/{general}/messages");
+
+    let sends = (0..12).map(|n| {
+        let token = if n % 2 == 0 { &owner } else { &other };
+        let (server, path) = (&server, &path);
+        async move { post(server, token, path, &json!({ "content": format!("m{n}") })).await }
+    });
+    let sent = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        futures_util::future::join_all(sends),
+    )
+    .await
+    .expect("the sends wait for each other");
+    for (status, body) in &sent {
+        assert_eq!(*status, StatusCode::CREATED, "{body}");
+    }
+    assert_eq!(count(&get(&server, &owner, &path).await), 12);
+}

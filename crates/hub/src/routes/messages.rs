@@ -338,7 +338,6 @@ async fn store_message(
     .execute(&mut *tx)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    crate::routes::badge_defs::count_message(&state.db, &user.public_key, now).await;
     crate::attachments::link(
         &mut tx,
         crate::attachments::Owner::Message,
@@ -346,6 +345,11 @@ async fn store_message(
         &req.attachment_ids,
     )
     .await?;
+    // On the transaction's own connection: with a second one from the pool, as
+    // many sends as the pool holds would each wait for the others forever.
+    crate::routes::badge_defs::count_message(&mut *tx, &user.public_key, now)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     tx.commit()
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
