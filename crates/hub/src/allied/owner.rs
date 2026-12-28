@@ -311,12 +311,12 @@ async fn serve(socket: WebSocket, state: Arc<AppState>, peer: String) {
                 Ok((channel_id, msg)) => match msg {
                     WsServerMessage::VoiceParticipantJoined { .. }
                     | WsServerMessage::VoiceParticipantLeft { .. }
+                    | WsServerMessage::VoiceParticipantSelfState { .. }
                         if rooms.contains(&channel_id) =>
                     {
                         vec![room(&state, &channel_id).await]
                     }
                     WsServerMessage::VoiceParticipantSpeaking { .. }
-                    | WsServerMessage::VoiceParticipantSelfState { .. }
                         if rooms.contains(&channel_id) && watching.contains(&channel_id) =>
                     {
                         let Ok(event) = serde_json::to_value(&msg) else { continue };

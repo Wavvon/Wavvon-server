@@ -724,7 +724,7 @@ pub async fn add_role_holder(
             "That person is not a member of this hub".to_string(),
         ));
     }
-    sqlx::query(
+    let added = sqlx::query(
         "INSERT INTO alliance_role_holders (role_id, user_public_key, assigned_by, assigned_at)
          VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
     )
@@ -735,6 +735,10 @@ pub async fn add_role_holder(
     .execute(&state.db)
     .await
     .map_err(db_err)?;
+    if added.rows_affected() > 0 {
+        // Channels open to the role open for them now, not at the next login.
+        crate::allied::guest::channels_changed(&state);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -754,12 +758,17 @@ pub async fn remove_role_holder(
         .require(ROLES_MANAGE)?;
     live_role(&state.db, &alliance_id, &role_id).await?;
 
-    sqlx::query("DELETE FROM alliance_role_holders WHERE role_id = $1 AND user_public_key = $2")
-        .bind(&role_id)
-        .bind(&pubkey)
-        .execute(&state.db)
-        .await
-        .map_err(db_err)?;
+    let removed = sqlx::query(
+        "DELETE FROM alliance_role_holders WHERE role_id = $1 AND user_public_key = $2",
+    )
+    .bind(&role_id)
+    .bind(&pubkey)
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?;
+    if removed.rows_affected() > 0 {
+        crate::allied::guest::channels_changed(&state);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

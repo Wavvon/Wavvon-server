@@ -315,7 +315,9 @@ pub async fn unread_counts(
 ) -> Result<std::collections::HashMap<String, i64>, sqlx::Error> {
     let rows: Vec<(String, i64)> = sqlx::query_as(
         "SELECT n.channel_id, COUNT(*)
-         FROM notifications n
+         FROM (SELECT recipient, channel_id, created_at FROM notifications
+               UNION ALL
+               SELECT recipient, channel_id, created_at FROM allied_notifications) n
          LEFT JOIN channel_last_read r
            ON r.user_pubkey = n.recipient AND r.channel_id = n.channel_id
          WHERE n.recipient = $1 AND n.created_at > COALESCE(r.last_read_at, 0)

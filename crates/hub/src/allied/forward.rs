@@ -119,16 +119,18 @@ async fn forward(state: &Arc<AppState>, channel: &str, req: Request) -> Result<R
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
         .map_or(parts.method == Method::GET, |n| n <= KEPT_BODY);
-    // "Mark unread from here" carries a body, and only the owner can place it.
-    let marks_all = last == "read"
-        && parts
-            .headers
-            .get(header::CONTENT_LENGTH)
-            .is_none_or(|l| matches!(l.as_bytes(), b"0" | b"2"));
+    let marks = last == "read" && path.starts_with("/channels/");
+    // The message "mark unread from here" names, if it is that.
+    let mut from = None;
     let resp = if small {
         let bytes = axum::body::to_bytes(body, KEPT_BODY)
             .await
             .map_err(|_| (StatusCode::BAD_REQUEST, "Unreadable body".to_string()))?;
+        if marks {
+            from = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| v["message_id"].as_str().map(str::to_string));
+        }
         call(
             state,
             &access,
@@ -163,8 +165,18 @@ async fn forward(state: &Arc<AppState>, channel: &str, req: Request) -> Result<R
         }
         resp
     };
-    if marks_all && resp.status().is_success() && path.starts_with("/channels/") {
-        // This hub's inbox reads the same marker.
+    let marker = match from {
+        _ if !(marks && resp.status().is_success()) => None,
+        None => Some(crate::auth::handlers::unix_timestamp_ms()),
+        Some(id) => {
+            let path = format!("/channels/{channel}/messages/{id}");
+            read(state, &access, &user.public_key, &path)
+                .await
+                .and_then(|m| Some(m["created_at"].as_i64()? - 1))
+        }
+    };
+    if let Some(marker) = marker {
+        // This hub's inbox and mention counts read the same marker.
         let _ = sqlx::query(
             "INSERT INTO channel_last_read (user_pubkey, channel_id, last_read_at)
              VALUES ($1, $2, $3)
@@ -172,7 +184,7 @@ async fn forward(state: &Arc<AppState>, channel: &str, req: Request) -> Result<R
         )
         .bind(&user.public_key)
         .bind(channel)
-        .bind(crate::auth::handlers::unix_timestamp_ms())
+        .bind(marker)
         .execute(&state.db)
         .await;
     }

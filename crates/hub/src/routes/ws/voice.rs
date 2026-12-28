@@ -104,6 +104,13 @@ pub async fn get_voice_participants(
         .cloned()
         .unwrap_or_default();
 
+    let cameras = state
+        .video_channels
+        .read()
+        .await
+        .get(channel_id)
+        .cloned()
+        .unwrap_or_default();
     let records = state.voice_device_records.read().await.clone();
     let chains = state.voice_device_chains.read().await.clone();
     let mut result = Vec::new();
@@ -127,6 +134,7 @@ pub async fn get_voice_participants(
             visiting_from,
             muted,
             deafened,
+            camera: cameras.contains(pk),
             device_record: records.get(pk).cloned(),
             device_chain: chains.get(pk).cloned(),
         });

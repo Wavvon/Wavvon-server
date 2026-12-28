@@ -65,6 +65,7 @@ pub async fn voice_channel_participants(
     }
 
     let self_state = state.voice_self_state.read().await.clone();
+    let cameras = state.video_channels.read().await.clone();
     let records = state.voice_device_records.read().await.clone();
     let chains = state.voice_device_chains.read().await.clone();
     let mut out: HashMap<String, Vec<VoiceParticipantInfo>> = HashMap::new();
@@ -80,6 +81,7 @@ pub async fn voice_channel_participants(
                     visiting_from: info.and_then(|i| i.visiting_from.clone()),
                     muted: self_state.get(pk).is_some_and(|s| s.0),
                     deafened: self_state.get(pk).is_some_and(|s| s.1),
+                    camera: cameras.get(channel_id).is_some_and(|on| on.contains(pk)),
                     device_record: records.get(pk).cloned(),
                     device_chain: chains.get(pk).cloned(),
                 }
@@ -103,6 +105,7 @@ pub async fn voice_channel_participants(
                 visiting_from: p.visiting_from,
                 muted: p.muted,
                 deafened: p.deafened,
+                camera: p.camera,
                 device_record: None,
                 device_chain: None,
             })
@@ -121,6 +124,8 @@ pub struct VoiceParticipantInfo {
     pub visiting_from: Option<String>,
     pub muted: bool,
     pub deafened: bool,
+    /// Whether their camera is on, for whoever looks from outside the room.
+    pub camera: bool,
     /// The device record the participant joined with, when it joined with one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_record: Option<wavvon_identity::DeviceKeyRecord>,
@@ -1184,7 +1189,7 @@ pub async fn get_unread_counts(
     }
 
     if user.visitor.is_none() {
-        result.extend(crate::allied::unread(&state, &user.public_key).await);
+        result.extend(crate::allied::unread(&state, &user.public_key, &mentions).await);
     }
     Ok(Json(result))
 }

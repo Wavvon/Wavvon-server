@@ -868,6 +868,7 @@ pub enum WsServerMessage {
         public_key: String,
         muted: bool,
         deafened: bool,
+        camera: bool,
     },
     /// Echo of a client `ping`. Carries the nonce back untouched — the hub
     /// still does no timing of its own.
@@ -1352,6 +1353,9 @@ pub struct VoiceParticipantInfo {
     pub muted: bool,
     #[serde(default)]
     pub deafened: bool,
+    /// Whether their camera is on, for whoever looks from outside the room.
+    #[serde(default)]
+    pub camera: bool,
     /// The device record this participant joined with: what a peer wraps the
     /// voice key to. Absent for a keyless join.
     #[serde(default, skip_serializing_if = "Option::is_none")]

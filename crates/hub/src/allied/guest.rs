@@ -42,7 +42,6 @@ const PUBLISHABLE: &[&str] = &[
     "message_unpinned",
     "soundboard_played",
     "voice_participant_speaking",
-    "voice_participant_self_state",
     "channel_members_changed",
 ];
 
@@ -102,7 +101,7 @@ pub fn spawn(state: Arc<AppState>) {
     });
 }
 
-fn channels_changed(state: &AppState) {
+pub(crate) fn channels_changed(state: &AppState) {
     broadcast(
         state,
         ChatEvent::ChannelsUpdated,
@@ -504,6 +503,23 @@ async fn change_room(state: &AppState, key: &str, channel_id: String, room: Room
             });
         }
     }
+    // Drawn only where the room is open, like who speaks.
+    let mut states = Vec::new();
+    for p in &room.participants {
+        let was = before
+            .participants
+            .iter()
+            .find(|o| o.public_key == p.public_key);
+        if was.is_some_and(|o| (o.muted, o.deafened, o.camera) != (p.muted, p.deafened, p.camera)) {
+            states.push(WsServerMessage::VoiceParticipantSelfState {
+                channel_id: channel_id.clone(),
+                public_key: p.public_key.clone(),
+                muted: p.muted,
+                deafened: p.deafened,
+                camera: p.camera,
+            });
+        }
+    }
     for s in before.streams.iter().filter(|s| !room.streams.contains(s)) {
         news.push(WsServerMessage::ScreenShareStopped {
             channel_id: channel_id.clone(),
@@ -514,11 +530,13 @@ async fn change_room(state: &AppState, key: &str, channel_id: String, room: Room
     for s in room.streams.iter().filter(|s| !before.streams.contains(s)) {
         news.push(s.started());
     }
-    for msg in news {
+    let news = news.into_iter().map(|m| (AlliedKind::Room, m));
+    let states = states.into_iter().map(|m| (AlliedKind::Speaking, m));
+    for (kind, msg) in news.chain(states) {
         let event = ChatEvent::Allied {
             channel_id: channel_id.clone(),
             actor: None,
-            kind: AlliedKind::Room,
+            kind,
         };
         broadcast(state, event, &msg);
     }

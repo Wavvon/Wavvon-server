@@ -503,6 +503,7 @@ pub(in crate::routes::ws) async fn handle_voice_join(
                     visiting_from,
                     muted: false,
                     deafened: false,
+                    camera: false,
                     device_record: device_record.clone(),
                     device_chain: device_chain.clone(),
                 },
@@ -734,20 +735,40 @@ pub(in crate::routes::ws) async fn handle_voice_self_state(
         .write()
         .await
         .insert(cs.public_key.clone(), (muted, deafened));
+    announce_self_state(state, channel_id, &cs.public_key).await;
+    DispatchResult::Continue
+}
+
+/// Microphone, sound and camera of one participant, to whoever has the room
+/// open.
+async fn announce_self_state(state: &AppState, channel_id: String, public_key: &str) {
     // Same gate as speaking: an invisible participant is not announced.
-    if crate::routes::users::is_invisible(&state.db, &cs.public_key).await {
-        return DispatchResult::Continue;
+    if crate::routes::users::is_invisible(&state.db, public_key).await {
+        return;
     }
+    let (muted, deafened) = state
+        .voice_self_state
+        .read()
+        .await
+        .get(public_key)
+        .copied()
+        .unwrap_or_default();
+    let camera = state
+        .video_channels
+        .read()
+        .await
+        .get(&channel_id)
+        .is_some_and(|on| on.contains(public_key));
     let _ = state.voice_event_tx.send((
         channel_id.clone(),
         WsServerMessage::VoiceParticipantSelfState {
             channel_id,
-            public_key: cs.public_key.clone(),
+            public_key: public_key.to_string(),
             muted,
             deafened,
+            camera,
         },
     ));
-    DispatchResult::Continue
 }
 
 pub(in crate::routes::ws) async fn handle_voice_whisper_start(
@@ -1351,6 +1372,7 @@ pub(in crate::routes::ws) async fn handle_video_enable(
         .or_default()
         .insert(cs.public_key.clone());
 
+    announce_self_state(state, channel_id.clone(), &cs.public_key).await;
     let reply = WsServerMessage::VideoParticipantEnabled {
         channel_id: channel_id.clone(),
         pubkey: cs.public_key.clone(),
@@ -1382,6 +1404,7 @@ pub(in crate::routes::ws) async fn handle_video_disable(
         }
     }
 
+    announce_self_state(state, channel_id.clone(), &cs.public_key).await;
     let reply = WsServerMessage::VideoParticipantDisabled {
         channel_id: channel_id.clone(),
         pubkey: cs.public_key.clone(),

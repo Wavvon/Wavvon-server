@@ -553,8 +553,13 @@ pub(crate) async fn ask_all(state: &AppState, member: &str, path: &str) -> Vec<V
         .collect()
 }
 
-/// Unread counts of the allies' channels `member` may read.
-pub async fn unread(state: &AppState, member: &str) -> Vec<crate::routes::channels::UnreadCount> {
+/// Unread counts of the allies' channels `member` may read. The messages are
+/// counted by their owner; who was mentioned is kept here, in `mentions`.
+pub async fn unread(
+    state: &AppState,
+    member: &str,
+    mentions: &HashMap<String, i64>,
+) -> Vec<crate::routes::channels::UnreadCount> {
     let answers = ask_all(state, member, "/channels/unread").await;
     let mut seen = std::collections::HashSet::new();
     answers
@@ -562,5 +567,9 @@ pub async fn unread(state: &AppState, member: &str) -> Vec<crate::routes::channe
         .filter_map(|v| serde_json::from_value::<Vec<crate::routes::channels::UnreadCount>>(v).ok())
         .flatten()
         .filter(|c| seen.insert(c.channel_id.clone()))
+        .map(|mut c| {
+            c.mention_count = mentions.get(&c.channel_id).copied().unwrap_or(0);
+            c
+        })
         .collect()
 }

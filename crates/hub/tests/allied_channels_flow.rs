@@ -494,9 +494,13 @@ async fn an_alliance_role_opens_a_channel_only_to_its_holders() {
         .clone();
     assert_eq!(bea_row["group_role"], "Officers");
 
-    // Taken away, it stops at once, on the socket that is already open.
+    // Taken away, it stops at once, on the socket that is already open, and
+    // the client is told to look at its channels again.
     let (s, _) = call(&b.url, &b.owner, "DELETE", &holder, Value::Null).await;
     assert!(s.is_success());
+    wait_for(&mut on_bea, "channels_updated", |_| true).await;
+    let path = format!("/alliances/{alliance}/channels");
+    assert_eq!(get(&b.url, &bea, &path).await.1[0]["accessible"], false);
     eventually("the socket to be cut off", || async {
         get(&b.url, &bea, &messages).await.0 == 403
     })
@@ -671,6 +675,10 @@ async fn unread_and_mentions_reach_a_visitor_through_their_own_hub() {
     let (s, unread) = get(&b.url, &bea, "/channels/unread").await;
     assert_eq!(s, 200);
     assert_eq!(count(&unread).map(|c| c.0), Some(2), "{unread}");
+    eventually("the red number, counted by her own hub", || async {
+        count(&get(&b.url, &bea, "/channels/unread").await.1) == Some((2, 1))
+    })
+    .await;
     eventually("the mention in the inbox of her own hub", || async {
         let (_, n) = get(&b.url, &bea, "/notifications").await;
         n[0]["excerpt"] == "due per @Bea" && n[0]["read"] == false
@@ -689,6 +697,13 @@ async fn unread_and_mentions_reach_a_visitor_through_their_own_hub() {
     assert_eq!(count(&unread), Some((0, 0)));
     let (_, n) = get(&b.url, &bea, "/notifications").await;
     assert_eq!(n[0]["read"], true);
+
+    // Unread again from the message that mentions her.
+    let from = json!({ "message_id": n[0]["message_id"] });
+    let read = format!("/channels/{ch}/read");
+    assert_eq!(call(&b.url, &bea, "POST", &read, from).await.0, 200);
+    let (_, unread) = get(&b.url, &bea, "/channels/unread").await;
+    assert_eq!(count(&unread), Some((1, 1)));
 }
 
 #[tokio::test]
@@ -929,6 +944,19 @@ async fn a_voice_room_shows_who_is_in_it_and_a_visitor_shares_screen_and_camera(
     tokio::time::sleep(Duration::from_millis(300)).await;
     say(&mut in_room, speak(false)).await;
     wait_for(&mut on_c, "voice_participant_speaking", |_| true).await;
+
+    // Who has a camera on shows from outside, and to who looks later.
+    let camera = |on: bool| json!({ "type": if on { "video_enable" } else { "video_disable" }, "channel_id": room });
+    for on in [true, false] {
+        say(&mut in_room, camera(on)).await;
+        let e = wait_for(&mut on_c, "voice_participant_self_state", |_| true).await;
+        assert_eq!(
+            (e["public_key"].as_str(), &e["camera"]),
+            (Some(&*bea_key), &json!(on))
+        );
+        let (_, rooms) = get(&c.url, &carl, "/voice/participants").await;
+        assert_eq!(rooms[&room][0]["camera"], on);
+    }
 
     // Sharing and the camera are the channel's to grant, and granted from the
     // start like a member's.
