@@ -662,9 +662,12 @@ async fn member_profile(
         })
         .collect();
 
-    let crest = crate::routes::crest::worn_crests(state, std::slice::from_ref(&pubkey))
+    let mut crest = crate::routes::crest::worn_crests(state, std::slice::from_ref(&pubkey))
         .await
         .remove(&pubkey);
+    if crest.is_none() {
+        crest = crate::allied::members::visitor_crest(state, &pubkey).await;
+    }
     Ok(UserProfileResponse {
         public_key: pubkey,
         display_name,

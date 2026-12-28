@@ -63,6 +63,9 @@ pub struct LinkedPerson {
     /// The color of their name on their own hub.
     #[serde(default)]
     pub name_color: Option<String>,
+    /// The crest they wear on their own hub.
+    #[serde(default)]
+    pub crest: Option<crate::routes::crest::WornCrest>,
     /// Alliance id to the alliance roles they hold in it.
     pub alliances: BTreeMap<String, Vec<String>>,
 }

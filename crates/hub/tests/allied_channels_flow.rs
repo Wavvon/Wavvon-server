@@ -432,6 +432,99 @@ async fn the_member_list_is_everyone_who_may_read_on_every_hub() {
 }
 
 #[tokio::test]
+async fn a_visitors_crest_shows_on_every_hub_with_its_image() {
+    use base64::Engine;
+    let (a, b, c) = tokio::join!(hub("alfa"), hub("bravo"), hub("charlie"));
+    let (_, ch) = ally(&a, &[&b, &c], "text").await;
+    let (bea, bea_key) = join(&b.url, "Bea").await;
+    sqlx::query("INSERT INTO hub_settings (key, value) VALUES ('hub_url', $1)")
+        .bind(&b.url)
+        .execute(&b.state.db)
+        .await
+        .unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(144, 72, image::Rgba([200, 60, 20, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    let level = json!({ "level": 0, "kind": "image", "alt": "Bravo",
+        "image": format!("data:image/png;base64,{png}") });
+    let (s, _) = call(
+        &b.url,
+        &b.owner,
+        "PUT",
+        "/admin/crest",
+        json!({ "enabled": true, "levels": [level] }),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (s, body) = call(
+        &b.url,
+        &bea,
+        "PATCH",
+        "/me",
+        json!({ "crest_hub_url": b.url }),
+    )
+    .await;
+    assert_eq!(s, 200, "{body}");
+
+    // The hub that owns the channel and the other ally both show it, and each
+    // serves the image itself.
+    for h in [&a, &c] {
+        let crest = || async {
+            let (_, list) = get(&h.url, &h.owner, &format!("/channels/{ch}/members")).await;
+            let bea = list
+                .as_array()?
+                .iter()
+                .find(|m| m["public_key"] == bea_key)?;
+            bea.get("crest").cloned()
+        };
+        eventually("Bea's crest to show", || async { crest().await.is_some() }).await;
+        let path = crest().await.unwrap()["image_url"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let img = reqwest::get(format!("{}{path}", h.url)).await.unwrap();
+        assert_eq!(img.status(), 200, "{path}");
+        assert_eq!(img.headers()["content-type"], "image/webp");
+        let (_, card) = get(
+            &h.url,
+            &h.owner,
+            &format!("/users/{bea_key}/profile?channel_id={ch}"),
+        )
+        .await;
+        assert_eq!(card["crest"]["alt"], "Bravo", "{card}");
+    }
+    // A hub nobody is allied with is not asked for an image.
+    let stray = format!(
+        "{}/crests/image/{}?from={}",
+        a.url,
+        "0".repeat(64),
+        "1".repeat(64)
+    );
+    assert_eq!(reqwest::get(stray).await.unwrap().status(), 404);
+
+    // The owner hub's own rule still decides what shows on it.
+    let (s, _) = call(
+        &a.url,
+        &a.owner,
+        "PUT",
+        "/admin/crest/policy",
+        json!({ "policy": "none", "blocklist": [] }),
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (_, list) = get(&a.url, &a.owner, &format!("/channels/{ch}/members")).await;
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m.get("crest").is_none()),
+        "{list}"
+    );
+}
+
+#[tokio::test]
 async fn an_alliance_role_opens_a_channel_only_to_its_holders() {
     let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
     let (alliance, ch) = ally(&a, &[&b], "text").await;

@@ -301,7 +301,8 @@ async fn run(state: &Arc<AppState>, key: &str, url: &str) -> anyhow::Result<()> 
                 let mut size = 0;
                 let mut reset = first;
                 for p in now.values().filter(|p| sent.get(&p.public_key) != Some(*p)) {
-                    size += 256 + p.avatar.as_ref().map_or(0, String::len);
+                    size += 256 + p.avatar.as_ref().map_or(0, String::len)
+                        + p.crest.as_ref().map_or(0, |_| 512);
                     batch.push(p.clone());
                     if size > PEOPLE_FRAME {
                         send(&mut tx, &GuestFrame::People { reset, people: std::mem::take(&mut batch) }).await?;
@@ -667,6 +668,8 @@ pub(crate) async fn readers(
     let connected: HashSet<String> = state.online_users.read().await.keys().cloned().collect();
 
     let mode = crate::routes::users::name_color_mode(&state.db).await;
+    let keys: Vec<String> = members.iter().map(|m| m.0.clone()).collect();
+    let mut crests = crate::routes::crest::worn_crests(state, &keys).await;
     // Most members hold no alliance role, so the same answer serves them all.
     let mut answers: HashMap<(String, Vec<String>), bool> = HashMap::new();
     let mut out = HashMap::new();
@@ -699,6 +702,7 @@ pub(crate) async fn readers(
         out.insert(
             public_key.clone(),
             LinkedPerson {
+                crest: crests.remove(&public_key),
                 public_key,
                 display_name,
                 avatar,

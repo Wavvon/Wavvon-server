@@ -40,6 +40,9 @@ pub struct ChannelMember {
     /// else the one their own hub shows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name_color: Option<String>,
+    /// The crest they wear on the hub they are a member of (hub-crest.md).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crest: Option<crate::routes::crest::WornCrest>,
     /// The role they are listed under: an alliance role in a shared channel,
     /// the hub's own separately displayed role in any other.
     pub group_role: Option<String>,
@@ -190,6 +193,7 @@ async fn everyone(state: &AppState, channel_id: &str) -> Result<Vec<ChannelMembe
     .fetch_all(&state.db)
     .await
     .map_err(db_err)?;
+    let mut crests = crate::routes::crest::worn_crests(state, &readers).await;
     let online = state.online_users.read().await;
     let mut out: Vec<ChannelMember> = locals
         .into_iter()
@@ -228,6 +232,7 @@ async fn everyone(state: &AppState, channel_id: &str) -> Result<Vec<ChannelMembe
                     online: is_online,
                     status: status.filter(|_| is_online),
                     status_custom: custom.filter(|_| is_online),
+                    crest: crests.remove(&public_key),
                     public_key,
                     display_name,
                     avatar,
@@ -263,6 +268,7 @@ async fn everyone(state: &AppState, channel_id: &str) -> Result<Vec<ChannelMembe
     // Someone who came through two allied hubs is one person: shown online if
     // either says so.
     visitors.sort_by_key(|(_, p)| !p.online);
+    let shown = crate::routes::crest::Shown::load(state).await;
     for (hub, p) in visitors {
         if !seen.insert(p.public_key.clone()) {
             continue;
@@ -272,6 +278,9 @@ async fn everyone(state: &AppState, channel_id: &str) -> Result<Vec<ChannelMembe
         out.push(ChannelMember {
             name_color: color(&roles, p.name_color),
             avatar: avatars.remove(&p.public_key).flatten(),
+            crest: p
+                .crest
+                .and_then(|c| crate::routes::crest::from_ally(c, &shown)),
             public_key: p.public_key,
             display_name: p.display_name,
             online: p.online,
@@ -285,6 +294,22 @@ async fn everyone(state: &AppState, channel_id: &str) -> Result<Vec<ChannelMembe
         });
     }
     Ok(out)
+}
+
+/// The crest someone wears on the allied hub they come from.
+pub async fn visitor_crest(
+    state: &AppState,
+    pubkey: &str,
+) -> Option<crate::routes::crest::WornCrest> {
+    let worn = state
+        .allied
+        .guests
+        .read()
+        .await
+        .values()
+        .find_map(|people| people.get(pubkey)?.crest.clone())?;
+    let shown = crate::routes::crest::Shown::load(state).await;
+    crate::routes::crest::from_ally(worn, &shown)
 }
 
 /// The members of one allied hub this one has banned: from everything, and by
