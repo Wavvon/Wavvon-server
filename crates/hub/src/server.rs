@@ -449,7 +449,8 @@ pub fn create_router_full(
         )
         .route(
             "/channels/{channel_id}/messages/{message_id}",
-            axum::routing::patch(routes::messages::edit_message)
+            get(routes::messages::get_message)
+                .patch(routes::messages::edit_message)
                 .delete(routes::messages::delete_message),
         )
         .route(

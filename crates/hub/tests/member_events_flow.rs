@@ -99,7 +99,9 @@ async fn a_voice_join_is_voice_joined_not_member_joined() {
     let (ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
     let (mut tx, mut rx) = ws.split();
     tx.send(TsMessage::Text(
-        json!({ "type": "voice_join", "channel_id": chan["id"], "udp_port": 0 }).to_string(),
+        json!({ "type": "voice_join", "channel_id": chan["id"], "udp_port": 0 })
+            .to_string()
+            .into(),
     ))
     .await
     .unwrap();

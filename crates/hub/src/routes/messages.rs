@@ -856,7 +856,43 @@ pub async fn get_messages(
         }
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
     };
+    Ok(Json(shown(&state.db, rows, &user.public_key).await?))
+}
 
+/// `GET /channels/{channel_id}/messages/{message_id}`
+pub async fn get_message(
+    State(state): State<Arc<AppState>>,
+    user: ChannelCaller,
+    Path((channel_id, message_id)): Path<(String, String)>,
+) -> Result<Json<MessageResponse>, (StatusCode, String)> {
+    user.channel_permissions(&state.db, &channel_id)
+        .await?
+        .require(permissions::MESSAGES_READ)?;
+    let row = sqlx::query_as::<_, MessageRow>(
+        "SELECT m.id, m.channel_id, m.sender, u.display_name as sender_name, m.content, m.reply_to, m.created_at, m.edited_at, COALESCE(m.reply_count, 0) as reply_count, m.embeds, m.game, m.components, m.masquerade, m.sticker_id, m.poll_id
+         FROM messages m LEFT JOIN users u ON m.sender = u.public_key
+         WHERE m.id = $1 AND m.channel_id = $2
+           AND (m.visible_to_pubkey IS NULL OR m.visible_to_pubkey = $3)",
+    )
+    .bind(&message_id)
+    .bind(&channel_id)
+    .bind(&user.public_key)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    shown(&state.db, row.into_iter().collect(), &user.public_key)
+        .await?
+        .pop()
+        .map(Json)
+        .ok_or((StatusCode::NOT_FOUND, "Message not found".to_string()))
+}
+
+/// The stored rows as `viewer` sees them.
+async fn shown(
+    db: &sqlx::PgPool,
+    rows: Vec<MessageRow>,
+    viewer: &str,
+) -> Result<Vec<MessageResponse>, (StatusCode, String)> {
     let msg_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let reply_ids: Vec<String> = rows
         .iter()
@@ -865,14 +901,14 @@ pub async fn get_messages(
         .into_iter()
         .collect();
 
-    let mut reactions_map = batch_load_reactions(&state.db, &msg_ids, &user.public_key).await?;
+    let mut reactions_map = batch_load_reactions(db, &msg_ids, viewer).await?;
     let mut attachment_map =
-        crate::attachments::load(&state.db, crate::attachments::Owner::Message, &msg_ids).await?;
-    let reply_map = batch_load_reply_contexts(&state.db, &reply_ids).await?;
+        crate::attachments::load(db, crate::attachments::Owner::Message, &msg_ids).await?;
+    let reply_map = batch_load_reply_contexts(db, &reply_ids).await?;
     let sticker_ids: Vec<String> = rows.iter().filter_map(|r| r.sticker_id.clone()).collect();
-    let sticker_map = crate::routes::stickers::load_refs(&state.db, &sticker_ids).await?;
+    let sticker_map = crate::routes::stickers::load_refs(db, &sticker_ids).await?;
 
-    let messages: Vec<MessageResponse> = rows
+    Ok(rows
         .into_iter()
         .map(|r| {
             let reactions = reactions_map.remove(&r.id).unwrap_or_default();
@@ -905,9 +941,7 @@ pub async fn get_messages(
                 poll_id: r.poll_id,
             }
         })
-        .collect();
-
-    Ok(Json(messages))
+        .collect())
 }
 
 #[derive(sqlx::FromRow)]

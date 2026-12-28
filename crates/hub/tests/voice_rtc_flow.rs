@@ -111,7 +111,9 @@ async fn next_of_type(ws: &mut Ws, kind: &str) -> Value {
 async fn join_voice(ws: &mut Ws, channel_id: &str) -> String {
     next_of_type(ws, "hello").await;
     ws.send(TsMessage::Text(
-        json!({ "type": "voice_join", "channel_id": channel_id }).to_string(),
+        json!({ "type": "voice_join", "channel_id": channel_id })
+            .to_string()
+            .into(),
     ))
     .await
     .unwrap();
@@ -212,7 +214,9 @@ impl Peer {
 async fn bind_peer(ws: &mut Ws, voice_token: &str) -> Peer {
     let (mut peer, offer) = Peer::new().await;
     ws.send(TsMessage::Text(
-        json!({ "type": "voice_rtc_offer", "token": voice_token, "sdp": offer }).to_string(),
+        json!({ "type": "voice_rtc_offer", "token": voice_token, "sdp": offer })
+            .to_string()
+            .into(),
     ))
     .await
     .unwrap();
@@ -268,7 +272,9 @@ async fn offer_with_unknown_token_is_refused() {
 
     let (_peer, offer) = Peer::new().await;
     ws.send(TsMessage::Text(
-        json!({ "type": "voice_rtc_offer", "token": "00", "sdp": offer }).to_string(),
+        json!({ "type": "voice_rtc_offer", "token": "00", "sdp": offer })
+            .to_string()
+            .into(),
     ))
     .await
     .unwrap();

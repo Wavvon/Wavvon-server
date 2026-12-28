@@ -28,7 +28,9 @@ async fn connect(hub: &str, token: &str) -> Ws {
 }
 
 async fn send(ws: &mut Ws, v: Value) {
-    ws.0.send(TsMessage::Text(v.to_string())).await.unwrap();
+    ws.0.send(TsMessage::Text(v.to_string().into()))
+        .await
+        .unwrap();
 }
 
 async fn wait_for(ws: &mut Ws, want: &str) -> Value {

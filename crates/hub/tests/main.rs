@@ -4,7 +4,7 @@
 mod afk_flow;
 mod alliance_flow;
 mod alliance_isolation_flow;
-mod alliance_people_flow;
+mod allied_channels_flow;
 mod application_flow;
 mod apps_flow;
 mod attachments_flow;

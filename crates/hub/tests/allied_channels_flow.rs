@@ -1,0 +1,840 @@
+//! An allied channel is an ordinary channel (alliance-channels.md): members of
+//! other hubs use it through the ordinary routes of their own hub, live, as
+//! themselves. Three hubs, since what one ally writes has to reach the others.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+use wavvon_hub::state::AppState;
+use wavvon_identity::Identity;
+
+use crate::common::{self, eventually};
+
+struct Hub {
+    url: String,
+    state: Arc<AppState>,
+    owner: String,
+    owner_key: String,
+    _guard: common::TestDbGuard,
+}
+
+async fn hub(name: &str) -> Hub {
+    // Everyone here shares one address.
+    std::env::set_var("WAVVON_AUTH_RATE_BURST", "200");
+    let (db, guard) = common::create_test_db().await;
+    let state = Arc::new(AppState {
+        hub_name: name.to_string(),
+        allow_private_webhooks: true,
+        ..common::base_state(db)
+    });
+    let app = wavvon_hub::server::create_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    wavvon_hub::allied::guest::spawn(state.clone());
+    wavvon_hub::allied::members::spawn_watch(state.clone());
+    let (owner, owner_key) = join(&url, &format!("{name}-owner")).await;
+    Hub {
+        url,
+        state,
+        owner,
+        owner_key,
+        _guard: guard,
+    }
+}
+
+async fn session(url: &str, id: &Identity) -> String {
+    let c = reqwest::Client::new();
+    let key = id.public_key_hex();
+    let ch: Value = c
+        .post(format!("{url}/auth/challenge"))
+        .json(&json!({ "public_key": key }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bytes = hex::decode(ch["challenge"].as_str().unwrap()).unwrap();
+    let sig = id.sign(&wavvon_identity::auth_challenge_signing_bytes(&bytes).unwrap());
+    let v: Value = c
+        .post(format!("{url}/auth/verify"))
+        .json(&json!({
+            "public_key": key,
+            "challenge": ch["challenge"],
+            "signature": hex::encode(sig.to_bytes()),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    v["token"].as_str().expect("a session").to_string()
+}
+
+async fn join_as(url: &str, id: &Identity, name: &str) -> String {
+    let token = session(url, id).await;
+    let (s, _) = call(url, &token, "PATCH", "/me", json!({ "display_name": name })).await;
+    assert!(s.is_success(), "naming {name}: {s}");
+    token
+}
+
+async fn join(url: &str, name: &str) -> (String, String) {
+    let id = Identity::generate();
+    (join_as(url, &id, name).await, id.public_key_hex())
+}
+
+async fn call(
+    url: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut rb = reqwest::Client::new()
+        .request(method.parse().unwrap(), format!("{url}{path}"))
+        .bearer_auth(token);
+    if !body.is_null() {
+        rb = rb.json(&body);
+    }
+    let resp = rb.send().await.unwrap();
+    let status = resp.status();
+    let text = resp.text().await.unwrap();
+    let v = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    (status, v)
+}
+
+async fn get(url: &str, token: &str, path: &str) -> (StatusCode, Value) {
+    call(url, token, "GET", path, Value::Null).await
+}
+
+/// `owner` founds an alliance, shares a new channel of `kind` in it and the
+/// others join. Returns the alliance and the channel, once every link is up.
+async fn ally(owner: &Hub, others: &[&Hub], kind: &str) -> (String, String) {
+    let (_, a) = call(
+        &owner.url,
+        &owner.owner,
+        "POST",
+        "/alliances",
+        json!({ "name": "Pact" }),
+    )
+    .await;
+    let alliance = a["id"].as_str().unwrap().to_string();
+    let channel = share(owner, &alliance, kind).await;
+    for h in others {
+        let (_, invite) = call(
+            &owner.url,
+            &owner.owner,
+            "POST",
+            &format!("/alliances/{alliance}/invite"),
+            Value::Null,
+        )
+        .await;
+        let (s, b) = call(
+            &h.url,
+            &h.owner,
+            "POST",
+            "/alliances/join",
+            json!({
+                "inviter_hub_url": owner.url,
+                "alliance_id": alliance,
+                "invite_token": invite["token"],
+                "own_hub_url": h.url,
+            }),
+        )
+        .await;
+        assert_eq!(s, 200, "join: {b}");
+    }
+    for h in others {
+        reachable(h, &channel).await;
+    }
+    (alliance, channel)
+}
+
+async fn share(owner: &Hub, alliance: &str, kind: &str) -> String {
+    let (s, c) = call(
+        &owner.url,
+        &owner.owner,
+        "POST",
+        "/channels",
+        json!({ "name": format!("shared-{kind}"), "channel_type": kind }),
+    )
+    .await;
+    assert!(s.is_success(), "channel: {c}");
+    let channel = c["id"].as_str().unwrap().to_string();
+    let (s, b) = call(
+        &owner.url,
+        &owner.owner,
+        "POST",
+        &format!("/alliances/{alliance}/channels"),
+        json!({ "channel_id": channel }),
+    )
+    .await;
+    assert_eq!(s, 200, "share: {b}");
+    channel
+}
+
+async fn reachable(h: &Hub, channel: &str) {
+    eventually("the shared channel to reach the ally", || async {
+        h.state.allied.knows(channel).await
+    })
+    .await;
+}
+
+async fn grant(owner: &Hub, channel: &str, role: &str, allow: &[&str]) {
+    let (s, b) = call(
+        &owner.url,
+        &owner.owner,
+        "PUT",
+        &format!("/channels/{channel}/permissions/{role}"),
+        json!({ "allow": allow, "deny": [] }),
+    )
+    .await;
+    assert!(s.is_success(), "grant: {b}");
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn socket(url: &str, token: &str) -> Socket {
+    let ws = format!("{}/ws?token={token}", url.replace("http://", "ws://"));
+    let (mut s, _) = tokio_tungstenite::connect_async(ws).await.unwrap();
+    wait_for(&mut s, "hello", |_| true).await;
+    s
+}
+
+/// The next event of `kind` that fits, within what a person calls "at once".
+async fn wait_for(s: &mut Socket, kind: &str, fits: impl Fn(&Value) -> bool) -> Value {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let m = s.next().await.expect("socket open").unwrap();
+            let Ok(text) = m.into_text() else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if v["type"] == kind && fits(&v) {
+                return v;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {kind} event arrived"))
+}
+
+async fn silent(s: &mut Socket, kind: &str) {
+    let heard = tokio::time::timeout(Duration::from_millis(600), async {
+        loop {
+            let m = s.next().await.expect("socket open").unwrap();
+            let Ok(text) = m.into_text() else { continue };
+            if serde_json::from_str::<Value>(&text).is_ok_and(|v| v["type"] == kind) {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(heard.is_err(), "a {kind} event reached someone it must not");
+}
+
+#[tokio::test]
+async fn a_message_is_the_persons_and_reaches_every_hub_live() {
+    let (a, b, c) = tokio::join!(hub("alfa"), hub("bravo"), hub("charlie"));
+    let (_, ch) = ally(&a, &[&b, &c], "text").await;
+    let (bea, bea_key) = join(&b.url, "Bea").await;
+    let (carl, _) = join(&c.url, "Carl").await;
+    let (mut on_a, mut on_b, mut on_c) = (
+        socket(&a.url, &a.owner).await,
+        socket(&b.url, &bea).await,
+        socket(&c.url, &carl).await,
+    );
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let messages = format!("/channels/{ch}/messages");
+    let body = json!({ "id": id, "content": "ciao a tutti" });
+    let (s, sent) = call(&b.url, &bea, "POST", &messages, body.clone()).await;
+    assert_eq!(s, 201, "{sent}");
+    assert_eq!(
+        sent["sender"], bea_key,
+        "written by the person, not their hub"
+    );
+    assert_eq!(sent["content"], "ciao a tutti", "no label in the text");
+    for ws in [&mut on_a, &mut on_b, &mut on_c] {
+        let e = wait_for(ws, "message", |e| e["message"]["id"] == id).await;
+        assert_eq!(e["message"]["sender"], bea_key);
+        assert_eq!(e["message"]["sender_name"], "Bea");
+    }
+    // The same request again is the same message.
+    let (s, _) = call(&b.url, &bea, "POST", &messages, body).await;
+    assert_eq!(s, 201);
+    silent(&mut on_c, "message").await;
+
+    // Edit, react, reply, pin and delete, each seen at once elsewhere.
+    let one = format!("{messages}/{id}");
+    let (s, e) = call(&b.url, &bea, "PATCH", &one, json!({ "content": "ciao!" })).await;
+    assert_eq!(s, 200, "{e}");
+    wait_for(&mut on_c, "message_edited", |e| {
+        e["message"]["content"] == "ciao!"
+    })
+    .await;
+
+    let (s, r) = call(
+        &c.url,
+        &carl,
+        "POST",
+        &format!("{one}/reactions"),
+        json!({ "emoji": "👍" }),
+    )
+    .await;
+    assert!(s.is_success(), "{r}");
+    wait_for(&mut on_b, "reactions_updated", |e| e["message_id"] == id).await;
+    let (_, mine) = get(&c.url, &carl, &messages).await;
+    assert_eq!(mine[0]["reactions"][0]["me"], true);
+    let (_, others) = get(&b.url, &bea, &messages).await;
+    assert_eq!(others[0]["reactions"][0]["me"], false);
+
+    let reply = json!({ "content": "eccomi", "reply_to": id });
+    let (s, r) = call(&c.url, &carl, "POST", &messages, reply).await;
+    assert_eq!(s, 201, "{r}");
+    let e = wait_for(&mut on_b, "message", |e| {
+        e["message"]["content"] == "eccomi"
+    })
+    .await;
+    assert_eq!(e["message"]["reply_to"]["sender"], bea_key);
+
+    let (s, _) = call(&c.url, &carl, "PATCH", &one, json!({ "content": "x" })).await;
+    assert_eq!(s, 403, "someone else's message");
+    let (s, _) = call(&c.url, &carl, "DELETE", &one, Value::Null).await;
+    assert_eq!(s, 403, "someone else's message");
+    let (s, _) = call(&b.url, &bea, "DELETE", &one, Value::Null).await;
+    assert_eq!(s, 204);
+    wait_for(&mut on_c, "message_deleted", |e| e["message_id"] == id).await;
+    wait_for(&mut on_a, "message_deleted", |e| e["message_id"] == id).await;
+}
+
+#[tokio::test]
+async fn typing_reaches_the_others_and_not_the_one_who_types() {
+    use futures_util::SinkExt;
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (_, ch) = ally(&a, &[&b], "text").await;
+    let (bea, bea_key) = join(&b.url, "Bea").await;
+    let (ben, _) = join(&b.url, "Ben").await;
+    let mut on_a = socket(&a.url, &a.owner).await;
+    let mut on_bea = socket(&b.url, &bea).await;
+    let mut on_ben = socket(&b.url, &ben).await;
+    // Typing carries the name the owner knows them by, once they are listed.
+    listed(&a, &ch, "Bea").await;
+    let frame = json!({ "type": "typing", "channel_id": ch, "typing": true }).to_string();
+    on_bea
+        .send(tokio_tungstenite::tungstenite::Message::Text(frame.into()))
+        .await
+        .unwrap();
+    for ws in [&mut on_a, &mut on_ben] {
+        let e = wait_for(ws, "typing", |_| true).await;
+        assert_eq!(e["public_key"], bea_key);
+        assert_eq!(e["display_name"], "Bea");
+    }
+    silent(&mut on_bea, "typing").await;
+}
+
+async fn names(h: &Hub, token: &str, ch: &str) -> Vec<(String, String, bool)> {
+    let (s, v) = get(&h.url, token, &format!("/channels/{ch}/members")).await;
+    assert_eq!(s, 200, "{v}");
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["display_name"].as_str().unwrap_or("").to_string(),
+                m["hub_name"].as_str().unwrap().to_string(),
+                m["online"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+async fn listed(h: &Hub, ch: &str, name: &str) {
+    eventually("the person to be listed", || async {
+        names(h, &h.owner, ch).await.iter().any(|m| m.0 == name)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_member_list_is_everyone_who_may_read_on_every_hub() {
+    let (a, b, c) = tokio::join!(hub("alfa"), hub("bravo"), hub("charlie"));
+    let (alliance, ch) = ally(&a, &[&b, &c], "text").await;
+    let (bea, _) = join(&b.url, "Bea").await;
+    let (_, _) = join(&c.url, "Carl").await;
+    listed(&a, &ch, "Bea").await;
+    listed(&a, &ch, "Carl").await;
+    // Nobody opened the channel, and every hub gives the same list.
+    let on_a = names(&a, &a.owner, &ch).await;
+    let expected = [
+        ("alfa-owner", "alfa"),
+        ("Bea", "bravo"),
+        ("bravo-owner", "bravo"),
+        ("Carl", "charlie"),
+        ("charlie-owner", "charlie"),
+    ];
+    for (name, from) in expected {
+        assert!(
+            on_a.contains(&(name.into(), from.into(), false)),
+            "{name} in {on_a:?}"
+        );
+    }
+    assert_eq!(on_a.len(), expected.len());
+    assert_eq!(names(&b, &bea, &ch).await, on_a);
+
+    // Online follows the socket; invisible reads offline.
+    let mut watch = socket(&c.url, &c.owner).await;
+    let bea_ws = socket(&b.url, &bea).await;
+    wait_for(&mut watch, "channel_members_changed", |e| {
+        e["channel_id"] == ch
+    })
+    .await;
+    let is_online = |want: bool| {
+        let (c, ch) = (&c, &ch);
+        move || async move {
+            names(c, &c.owner, ch)
+                .await
+                .iter()
+                .any(|m| m.0 == "Bea" && m.2 == want)
+        }
+    };
+    eventually("Bea to be online", is_online(true)).await;
+    sqlx::query("UPDATE users SET presence_status = 'invisible' WHERE display_name = 'Bea'")
+        .execute(&b.state.db)
+        .await
+        .unwrap();
+    b.state.allied.touch();
+    eventually("an invisible Bea to read offline", is_online(false)).await;
+    drop(bea_ws);
+
+    // Closing the channel to the alliance empties it of visitors, at once.
+    let base = format!("alleati-{alliance}");
+    grant(&a, &ch, &base, &[]).await;
+    let (s, _) = get(&b.url, &bea, &format!("/channels/{ch}/messages")).await;
+    assert_eq!(s, 403);
+    let left = names(&a, &a.owner, &ch).await;
+    assert_eq!(left.len(), 1, "{left:?}");
+}
+
+#[tokio::test]
+async fn an_alliance_role_opens_a_channel_only_to_its_holders() {
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (alliance, ch) = ally(&a, &[&b], "text").await;
+    let (bea, bea_key) = join(&b.url, "Bea").await;
+    let (ben, _) = join(&b.url, "Ben").await;
+    let (s, role) = call(
+        &a.url,
+        &a.owner,
+        "POST",
+        &format!("/alliances/{alliance}/roles"),
+        json!({ "name": "Officers", "colour": "#3355ff" }),
+    )
+    .await;
+    assert_eq!(s, 201, "{role}");
+    let role = role["id"].as_str().unwrap();
+    grant(&a, &ch, &format!("alleati-{alliance}"), &[]).await;
+    grant(&a, &ch, role, &["messages.read", "messages.send"]).await;
+    let holder = format!("/alliances/{alliance}/roles/{role}/holders/{bea_key}");
+    eventually("the role to reach the other hub", || async {
+        call(&b.url, &b.owner, "PUT", &holder, Value::Null)
+            .await
+            .0
+            .is_success()
+    })
+    .await;
+
+    let messages = format!("/channels/{ch}/messages");
+    eventually("the holder to read", || async {
+        get(&b.url, &bea, &messages).await.0 == 200
+    })
+    .await;
+    assert_eq!(get(&b.url, &ben, &messages).await.0, 403);
+    eventually("the list to show it closed", || async {
+        let path = format!("/alliances/{alliance}/channels");
+        get(&b.url, &ben, &path).await.1[0]["accessible"] == false
+    })
+    .await;
+
+    // A live socket follows: Bea hears, Ben does not.
+    let mut on_bea = socket(&b.url, &bea).await;
+    let mut on_ben = socket(&b.url, &ben).await;
+    let (s, _) = call(
+        &a.url,
+        &a.owner,
+        "POST",
+        &messages,
+        json!({ "content": "officers" }),
+    )
+    .await;
+    assert_eq!(s, 201);
+    wait_for(&mut on_bea, "message", |_| true).await;
+    silent(&mut on_ben, "message").await;
+    let (_, m) = get(&b.url, &bea, &format!("/channels/{ch}/members")).await;
+    let bea_row = m
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["public_key"] == bea_key)
+        .unwrap()
+        .clone();
+    assert_eq!(bea_row["group_role"], "Officers");
+
+    // Taken away, it stops at once, on the socket that is already open.
+    let (s, _) = call(&b.url, &b.owner, "DELETE", &holder, Value::Null).await;
+    assert!(s.is_success());
+    eventually("the socket to be cut off", || async {
+        get(&b.url, &bea, &messages).await.0 == 403
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    call(
+        &a.url,
+        &a.owner,
+        "POST",
+        &messages,
+        json!({ "content": "again" }),
+    )
+    .await;
+    silent(&mut on_bea, "message").await;
+}
+
+#[tokio::test]
+async fn several_forums_work_like_a_forum_at_home() {
+    let (a, b, c) = tokio::join!(hub("alfa"), hub("bravo"), hub("charlie"));
+    let (alliance, builds) = ally(&a, &[&b, &c], "forum").await;
+    // Another forum in the same alliance, on another hub.
+    let raids = share(&b, &alliance, "forum").await;
+    tokio::join!(reachable(&a, &raids), reachable(&c, &raids));
+    let base = format!("alleati-{alliance}");
+    let may = ["messages.read", "messages.send", "forum.posts.create"];
+    grant(&a, &builds, &base, &may).await;
+    grant(&b, &raids, &base, &may).await;
+    let (carl, carl_key) = join(&c.url, "Carl").await;
+    let (bea, _) = join(&b.url, "Bea").await;
+    let mut on_b = socket(&b.url, &bea).await;
+
+    for forum in [&builds, &raids] {
+        let posts = format!("/channels/{forum}/posts");
+        let post = json!({ "title": "Tank build", "body": "scudo" });
+        let mut made = (StatusCode::FORBIDDEN, Value::Null);
+        for _ in 0..50 {
+            made = call(&c.url, &carl, "POST", &posts, post.clone()).await;
+            if made.0 != 403 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (s, p) = made;
+        assert_eq!(s, 201, "{p}");
+        assert_eq!(p["author_pubkey"], carl_key);
+        let id = p["id"].as_str().unwrap();
+        wait_for(&mut on_b, "forum_event", |e| e["channel_id"] == **forum).await;
+
+        let one = format!("{posts}/{id}");
+        let (s, r) = call(
+            &b.url,
+            &bea,
+            "POST",
+            &format!("{one}/replies"),
+            json!({ "body": "bella" }),
+        )
+        .await;
+        assert_eq!(s, 201, "{r}");
+        let (s, _) = call(
+            &c.url,
+            &carl,
+            "PATCH",
+            &one,
+            json!({ "title": "Tank build 2" }),
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (s, _) = call(&c.url, &c.owner, "PATCH", &one, json!({ "title": "x" })).await;
+        assert_eq!(s, 403, "someone else's post");
+        let (_, seen) = get(&a.url, &a.owner, &one).await;
+        assert_eq!(seen["title"], "Tank build 2");
+        assert_eq!(seen["reply_count"], 1);
+        let (s, found) = get(&c.url, &carl, &format!("{posts}/search?q=tank")).await;
+        assert_eq!(s, 200, "{found}");
+        let (s, _) = call(&c.url, &carl, "POST", &format!("{one}/pin"), Value::Null).await;
+        assert!(s.is_client_error(), "pinning is not granted: {s}");
+        let (s, _) = call(&c.url, &carl, "DELETE", &one, Value::Null).await;
+        assert_eq!(s, 204);
+    }
+}
+
+#[tokio::test]
+async fn polls_and_events_are_made_and_answered_from_an_ally() {
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (_, ch) = ally(&a, &[&b], "text").await;
+    let (bea, bea_key) = join(&b.url, "Bea").await;
+    let mut on_a = socket(&a.url, &a.owner).await;
+
+    let poll = json!({ "question": "Quando?", "options": [{ "id": "1", "text": "oggi" }, { "id": "2", "text": "domani" }] });
+    let (s, p) = call(&b.url, &bea, "POST", &format!("/channels/{ch}/polls"), poll).await;
+    assert_eq!(s, 201, "{p}");
+    let poll = p["id"].as_str().unwrap();
+    let card = wait_for(&mut on_a, "message", |e| e["message"]["poll_id"] == poll).await;
+    assert_eq!(card["message"]["sender"], bea_key);
+    let vote = json!({ "option_ids": ["2"] });
+    let (s, v) = call(
+        &b.url,
+        &bea,
+        "POST",
+        &format!("/polls/{poll}/vote?channel_id={ch}"),
+        vote,
+    )
+    .await;
+    assert_eq!(s, 204, "{v}");
+    let e = wait_for(&mut on_a, "poll_vote_updated", |_| true).await;
+    assert_eq!(e["totals"]["2"], 1);
+    let (s, one) = get(&b.url, &bea, &format!("/polls/{poll}?channel_id={ch}")).await;
+    assert_eq!((s, &one["your_vote"][0]), (StatusCode::OK, &json!("2")));
+
+    let event = json!({ "channel_id": ch, "title": "Raid", "starts_at": 4_000_000_000i64 });
+    let (s, e) = call(&b.url, &bea, "POST", "/events", event).await;
+    assert_eq!(s, 201, "{e}");
+    let event = e["id"].as_str().unwrap();
+    let (s, r) = call(
+        &b.url,
+        &bea,
+        "POST",
+        &format!("/events/{event}/rsvp?channel_id={ch}"),
+        json!({ "status": "going" }),
+    )
+    .await;
+    assert!(s.is_success(), "{r}");
+    let (s, list) = get(&b.url, &bea, &format!("/events?channel_id={ch}")).await;
+    assert_eq!(s, 200);
+    assert_eq!(list[0]["my_rsvp"], "going", "{list}");
+    let (s, _) = call(
+        &b.url,
+        &b.owner,
+        "DELETE",
+        &format!("/events/{event}?channel_id={ch}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(s, 403, "someone else's event");
+    let (s, _) = call(
+        &b.url,
+        &bea,
+        "DELETE",
+        &format!("/events/{event}?channel_id={ch}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(s, 204);
+}
+
+#[tokio::test]
+async fn unread_and_mentions_reach_a_visitor_through_their_own_hub() {
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (_, ch) = ally(&a, &[&b], "text").await;
+    let (bea, _) = join(&b.url, "Bea").await;
+    listed(&a, &ch, "Bea").await;
+    let messages = format!("/channels/{ch}/messages");
+    for text in ["uno", "due per @Bea"] {
+        let (s, _) = call(
+            &a.url,
+            &a.owner,
+            "POST",
+            &messages,
+            json!({ "content": text }),
+        )
+        .await;
+        assert_eq!(s, 201);
+    }
+    let count = |v: &Value| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["channel_id"] == *ch)
+            .map(|c| {
+                (
+                    c["unread_count"].as_i64().unwrap(),
+                    c["mention_count"].as_i64().unwrap(),
+                )
+            })
+    };
+    let (s, unread) = get(&b.url, &bea, "/channels/unread").await;
+    assert_eq!(s, 200);
+    assert_eq!(count(&unread).map(|c| c.0), Some(2), "{unread}");
+    eventually("the mention in the inbox of her own hub", || async {
+        let (_, n) = get(&b.url, &bea, "/notifications").await;
+        n[0]["excerpt"] == "due per @Bea" && n[0]["read"] == false
+    })
+    .await;
+    let (s, _) = call(
+        &b.url,
+        &bea,
+        "POST",
+        &format!("/channels/{ch}/read"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (_, unread) = get(&b.url, &bea, "/channels/unread").await;
+    assert_eq!(count(&unread), Some((0, 0)));
+    let (_, n) = get(&b.url, &bea, "/notifications").await;
+    assert_eq!(n[0]["read"], true);
+}
+
+#[tokio::test]
+async fn a_member_of_both_hubs_is_not_spoken_for() {
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (_, ch) = ally(&a, &[&b], "text").await;
+    let dana = Identity::generate();
+    let at_home = join_as(&a.url, &dana, "Dana").await;
+    let abroad = join_as(&b.url, &dana, "Dana di Bravo").await;
+    let messages = format!("/channels/{ch}/messages");
+    let (s, e) = call(
+        &b.url,
+        &abroad,
+        "POST",
+        &messages,
+        json!({ "content": "x" }),
+    )
+    .await;
+    assert_eq!(
+        (s, e),
+        (StatusCode::FORBIDDEN, json!("member_of_owning_hub"))
+    );
+    let (s, m) = call(
+        &a.url,
+        &at_home,
+        "POST",
+        &messages,
+        json!({ "content": "da casa" }),
+    )
+    .await;
+    assert_eq!(s, 201, "{m}");
+    // One person, once, under the name this hub knows.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let list = names(&a, &a.owner, &ch).await;
+    let danas: Vec<_> = list.iter().filter(|m| m.0.starts_with("Dana")).collect();
+    assert_eq!(danas, [&("Dana".to_string(), "alfa".to_string(), false)]);
+}
+
+#[tokio::test]
+async fn an_ally_reaches_only_what_is_shared_and_only_for_visitors() {
+    let (a, b, c) = tokio::join!(hub("alfa"), hub("bravo"), hub("charlie"));
+    let (alliance, ch) = ally(&a, &[&b], "text").await;
+    let (_, own) = call(
+        &a.url,
+        &a.owner,
+        "POST",
+        "/channels",
+        json!({ "name": "private" }),
+    )
+    .await;
+    let private = own["id"].as_str().unwrap();
+    let (bea, bea_key) = join(&b.url, "Bea").await;
+    let path = format!("/channels/{private}/messages");
+    call(
+        &a.url,
+        &a.owner,
+        "POST",
+        &path,
+        json!({ "content": "secret" }),
+    )
+    .await;
+    let (_, seen) = get(&b.url, &bea, &path).await;
+    assert!(!seen.to_string().contains("secret"), "not shared: {seen}");
+
+    // The hubs' own sessions, saying what a dishonest one could say.
+    let ask = |h: &Hub, path: String, who: String| {
+        let (state, url) = (h.state.clone(), a.url.clone());
+        let alliance = alliance.clone();
+        async move {
+            let token = wavvon_hub::federation::peer_token(&state, &url)
+                .await
+                .unwrap();
+            reqwest::Client::new()
+                .get(format!("{url}{path}"))
+                .bearer_auth(token)
+                .header("x-wavvon-alliance", alliance)
+                .header("x-wavvon-alliance-member", who)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    let read = |id: &str| format!("/channels/{id}/messages");
+    assert_eq!(ask(&b, read(&ch), bea_key.clone()).await, 200);
+    assert_eq!(ask(&b, read(private), bea_key.clone()).await, 404);
+    // The owner of hub alfa may read it; a word from bravo about them may not.
+    assert_eq!(ask(&b, read(private), a.owner_key.clone()).await, 404);
+    // A hub outside the alliance, naming it.
+    assert!(ask(&c, read(&ch), bea_key.clone()).await.is_client_error());
+    assert!(ask(&c, "/federation/link".into(), bea_key.clone())
+        .await
+        .is_client_error());
+    // Member routes stay closed to a peer.
+    assert_eq!(ask(&b, "/users".into(), bea_key.clone()).await, 403);
+
+    // Banned at the owner: refused there, whatever their own hub says.
+    let (s, r) = call(
+        &a.url,
+        &a.owner,
+        "POST",
+        &format!("/channels/{ch}/bans"),
+        json!({ "pubkey": bea_key }),
+    )
+    .await;
+    assert!(s.is_success(), "ban: {r}");
+    let (s, _) = call(&b.url, &bea, "POST", &read(&ch), json!({ "content": "x" })).await;
+    assert_eq!(s, 403);
+}
+
+#[tokio::test]
+async fn a_file_and_a_sticker_free_path_go_through_the_readers_own_hub() {
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (alliance, ch) = ally(&a, &[&b], "text").await;
+    let (bea, _) = join(&b.url, "Bea").await;
+    let part = reqwest::multipart::Part::bytes(b"note".to_vec())
+        .file_name("note.txt")
+        .mime_str("text/plain")
+        .unwrap();
+    let resp = reqwest::Client::new()
+        .post(format!("{}/channels/{ch}/upload", b.url))
+        .bearer_auth(&bea)
+        .multipart(reqwest::multipart::Form::new().part("file", part))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let file: Value = resp.json().await.unwrap();
+    assert!(status.is_success(), "{file}");
+    let body = json!({ "content": "", "attachment_ids": [file["id"]] });
+    let (s, m) = call(
+        &b.url,
+        &bea,
+        "POST",
+        &format!("/channels/{ch}/messages"),
+        body,
+    )
+    .await;
+    assert_eq!(s, 201, "{m}");
+    let url = m["attachments"][0]["url"].as_str().unwrap();
+    assert!(
+        url.starts_with(&format!("/alliances/{alliance}/uploads/")),
+        "{url}"
+    );
+    let got = reqwest::get(format!("{}{url}", b.url)).await.unwrap();
+    assert_eq!(got.text().await.unwrap(), "note");
+}
