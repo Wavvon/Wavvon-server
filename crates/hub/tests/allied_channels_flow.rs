@@ -877,6 +877,140 @@ async fn a_member_of_both_hubs_is_not_spoken_for() {
 }
 
 #[tokio::test]
+async fn what_a_member_of_both_hubs_reads_on_one_is_read_on_the_other() {
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (_, ch) = ally(&a, &[&b], "text").await;
+    let dana = Identity::generate();
+    let at_home = join_as(&a.url, &dana, "Dana").await;
+    let abroad = join_as(&b.url, &dana, "Dana").await;
+    eventually("bravo to present her", || async {
+        wavvon_hub::allied::members::presented_by(&a.state, &dana.public_key_hex())
+            .await
+            .is_some()
+    })
+    .await;
+    let mentions = || async {
+        let (_, v) = get(&b.url, &abroad, "/channels/unread").await;
+        let row = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["channel_id"] == *ch);
+        row.map(|c| c["mention_count"].as_i64().unwrap())
+    };
+    let read = format!("/channels/{ch}/read");
+    for reader in [(&a.url, &at_home), (&b.url, &abroad)] {
+        let text = json!({ "content": "ciao @Dana" });
+        let (s, _) = call(
+            &a.url,
+            &a.owner,
+            "POST",
+            &format!("/channels/{ch}/messages"),
+            text,
+        )
+        .await;
+        assert_eq!(s, 201);
+        eventually("the mention on her other hub", || async {
+            mentions().await == Some(1)
+        })
+        .await;
+        let (s, e) = call(reader.0, reader.1, "POST", &read, Value::Null).await;
+        assert_eq!(s, 200, "{e}");
+        let (_, inbox) = get(&b.url, &abroad, "/notifications?unread=true").await;
+        assert_eq!(inbox, json!([]));
+        assert_eq!(mentions().await, Some(0));
+    }
+}
+
+#[tokio::test]
+async fn an_owner_that_restarts_still_knows_the_people_of_a_hub_that_is_down() {
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (alliance, ch) = ally(&a, &[&b], "text").await;
+    let (bea, bea_key) = join(&b.url, "Bea").await;
+    let picture = json!({ "avatar": "data:image/png;base64,iVBORw0KGgo=" });
+    assert!(call(&b.url, &bea, "PATCH", "/me", picture)
+        .await
+        .0
+        .is_success());
+    let _online = socket(&b.url, &bea).await;
+    listed(&a, &ch, "Bea").await;
+
+    // Bravo goes down, then alfa comes back up without it.
+    sqlx::query(
+        "UPDATE alliance_members SET hub_url = 'http://127.0.0.1:9' WHERE hub_public_key = $1",
+    )
+    .bind(b.state.hub_identity.public_key_hex())
+    .execute(&a.state.db)
+    .await
+    .unwrap();
+    let state = Arc::new(AppState {
+        hub_name: "alfa".to_string(),
+        ..common::base_state(a.state.db.clone())
+    });
+    wavvon_hub::allied::members::load(&state).await.unwrap();
+    let app = wavvon_hub::server::create_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+
+    let (_, list) = get(&url, &a.owner, &format!("/channels/{ch}/members")).await;
+    let row = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["public_key"] == *bea_key)
+        .unwrap_or_else(|| panic!("{list}"));
+    assert_eq!(
+        (&row["display_name"], &row["online"]),
+        (&json!("Bea"), &json!(false))
+    );
+    let (s, card) = get(
+        &url,
+        &a.owner,
+        &format!("/users/{bea_key}/profile?channel_id={ch}"),
+    )
+    .await;
+    assert_eq!(s, 200, "{card}");
+    assert_eq!(card["display_name"], "Bea");
+    assert_eq!(card["former_member"], false);
+    assert_eq!(card["unreachable_hub"], "bravo");
+    assert!(card["avatar"].is_string());
+
+    // Once bravo is out of the alliance there is nobody to keep.
+    sqlx::query("DELETE FROM alliance_members WHERE alliance_id = $1 AND hub_name = 'bravo'")
+        .bind(&alliance)
+        .execute(&a.state.db)
+        .await
+        .unwrap();
+    let state = Arc::new(common::base_state(a.state.db.clone()));
+    wavvon_hub::allied::members::load(&state).await.unwrap();
+    assert_eq!(
+        wavvon_hub::allied::members::presented_by(&state, &bea_key).await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_channel_taken_back_says_its_list_changed() {
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (alliance, ch) = ally(&a, &[&b], "text").await;
+    let _ = join(&b.url, "Bea").await;
+    listed(&a, &ch, "Bea").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut on_a = socket(&a.url, &a.owner).await;
+    let path = format!("/alliances/{alliance}/channels/{ch}");
+    let (s, _) = call(&a.url, &a.owner, "DELETE", &path, Value::Null).await;
+    assert_eq!(s, 204);
+    wait_for(&mut on_a, "channel_members_changed", |e| {
+        e["channel_id"] == *ch
+    })
+    .await;
+    let list = names(&a, &a.owner, &ch).await;
+    assert!(list.iter().all(|m| m.0 != "Bea"), "{list:?}");
+}
+
+#[tokio::test]
 async fn an_ally_reaches_only_what_is_shared_and_only_for_visitors() {
     let (a, b, c) = tokio::join!(hub("alfa"), hub("bravo"), hub("charlie"));
     let (alliance, ch) = ally(&a, &[&b], "text").await;

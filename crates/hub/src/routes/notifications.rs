@@ -224,6 +224,22 @@ async fn from_allies(
         .await
         .into_iter()
         .collect();
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM allied_notifications n
+         LEFT JOIN channel_last_read r
+           ON r.user_pubkey = n.recipient AND r.channel_id = n.channel_id
+         WHERE n.recipient = $1 AND n.channel_id = ANY($2)
+           AND n.created_at > COALESCE(r.last_read_at, 0))",
+    )
+    .bind(recipient)
+    .bind(&readable)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if waiting {
+        // Read since, on the ally's hub, by a member of both.
+        crate::allied::unread(state, recipient).await?;
+    }
     let rows: Vec<AlliedRow> = sqlx::query_as(
         "SELECT n.id, n.kind, n.channel_id, n.message_id, n.sender, n.created_at,
                 n.created_at <= COALESCE(r.last_read_at, 0)

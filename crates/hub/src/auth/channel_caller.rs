@@ -166,7 +166,9 @@ impl FromRequestParts<Arc<AppState>> for ChannelCaller {
         // A peer speaks for its own members. What it filed here under one of ours
         // would read as theirs, with nothing to tell it apart.
         if parts.method != axum::http::Method::GET {
-            if permissions::is_member(&state.db, &member).await? {
+            // Up to where they read is theirs, and the same through either hub.
+            let marks = parts.uri.path().ends_with("/read");
+            if !marks && permissions::is_member(&state.db, &member).await? {
                 return Err((StatusCode::FORBIDDEN, "member_of_owning_hub".to_string()));
             }
             limit_writes(state, &user.public_key)?;

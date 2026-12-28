@@ -177,12 +177,17 @@ pub async fn unshare_channel(
         .await?
         .require(permissions::CHANNELS_MANAGE)?;
 
+    let shared = effective_shared_channels(&state.db, &alliance_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     sqlx::query("DELETE FROM alliance_shared_channels WHERE alliance_id = $1 AND channel_id = $2")
         .bind(&alliance_id)
         .bind(&channel_id)
         .execute(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    // What hangs below it went too, and the allies are out of both lists.
+    crate::allied::members::members_changed(&state, shared.into_iter().map(|c| c.id));
 
     Ok(StatusCode::NO_CONTENT)
 }

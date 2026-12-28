@@ -191,6 +191,10 @@ pub async fn leave_alliance(
     // Tell the partners first: afterwards the rows that name them are gone.
     super::membership::announce_departure(&state, &alliance_id).await;
 
+    let shared = super::effective_shared_channels(&state.db, &alliance_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
     // Remove shared channels
     sqlx::query(
         "DELETE FROM alliance_shared_channels WHERE alliance_id = $1 AND channel_id IN (SELECT id FROM channels)",
@@ -231,6 +235,7 @@ pub async fn leave_alliance(
         .execute(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    crate::allied::members::members_changed(&state, shared.into_iter().map(|c| c.id));
 
     Ok(StatusCode::NO_CONTENT)
 }

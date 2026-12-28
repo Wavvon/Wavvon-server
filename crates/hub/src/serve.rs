@@ -540,6 +540,7 @@ pub async fn run(
     wavvon_hub::banlist_worker::spawn(state.clone());
     wavvon_hub::alliance_names_worker::spawn(state.clone());
     wavvon_hub::allied::guest::spawn(state.clone());
+    wavvon_hub::allied::members::load(&state).await?;
     wavvon_hub::allied::members::spawn_watch(state.clone());
 
     // Poll known subkey issuers for revocations every 6 hours.

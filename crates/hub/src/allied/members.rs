@@ -19,6 +19,8 @@ use crate::state::AppState;
 
 /// People one allied hub may present.
 const MAX_PEOPLE: usize = 50_000;
+/// Someone opened a card and is looking at it.
+const PROFILE_WAIT: Duration = Duration::from_secs(3);
 /// A crowd coming online is one change to the list, not hundreds.
 const ANNOUNCE_AFTER: Duration = Duration::from_millis(700);
 
@@ -471,8 +473,50 @@ pub async fn presented_by(state: &AppState, public_key: &str) -> Option<String> 
         .map(|(hub, _)| hub.clone())
 }
 
-/// The card of a member of an allied hub, asked of that hub.
+/// The card of a member of an allied hub, asked of that hub. While it does not
+/// answer, what is known of them here, with the hub's name.
 pub async fn profile_from(
+    state: &AppState,
+    hub: &str,
+    public_key: &str,
+) -> Result<serde_json::Value, ApiErr> {
+    let asked = tokio::time::timeout(PROFILE_WAIT, ask_profile(state, hub, public_key)).await;
+    match asked {
+        Ok(Err((StatusCode::SERVICE_UNAVAILABLE, _))) | Err(_) => {}
+        Ok(answer) => return answer,
+    }
+    let person = state
+        .allied
+        .guests
+        .read()
+        .await
+        .get(hub)
+        .and_then(|people| people.get(public_key).cloned())
+        .ok_or((StatusCode::NOT_FOUND, "User not found".to_string()))?;
+    let (avatar, hub_name): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT avatar FROM users WHERE public_key = $1),
+                (SELECT hub_name FROM alliance_members WHERE hub_public_key = $2 LIMIT 1)",
+    )
+    .bind(public_key)
+    .bind(hub)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err)?;
+    let card = crate::routes::users::UserProfileResponse {
+        avatar,
+        name_color: person.name_color,
+        crest: visitor_crest(state, public_key).await,
+        former_member: false,
+        unreachable_hub: Some(hub_name.unwrap_or_default()),
+        ..crate::routes::users::UserProfileResponse::only_named(
+            public_key.to_string(),
+            person.display_name,
+        )
+    };
+    serde_json::to_value(card).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn ask_profile(
     state: &AppState,
     hub: &str,
     public_key: &str,
@@ -499,7 +543,6 @@ pub async fn profile_from(
         .http_client
         .get(format!("{url}/federation/members/{public_key}/profile"))
         .bearer_auth(&token)
-        .timeout(Duration::from_secs(10))
         .send()
         .await
         .map_err(|_| down())?;
@@ -526,6 +569,7 @@ pub(super) async fn receive(state: &Arc<AppState>, peer: &str, frame: GuestFrame
             if let Some(people) = state.allied.guests.write().await.get_mut(peer) {
                 people.remove(&public_key);
             }
+            forget(state, peer, Some(&public_key)).await;
         }
         // Kept by the link itself.
         GuestFrame::Watching { .. } => return,
@@ -577,6 +621,54 @@ pub(super) async fn receive(state: &Arc<AppState>, peer: &str, frame: GuestFrame
         }
     }
     announce(state);
+}
+
+/// Drops what is kept of `peer`'s people, or of one of them.
+async fn forget(state: &AppState, peer: &str, public_key: Option<&str>) {
+    let gone = sqlx::query(
+        "DELETE FROM allied_people
+         WHERE hub_public_key = $1 AND ($2::TEXT IS NULL OR public_key = $2)",
+    )
+    .bind(peer)
+    .bind(public_key)
+    .execute(&state.db)
+    .await;
+    if let Err(e) = gone {
+        tracing::warn!("could not forget an ally's people: {e}");
+    }
+}
+
+/// The people the allied hubs last presented, offline until their hub links.
+pub async fn load(state: &AppState) -> anyhow::Result<()> {
+    let common: Vec<(String, String)> =
+        sqlx::query_as("SELECT hub_public_key, alliance_id FROM alliance_members")
+            .fetch_all(&state.db)
+            .await?;
+    let common: HashSet<(String, String)> = common.into_iter().collect();
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT hub_public_key, person FROM allied_people")
+            .fetch_all(&state.db)
+            .await?;
+    let mut guests = state.allied.guests.write().await;
+    for (hub, person) in rows {
+        let mut p: LinkedPerson = match serde_json::from_str(&person) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("unreadable person of an allied hub: {e}");
+                continue;
+            }
+        };
+        p.alliances
+            .retain(|a, _| common.contains(&(hub.clone(), a.clone())));
+        if !p.alliances.is_empty() {
+            guests
+                .entry(hub)
+                .or_default()
+                .entry(p.public_key.clone())
+                .or_insert(p);
+        }
+    }
+    Ok(())
 }
 
 async fn take_people(
@@ -636,6 +728,42 @@ async fn take_people(
         p.avatar = None;
         kept.push(p);
     }
+    let (keys, rows): (Vec<String>, Vec<String>) = kept
+        .iter()
+        .take(MAX_PEOPLE)
+        .map(|p| {
+            let away = LinkedPerson {
+                online: false,
+                status: None,
+                status_custom: None,
+                ..p.clone()
+            };
+            let person = serde_json::to_string(&away).unwrap_or_default();
+            (p.public_key.clone(), person)
+        })
+        .unzip();
+    if reset {
+        sqlx::query(
+            "DELETE FROM allied_people WHERE hub_public_key = $1 AND public_key <> ALL($2)",
+        )
+        .bind(peer)
+        .bind(&keys)
+        .execute(&state.db)
+        .await
+        .map_err(db_err)?;
+    }
+    sqlx::query(
+        "INSERT INTO allied_people (hub_public_key, public_key, person)
+         SELECT DISTINCT ON (k) $1, k, p FROM UNNEST($2::TEXT[], $3::TEXT[]) AS t(k, p)
+         ON CONFLICT (hub_public_key, public_key) DO UPDATE SET person = excluded.person
+          WHERE allied_people.person <> excluded.person",
+    )
+    .bind(peer)
+    .bind(&keys)
+    .bind(&rows)
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?;
     let mut turned = Vec::new();
     {
         let mut guests = state.allied.guests.write().await;
@@ -685,6 +813,9 @@ pub(super) async fn guest_gone(state: &Arc<AppState>, peer: &str) {
     .fetch_one(&state.db)
     .await
     .unwrap_or(true);
+    if !allied {
+        forget(state, peer, None).await;
+    }
     {
         let mut guests = state.allied.guests.write().await;
         if allied {
@@ -768,16 +899,20 @@ pub fn announce(state: &Arc<AppState>) {
                 .unwrap_or_default();
             channels.extend(shared.into_iter().filter(|c| !c.is_category).map(|c| c.id));
         }
-        for channel_id in channels {
-            let msg = WsServerMessage::ChannelMembersChanged {
-                channel_id: channel_id.clone(),
-            };
-            if let Ok(json) = serde_json::to_string(&msg) {
-                let event = ChatEvent::ChannelMembers { channel_id };
-                let _ = state.chat_tx.send((event, Arc::from(json)));
-            }
-        }
+        members_changed(&state, channels);
     });
+}
+
+pub(crate) fn members_changed(state: &AppState, channels: impl IntoIterator<Item = String>) {
+    for channel_id in channels {
+        let msg = WsServerMessage::ChannelMembersChanged {
+            channel_id: channel_id.clone(),
+        };
+        if let Ok(json) = serde_json::to_string(&msg) {
+            let event = ChatEvent::ChannelMembers { channel_id };
+            let _ = state.chat_tx.send((event, Arc::from(json)));
+        }
+    }
 }
 
 /// Announces the list when one of this hub's own members changes.

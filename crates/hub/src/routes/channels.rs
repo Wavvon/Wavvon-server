@@ -1130,6 +1130,10 @@ pub struct UnreadCount {
     /// channel is still reported, so Browse channels can mark new activity,
     /// but it adds nothing to the hub's total.
     pub shown: bool,
+    /// Up to where they read (unix ms, 0 = never): an allied hub counts its own
+    /// member's mentions from there.
+    #[serde(default)]
+    pub last_read_at: i64,
 }
 
 /// GET /channels/unread — returns [{channel_id, unread_count}] for every
@@ -1195,11 +1199,12 @@ pub async fn get_unread_counts(
             channel_id,
             unread_count,
             mention_count,
+            last_read_at,
         });
     }
 
     if user.visitor.is_none() {
-        result.extend(crate::allied::unread(&state, &user.public_key, &mentions).await);
+        result.extend(crate::allied::unread(&state, &user.public_key).await?);
     }
     Ok(Json(result))
 }

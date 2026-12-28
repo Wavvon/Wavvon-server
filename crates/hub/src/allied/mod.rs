@@ -579,22 +579,42 @@ pub(crate) async fn ask_all(state: &AppState, member: &str, path: &str) -> Vec<V
 }
 
 /// Unread counts of the allies' channels `member` may read. The messages are
-/// counted by their owner; who was mentioned is kept here, in `mentions`.
+/// counted by their owner; who was mentioned is kept here, and counted from
+/// where the owner says they read: a member of both hubs may have done it there.
 pub async fn unread(
     state: &AppState,
     member: &str,
-    mentions: &HashMap<String, i64>,
-) -> Vec<crate::routes::channels::UnreadCount> {
+) -> Result<Vec<crate::routes::channels::UnreadCount>, ApiErr> {
+    let db_err = |e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
     let answers = ask_all(state, member, "/channels/unread").await;
     let mut seen = std::collections::HashSet::new();
-    answers
+    let mut counts: Vec<_> = answers
         .into_iter()
         .filter_map(|v| serde_json::from_value::<Vec<crate::routes::channels::UnreadCount>>(v).ok())
         .flatten()
         .filter(|c| seen.insert(c.channel_id.clone()))
-        .map(|mut c| {
-            c.mention_count = mentions.get(&c.channel_id).copied().unwrap_or(0);
-            c
-        })
-        .collect()
+        .collect();
+    let (channels, marks): (Vec<_>, Vec<_>) = counts
+        .iter()
+        .map(|c| (c.channel_id.clone(), c.last_read_at))
+        .unzip();
+    sqlx::query(
+        "INSERT INTO channel_last_read (user_pubkey, channel_id, last_read_at)
+         SELECT $1, c, m FROM UNNEST($2::TEXT[], $3::BIGINT[]) AS t(c, m)
+         ON CONFLICT (user_pubkey, channel_id) DO UPDATE SET last_read_at = excluded.last_read_at
+          WHERE channel_last_read.last_read_at <> excluded.last_read_at",
+    )
+    .bind(member)
+    .bind(&channels)
+    .bind(&marks)
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?;
+    let mentions = crate::routes::notifications::unread_counts(&state.db, member)
+        .await
+        .map_err(db_err)?;
+    for c in &mut counts {
+        c.mention_count = mentions.get(&c.channel_id).copied().unwrap_or(0);
+    }
+    Ok(counts)
 }

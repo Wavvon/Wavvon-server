@@ -381,6 +381,38 @@ pub struct UserProfileResponse {
     /// The crest worn here, from another hub (hub-crest.md).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crest: Option<crate::routes::crest::WornCrest>,
+    /// The name of the allied hub this person is a member of, while it does
+    /// not answer: the rest of the card is there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreachable_hub: Option<String>,
+}
+
+impl UserProfileResponse {
+    /// Someone of whom only the name is left.
+    pub(crate) fn only_named(public_key: String, display_name: Option<String>) -> Self {
+        Self {
+            public_key,
+            display_name,
+            avatar: None,
+            bio: None,
+            pronouns: None,
+            status_message: None,
+            activities: None,
+            accent_color: None,
+            cover: None,
+            show_hubs: false,
+            favorite_hubs: Vec::new(),
+            joined_at: 0,
+            roles: Vec::new(),
+            badges: Vec::new(),
+            birthday: None,
+            name_color: None,
+            former_member: true,
+            crest: None,
+            exit: None,
+            unreachable_hub: None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -443,25 +475,9 @@ async fn former_member_profile(
     };
 
     Ok(UserProfileResponse {
-        public_key: pubkey,
-        display_name,
-        avatar: None,
-        bio: None,
-        pronouns: None,
-        status_message: None,
-        activities: None,
-        accent_color: None,
-        cover: None,
-        show_hubs: false,
-        favorite_hubs: Vec::new(),
         joined_at,
-        roles: Vec::new(),
-        badges: Vec::new(),
-        birthday: None,
-        name_color: None,
-        former_member: true,
-        crest: None,
         exit,
+        ..UserProfileResponse::only_named(pubkey, display_name)
     })
 }
 
@@ -700,6 +716,7 @@ async fn member_profile(
         former_member: false,
         crest,
         exit: None,
+        unreachable_hub: None,
     })
 }
 

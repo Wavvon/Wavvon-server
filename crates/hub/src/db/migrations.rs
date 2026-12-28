@@ -1605,6 +1605,18 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             )
             .execute(&mut *conn)
             .await?;
+            // The allied hubs' people who may read something here: a hub that
+            // is down does not present them, and they are still its members.
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS allied_people (
+                     hub_public_key TEXT NOT NULL,
+                     public_key     TEXT NOT NULL,
+                     person         TEXT NOT NULL,
+                     PRIMARY KEY (hub_public_key, public_key)
+                 )",
+            )
+            .execute(&mut *conn)
+            .await?;
         }
         _ => unreachable!("no schema step {version}"),
     }
