@@ -211,6 +211,7 @@ fn for_every_reader(event: &ChatEvent) -> bool {
         | ChatEvent::Poll { .. }
         | ChatEvent::MessagePinned { .. }
         | ChatEvent::MessageUnpinned { .. }
+        | ChatEvent::Soundboard { .. }
         | ChatEvent::ChannelMembers { .. } => true,
         _ => false,
     }

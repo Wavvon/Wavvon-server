@@ -408,6 +408,33 @@ pub(super) async fn receive(state: &Arc<AppState>, peer: &str, frame: GuestFrame
             .await;
             return;
         }
+        GuestFrame::Soundboard {
+            alliance_id,
+            channel_id,
+            member,
+            roles,
+            clip_id,
+            clip_name,
+            emoji,
+        } => {
+            let caller = ChannelCaller::visitor(member.clone(), peer, &alliance_id, roles);
+            let may = caller
+                .channel_permissions(&state.db, &channel_id)
+                .await
+                .is_ok_and(|p| p.has(permissions::VOICE_SOUNDBOARD_USE));
+            if may {
+                let short = |s: String| s.chars().take(64).collect::<String>();
+                crate::routes::soundboard::announce_played(
+                    state,
+                    channel_id,
+                    short(clip_id),
+                    short(clip_name),
+                    emoji.map(short),
+                    member,
+                );
+            }
+            return;
+        }
     }
     announce(state);
 }

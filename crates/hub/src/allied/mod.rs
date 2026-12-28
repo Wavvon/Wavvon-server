@@ -127,6 +127,17 @@ pub enum GuestFrame {
         roles: Vec<String>,
         typing: bool,
     },
+    /// Someone there played a soundboard clip in a voice room here. The clip
+    /// is their hub's, so its name comes with it.
+    Soundboard {
+        alliance_id: String,
+        channel_id: String,
+        member: String,
+        roles: Vec<String>,
+        clip_id: String,
+        clip_name: String,
+        emoji: Option<String>,
+    },
 }
 
 /// An ally's channel as this hub knows it.
@@ -455,6 +466,33 @@ pub async fn typing(state: &AppState, member: &str, channel_id: &str, typing: bo
         typing,
     };
     state.allied.send_to(&a.remote.hub_key, frame).await;
+}
+
+/// A member played a clip of this hub in an ally's voice room.
+pub async fn soundboard(
+    state: &AppState,
+    member: &str,
+    channel_id: &str,
+    clip_id: String,
+    clip_name: String,
+    emoji: Option<String>,
+) -> Result<(), ApiErr> {
+    let a = access(state, member, channel_id)
+        .await?
+        .ok_or((StatusCode::NOT_FOUND, "Channel not found".to_string()))?;
+    a.permissions
+        .require(crate::permissions::VOICE_SOUNDBOARD_USE)?;
+    let frame = GuestFrame::Soundboard {
+        alliance_id: a.remote.alliance_id.clone(),
+        channel_id: channel_id.to_string(),
+        member: member.to_string(),
+        roles: a.roles,
+        clip_id,
+        clip_name,
+        emoji,
+    };
+    state.allied.send_to(&a.remote.hub_key, frame).await;
+    Ok(())
 }
 
 /// Files and stickers of an ally's channel are read through this hub, so a

@@ -1130,3 +1130,39 @@ async fn cards_search_events_and_the_sidebar_choice_cover_allied_channels() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_visitors_soundboard_clip_is_announced_on_every_hub() {
+    let (a, b, c) = tokio::join!(hub("alfa"), hub("bravo"), hub("charlie"));
+    let (alliance, room) = ally(&a, &[&b, &c], "voice").await;
+    let base = format!("alleati-{alliance}");
+    let (bea, bea_key) = join(&b.url, "Bea").await;
+    let (carl, _) = join(&c.url, "Carl").await;
+    listed(&a, &room, "Bea").await;
+    let clip = crate::soundboard_flow::upload_clip(
+        &b.url,
+        &b.owner,
+        "Tromba",
+        Some("🎺"),
+        crate::soundboard_flow::build_ogg_opus(1_000),
+    )
+    .await;
+    let clip: Value = clip.json().await.unwrap();
+    let path = format!("/soundboard/{}/played", clip["id"].as_str().unwrap());
+    let body = json!({ "channel_id": room });
+    // The channel's to grant, like everything else in it.
+    let (status, _) = call(&b.url, &bea, "POST", &path, body.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let all = ["messages.read", "voice.join", "voice.soundboard.use"];
+    grant(&a, &room, &base, &all).await;
+
+    let mut on_a = socket(&a.url, &a.owner).await;
+    let mut on_c = socket(&c.url, &carl).await;
+    let (status, text) = call(&b.url, &bea, "POST", &path, body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    for ws in [&mut on_a, &mut on_c] {
+        let e = wait_for(ws, "soundboard_played", |_| true).await;
+        assert_eq!(e["public_key"], bea_key);
+        assert_eq!(e["clip_name"], "Tromba");
+    }
+}

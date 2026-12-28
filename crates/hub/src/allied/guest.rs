@@ -40,6 +40,7 @@ const PUBLISHABLE: &[&str] = &[
     "poll_vote_updated",
     "message_pinned",
     "message_unpinned",
+    "soundboard_played",
     "voice_participant_speaking",
     "voice_participant_self_state",
     "channel_members_changed",

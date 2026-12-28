@@ -164,7 +164,7 @@ fn ogg_page(granule: i64, seq: u32, payload: &[u8]) -> Vec<u8> {
     page
 }
 
-fn build_ogg_opus(duration_ms: i64) -> Vec<u8> {
+pub(crate) fn build_ogg_opus(duration_ms: i64) -> Vec<u8> {
     let mut head_payload = Vec::new();
     head_payload.extend_from_slice(b"OpusHead");
     head_payload.push(1); // version
@@ -189,7 +189,7 @@ fn build_ogg_opus(duration_ms: i64) -> Vec<u8> {
     out
 }
 
-async fn upload_clip(
+pub(crate) async fn upload_clip(
     base: &str,
     token: &str,
     name: &str,
