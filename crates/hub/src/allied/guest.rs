@@ -707,6 +707,7 @@ pub(crate) async fn readers(
                 display_name,
                 avatar,
                 online,
+                invisible: status.as_deref() == Some("invisible"),
                 status: status.filter(|_| online),
                 status_custom: status_custom.filter(|_| online),
                 name_color: crate::routes::users::resolve_name_color(

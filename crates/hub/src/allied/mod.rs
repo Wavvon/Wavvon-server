@@ -56,6 +56,9 @@ pub struct LinkedPerson {
     pub display_name: Option<String>,
     pub avatar: Option<String>,
     pub online: bool,
+    /// Shown offline by choice, so not in a voice room either.
+    #[serde(default)]
+    pub invisible: bool,
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]

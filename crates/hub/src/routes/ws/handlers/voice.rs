@@ -491,7 +491,7 @@ pub(in crate::routes::ws) async fn handle_voice_join(
     // An invisible joiner is announced to no one (decisions.md 2026-07-12:
     // shown offline to everyone else). Their own client already got the
     // VoiceJoined reply above, which includes their entry.
-    if !crate::routes::users::is_invisible(&state.db, &cs.public_key).await {
+    if !crate::routes::users::is_invisible(state, &cs.public_key).await {
         let _ = state.voice_event_tx.send((
             channel_id.clone(),
             WsServerMessage::VoiceParticipantJoined {
@@ -693,7 +693,7 @@ pub(in crate::routes::ws) async fn handle_voice_speaking(
     );
     // A speaking indicator for a hidden participant would out them — same
     // gate as the join/leave broadcasts. Their audio still relays.
-    if crate::routes::users::is_invisible(&state.db, &cs.public_key).await {
+    if crate::routes::users::is_invisible(state, &cs.public_key).await {
         return DispatchResult::Continue;
     }
     let _ = state.voice_event_tx.send((
@@ -743,7 +743,7 @@ pub(in crate::routes::ws) async fn handle_voice_self_state(
 /// open.
 async fn announce_self_state(state: &AppState, channel_id: String, public_key: &str) {
     // Same gate as speaking: an invisible participant is not announced.
-    if crate::routes::users::is_invisible(&state.db, public_key).await {
+    if crate::routes::users::is_invisible(state, public_key).await {
         return;
     }
     let (muted, deafened) = state

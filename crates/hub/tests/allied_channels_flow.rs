@@ -1013,6 +1013,56 @@ async fn visit_token(
 }
 
 #[tokio::test]
+async fn an_invisible_visitor_is_in_nobodys_list_of_a_room() {
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (alliance, room) = ally(&a, &[&b], "voice").await;
+    let bea = Identity::generate();
+    let bea_key = bea.public_key_hex();
+    let bea_home = join_as(&b.url, &bea, "Bea").await;
+    let mut on_b = socket(&b.url, &bea_home).await;
+    let mut on_a = socket(&a.url, &a.owner).await;
+    listed(&a, &room, "Bea").await;
+    let status = |s: &str| json!({ "type": "set_status", "status": s, "custom": null });
+    let shown = |online: bool| {
+        let (a, room) = (&a, &room);
+        move || async move {
+            names(a, &a.owner, room)
+                .await
+                .iter()
+                .any(|m| m.0 == "Bea" && m.2 == online)
+        }
+    };
+    eventually("Bea to be online", shown(true)).await;
+    say(&mut on_b, status("invisible")).await;
+    eventually("Bea to be hidden", shown(false)).await;
+
+    let mut in_room = visit(&b, &a, &alliance, &room, &bea).await;
+    say(
+        &mut in_room,
+        json!({ "type": "voice_join", "channel_id": room }),
+    )
+    .await;
+    wait_for(&mut in_room, "voice_joined", |_| true).await;
+    silent(&mut on_a, "voice_participant_joined").await;
+    for h in [&a, &b] {
+        let (_, rooms) = get(&h.url, &h.owner, "/voice/participants").await;
+        assert!(!rooms.to_string().contains(&bea_key), "{rooms}");
+    }
+
+    // Shown again they enter the room, hidden again they leave it.
+    say(&mut on_b, status("online")).await;
+    wait_for(&mut on_a, "voice_participant_joined", |e| {
+        e["participant"]["public_key"] == bea_key
+    })
+    .await;
+    say(&mut on_b, status("invisible")).await;
+    wait_for(&mut on_a, "voice_participant_left", |e| {
+        e["public_key"] == bea_key
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_visitor_asks_for_the_floor_and_gives_it_when_their_role_may() {
     let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
     let (alliance, room) = ally(&a, &[&b], "voice").await;

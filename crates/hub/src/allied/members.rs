@@ -636,17 +636,43 @@ async fn take_people(
         p.avatar = None;
         kept.push(p);
     }
-    let mut guests = state.allied.guests.write().await;
-    let list = guests.entry(peer.to_string()).or_default();
-    if reset {
-        list.clear();
+    let mut turned = Vec::new();
+    {
+        let mut guests = state.allied.guests.write().await;
+        let list = guests.entry(peer.to_string()).or_default();
+        for p in &kept {
+            let was = list.get(&p.public_key).is_some_and(|old| old.invisible);
+            if was != p.invisible {
+                turned.push((p.public_key.clone(), p.invisible));
+            }
+        }
+        if reset {
+            list.clear();
+        }
+        for p in kept {
+            if list.len() < MAX_PEOPLE || list.contains_key(&p.public_key) {
+                list.insert(p.public_key.clone(), p);
+            }
+        }
     }
-    for p in kept {
-        if list.len() < MAX_PEOPLE || list.contains_key(&p.public_key) {
-            list.insert(p.public_key.clone(), p);
+    for (public_key, hidden) in turned {
+        // A member of this hub too is shown as they are here.
+        if crate::routes::users::is_invisible(state, &public_key).await == hidden {
+            crate::routes::ws::hide_from_room(state, &public_key, hidden).await;
         }
     }
     Ok(())
+}
+
+/// Visitors their own hub shows offline by their choice.
+pub(crate) async fn invisible(state: &AppState) -> HashSet<String> {
+    let guests = state.allied.guests.read().await;
+    guests
+        .values()
+        .flat_map(HashMap::values)
+        .filter(|p| p.invisible)
+        .map(|p| p.public_key.clone())
+        .collect()
 }
 
 /// The link to `peer` ended: its members can still read once it is back, so

@@ -2,6 +2,7 @@ mod conn_state;
 mod connection;
 mod handlers;
 mod voice;
+pub(crate) use voice::hide_from_room;
 
 use std::sync::Arc;
 

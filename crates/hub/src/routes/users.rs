@@ -117,8 +117,10 @@ pub(crate) async fn fetch_presence_status(db: &sqlx::PgPool, public_key: &str) -
 
 /// Convenience single-user form of the invisible check used by the voice
 /// participant surfaces (see `invisible_subset`).
-pub(crate) async fn is_invisible(db: &sqlx::PgPool, public_key: &str) -> bool {
-    fetch_presence_status(db, public_key).await.as_deref() == Some("invisible")
+pub(crate) async fn is_invisible(state: &AppState, public_key: &str) -> bool {
+    !invisible_subset(state, std::slice::from_ref(&public_key.to_string()))
+        .await
+        .is_empty()
 }
 
 /// Subset of `keys` whose stored `presence_status` is "invisible". The voice
@@ -127,23 +129,33 @@ pub(crate) async fn is_invisible(db: &sqlx::PgPool, public_key: &str) -> bool {
 /// them from the member roster — decisions.md 2026-07-12 specifies invisible
 /// as "shown offline to everyone else", and the voice participant list was
 /// the flagged known gap. Delivery/voice/relay paths are never filtered:
-/// only what other members are shown changes.
+/// only what other members are shown changes. A visitor's status is kept by
+/// their own hub, which says over the link who is invisible.
 pub(crate) async fn invisible_subset(
-    db: &sqlx::PgPool,
+    state: &AppState,
     keys: &[String],
 ) -> std::collections::HashSet<String> {
     if keys.is_empty() {
         return std::collections::HashSet::new();
     }
-    sqlx::query_scalar::<_, String>(
-        "SELECT public_key FROM users WHERE public_key = ANY($1) AND presence_status = 'invisible'",
+    let members: std::collections::HashMap<String, bool> = sqlx::query_as::<_, (String, bool)>(
+        "SELECT public_key, presence_status IS NOT DISTINCT FROM 'invisible' FROM users
+         WHERE public_key = ANY($1) AND is_member",
     )
     .bind(keys)
-    .fetch_all(db)
+    .fetch_all(&state.db)
     .await
     .unwrap_or_default()
     .into_iter()
-    .collect()
+    .collect();
+    let visiting = crate::allied::members::invisible(state).await;
+    keys.iter()
+        .filter(|k| match members.get(*k) {
+            Some(hidden) => *hidden,
+            None => visiting.contains(*k),
+        })
+        .cloned()
+        .collect()
 }
 
 #[derive(Serialize)]

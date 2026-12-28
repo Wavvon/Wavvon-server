@@ -1025,7 +1025,7 @@ pub async fn leave_voice(state: &AppState, public_key: &str, channel_id: &str) {
     // announce them leaving either (a Left for someone who toggled invisible
     // mid-call was already emitted by handle_set_status). Same gate as the
     // join broadcast.
-    if !crate::routes::users::is_invisible(&state.db, public_key).await {
+    if !crate::routes::users::is_invisible(state, public_key).await {
         let _ = state.voice_event_tx.send((
             channel_id.to_string(),
             WsServerMessage::VoiceParticipantLeft {

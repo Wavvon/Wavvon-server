@@ -38,7 +38,7 @@ pub async fn voice_channel_participants(
         }
     }
     let key_vec: Vec<String> = all_keys.iter().cloned().collect();
-    let invisible = crate::routes::users::invisible_subset(&state.db, &key_vec).await;
+    let invisible = crate::routes::users::invisible_subset(&state, &key_vec).await;
 
     struct UserInfo {
         display_name: Option<String>,
