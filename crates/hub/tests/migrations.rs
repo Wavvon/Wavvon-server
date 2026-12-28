@@ -858,3 +858,47 @@ async fn at_most_one_hub_theme_is_in_use() {
     insert("a").await.unwrap();
     assert!(insert("b").await.is_err());
 }
+
+#[tokio::test]
+async fn step_70_lets_whoever_may_join_an_allied_room_share_in_it() {
+    let (pool, _guard) = common::create_test_db().await;
+    for sql in [
+        "INSERT INTO users (public_key, first_seen_at, last_seen_at) VALUES ('u', 1, 1)",
+        "INSERT INTO alliances (id, name, created_by, created_at) VALUES ('al', 'Al', 'u', 1)",
+        "INSERT INTO channels (id, name, created_by, created_at) VALUES
+           ('open', 'v1', 'u', 1), ('shut', 'v2', 'u', 1)",
+        "INSERT INTO channel_alliance_overwrites
+           (channel_id, alliance_id, role_id, permission, allow, created_at) VALUES
+           ('open', 'al', 'alleati-al', 'voice.join', TRUE, 1),
+           ('shut', 'al', 'alleati-al', 'voice.join', FALSE, 1)",
+        "ALTER TABLE messages DROP COLUMN author_hub",
+        "ALTER TABLE alliances ADD COLUMN people_visible BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE users ADD COLUMN findable_by_allies BOOLEAN NOT NULL DEFAULT FALSE",
+        "UPDATE schema_version SET version = 69",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+
+    let granted: Vec<(String, String)> = sqlx::query_as(
+        "SELECT channel_id, permission FROM channel_alliance_overwrites
+         WHERE allow ORDER BY permission",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let of_open = |p: &str| ("open".to_string(), p.to_string());
+    assert_eq!(
+        granted,
+        ["voice.camera", "voice.join", "voice.screen_share"].map(of_open)
+    );
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::TEXT FROM information_schema.columns
+         WHERE column_name IN ('author_hub', 'people_visible', 'findable_by_allies')
+           AND table_name IN ('messages', 'alliances', 'users')",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(columns, ["author_hub"]);
+}

@@ -2523,6 +2523,11 @@ try {
       }
     });
 
+    await scenario("hub 1 learns of the channel hub 2 shares", () => eventually(async () => {
+      const list = await json(`${hubs[0].url}/alliances/${ln.alliance}/channels`, { headers: as(0) });
+      checkEq(list.body.length, 2, "both shared channels");
+    }));
+
     await scenario("the hubs advertise links.names", async () => {
       const info = await json(`${hubs[2].url}/info`);
       check(info.body.capabilities.includes("links.names"),
@@ -2907,14 +2912,6 @@ try {
       const shared = async (i, name, channel_type) => {
         const c = await ok(i, ownerTokens[i], "POST", "/channels", { name, channel_type });
         await ok(i, ownerTokens[i], "POST", `/alliances/${w.alliance}/channels`, { channel_id: c.id });
-        // Opening posts is granted per forum, to the hub's members and to allies alike.
-        if (channel_type === "forum") {
-          for (const role of ["builtin-everyone", `alleati-${w.alliance}`]) {
-            await ok(i, ownerTokens[i], "PUT", `/channels/${c.id}/permissions/${role}`, {
-              allow: ["messages.read", "messages.send", "forum.posts.create"], deny: [],
-            });
-          }
-        }
         return c.id;
       };
       w.room = await shared(0, "square", "text");

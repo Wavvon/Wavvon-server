@@ -126,8 +126,8 @@ pub async fn share_channel(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
     .rows_affected();
 
-    // What the old per-share policies defaulted to, as ordinary permissions of
-    // the base role: read, write and join voice. Only when the channel has
+    // What every member starts with (`seed_everyone_defaults`), as ordinary
+    // permissions of the base role, and their own hub's stickers. Only when the channel has
     // nothing set for the alliance yet, so a share that is added again never
     // undoes what its owner chose.
     if inserted > 0 {
@@ -135,7 +135,10 @@ pub async fn share_channel(
         let defaults = vec![
             permissions::MESSAGES_READ.to_string(),
             permissions::MESSAGES_SEND.to_string(),
+            permissions::FORUM_POSTS_CREATE.to_string(),
             permissions::VOICE_JOIN.to_string(),
+            permissions::VOICE_SCREEN_SHARE.to_string(),
+            permissions::VOICE_CAMERA.to_string(),
             permissions::EVENTS_CREATE.to_string(),
             permissions::STICKERS_EXTERNAL.to_string(),
         ];

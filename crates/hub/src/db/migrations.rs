@@ -1549,6 +1549,22 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             ] {
                 sqlx::query(drop).execute(&mut *conn).await?;
             }
+            // A visitor could not share a screen or a camera before, so no
+            // owner has decided about it: whoever may join a room may, as a
+            // member may.
+            for perm in [VOICE_SCREEN_SHARE, VOICE_CAMERA] {
+                sqlx::query(
+                    "INSERT INTO channel_alliance_overwrites
+                         (channel_id, alliance_id, role_id, permission, allow, created_at)
+                     SELECT channel_id, alliance_id, role_id, $1, TRUE, created_at
+                     FROM channel_alliance_overwrites
+                     WHERE permission = 'voice.join' AND allow
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(perm)
+                .execute(&mut *conn)
+                .await?;
+            }
             // A visit is to one room, and someone may have two open.
             for change in [
                 "DELETE FROM alliance_voice_visitors",

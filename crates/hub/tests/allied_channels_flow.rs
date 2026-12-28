@@ -520,10 +520,6 @@ async fn several_forums_work_like_a_forum_at_home() {
     // Another forum in the same alliance, on another hub.
     let raids = share(&b, &alliance, "forum").await;
     tokio::join!(reachable(&a, &raids), reachable(&c, &raids));
-    let base = format!("alleati-{alliance}");
-    let may = ["messages.read", "messages.send", "forum.posts.create"];
-    grant(&a, &builds, &base, &may).await;
-    grant(&b, &raids, &base, &may).await;
     let (carl, carl_key) = join(&c.url, "Carl").await;
     let (bea, _) = join(&b.url, "Bea").await;
     let mut on_b = socket(&b.url, &bea).await;
@@ -934,7 +930,9 @@ async fn a_voice_room_shows_who_is_in_it_and_a_visitor_shares_screen_and_camera(
     say(&mut in_room, speak(false)).await;
     wait_for(&mut on_c, "voice_participant_speaking", |_| true).await;
 
-    // Sharing and the camera are the channel's to grant.
+    // Sharing and the camera are the channel's to grant, and granted from the
+    // start like a member's.
+    grant(&a, &room, &base, &["messages.read", "voice.join"]).await;
     let share = json!({ "type": "screen_share_start", "channel_id": room, "stream_id": "s1",
         "kind": "screen", "mime": "video/webm", "has_audio": false });
     say(&mut in_room, share.clone()).await;
