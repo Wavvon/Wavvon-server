@@ -31,6 +31,8 @@ pub(crate) struct EffectiveChannelRow {
     pub channel_type: String,
     pub is_category: bool,
     pub parent_id: Option<String>,
+    #[sqlx(flatten)]
+    pub look: crate::routes::alliance_models::ChannelLook,
 }
 
 #[derive(sqlx::FromRow)]

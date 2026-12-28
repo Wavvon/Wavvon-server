@@ -1398,6 +1398,10 @@ async fn a_shared_banner_is_listed_with_its_type() {
     assert_eq!(resp.status(), 200);
 
     let shared = get_shared_channels(&client, &hub_url, &token, &alliance.id).await;
+    assert_eq!(
+        shared[0].look.banner_url.as_deref(),
+        Some("https://example.com/banner.png")
+    );
     assert_eq!(shared.len(), 1);
     assert_eq!(shared[0].channel_type, "banner");
     assert!(!shared[0].is_category);

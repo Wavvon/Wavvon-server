@@ -45,6 +45,29 @@ pub struct ShareChannelRequest {
     pub include_descendants: bool,
 }
 
+/// How a channel looks, wherever it is listed.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, sqlx::FromRow)]
+#[serde(default)]
+pub struct ChannelLook {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_icon_svg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub banner_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub banner_file_id: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub forum_require_tag: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub nsfw: bool,
+    pub slowmode_secs: i32,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SharedChannelResponse {
     pub channel_id: String,
@@ -63,6 +86,8 @@ pub struct SharedChannelResponse {
     /// Whether this entry is a container (category) rather than a leaf.
     #[serde(default)]
     pub is_category: bool,
+    #[serde(flatten)]
+    pub look: ChannelLook,
     /// The owning hub did not answer: this entry is the last list it gave,
     /// so the channel stays visible but cannot be used (Wavvon-server#729).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

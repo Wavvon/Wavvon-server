@@ -89,6 +89,7 @@ async fn shared_with(
                     channel_type: c.channel_type,
                     parent_id: c.parent_id,
                     is_category: c.is_category,
+                    look: c.look,
                     unreachable: false,
                     accessible: true,
                     shown: true,

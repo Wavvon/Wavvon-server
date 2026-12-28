@@ -44,13 +44,16 @@ pub(crate) async fn effective_shared_channels(
             JOIN shared_tree t ON c.parent_id = t.id
             WHERE t.include_descendants AND t.depth < 32
         )
-        SELECT id, name, channel_type, is_category, parent_id
+        SELECT c.id, c.name, c.channel_type, c.is_category, c.parent_id,
+               c.description, c.icon, c.color, c.custom_icon_svg, c.banner_url,
+               c.banner_file_id, c.forum_require_tag, c.nsfw, c.slowmode_secs
         FROM (
-            SELECT DISTINCT ON (id) id, name, channel_type, is_category, parent_id, display_order, depth
+            SELECT DISTINCT ON (id) id, depth
             FROM shared_tree
             ORDER BY id, depth
         ) ranked
-        ORDER BY depth, display_order",
+        JOIN channels c ON c.id = ranked.id
+        ORDER BY ranked.depth, c.display_order",
     )
     .bind(alliance_id)
     .fetch_all(db)
@@ -206,6 +209,7 @@ pub async fn list_shared_channels(
             channel_type: r.channel_type,
             parent_id: r.parent_id,
             is_category: r.is_category,
+            look: r.look,
             unreachable: false,
             accessible: true,
             shown: true,

@@ -1119,4 +1119,14 @@ async fn cards_search_events_and_the_sidebar_choice_cover_allied_channels() {
     let (s, _) = call(&c.url, &carl, "PUT", &choice, json!({ "shown": false })).await;
     assert!(s.is_success(), "{s}");
     assert_eq!(visible(get(&c.url, &carl, &list).await.1), false);
+
+    // How the channel looks follows its owner.
+    let look = json!({ "description": "Raid nights", "icon": "🐉" });
+    let (s, e) = call(&a.url, &a.owner, "PATCH", &format!("/channels/{ch}"), look).await;
+    assert!(s.is_success(), "{e}");
+    eventually("the new description to reach the ally", || async {
+        let (_, v) = get(&c.url, &carl, &list).await;
+        v[0]["description"] == "Raid nights" && v[0]["icon"] == "🐉"
+    })
+    .await;
 }
