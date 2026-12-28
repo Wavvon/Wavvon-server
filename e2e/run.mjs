@@ -204,18 +204,20 @@ try {
     });
 
     await scenario("hub B sees hub A's shared channel over federation", async () => {
-      const shared = await json(
-        `${state.hubB.url}/alliances/${state.allianceId}/channels`,
-        { headers: { Authorization: `Bearer ${state.tokenB}` } },
-      );
-      checkEq(shared.status, 200, `list shared channels from B: ${JSON.stringify(shared.body)}`);
-      const remote = shared.body.find((c) => c.channel_id === state.channelA);
-      check(
-        remote,
-        `hub B must see A's channel through federation, got ${JSON.stringify(shared.body)}`,
-      );
-      checkEq(remote.hub_public_key, (await json(`${state.hubA.url}/info`)).body.public_key,
-        "the shared entry must be attributed to hub A");
+      await eventually(async () => {
+        const shared = await json(
+          `${state.hubB.url}/alliances/${state.allianceId}/channels`,
+          { headers: { Authorization: `Bearer ${state.tokenB}` } },
+        );
+        checkEq(shared.status, 200, `list shared channels from B: ${JSON.stringify(shared.body)}`);
+        const remote = shared.body.find((c) => c.channel_id === state.channelA);
+        check(
+          remote,
+          `hub B must see A's channel through federation, got ${JSON.stringify(shared.body)}`,
+        );
+        checkEq(remote.hub_public_key, (await json(`${state.hubA.url}/info`)).body.public_key,
+          "the shared entry must be attributed to hub A");
+      });
     });
   }
 
