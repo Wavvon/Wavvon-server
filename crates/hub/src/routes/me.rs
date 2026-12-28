@@ -129,12 +129,12 @@ fn empty_row() -> MeProfileRow {
     )
 }
 
-async fn is_findable(db: &sqlx::PgPool, pk: &str) -> Result<(bool, bool), (StatusCode, String)> {
-    sqlx::query_as("SELECT findable_by_allies, widget_hidden FROM users WHERE public_key = $1")
+async fn is_widget_hidden(db: &sqlx::PgPool, pk: &str) -> Result<bool, (StatusCode, String)> {
+    sqlx::query_scalar("SELECT widget_hidden FROM users WHERE public_key = $1")
         .bind(pk)
         .fetch_optional(db)
         .await
-        .map(|v| v.unwrap_or((false, false)))
+        .map(|v| v.unwrap_or(false))
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))
 }
 
@@ -190,7 +190,7 @@ pub async fn me(
 
     let roles = fetch_user_roles(&state.db, &user.public_key).await?;
 
-    let (findable_by_allies, widget_hidden) = is_findable(&state.db, &user.public_key).await?;
+    let widget_hidden = is_widget_hidden(&state.db, &user.public_key).await?;
     let hidden_badges = fetch_hidden_badges(&state.db, &user.public_key).await?;
     Ok(Json(MeResponse {
         public_key: user.public_key,
@@ -204,7 +204,6 @@ pub async fn me(
         cover,
         favorite_hubs: parse_favorite_hubs(&favorite_hubs),
         show_hubs: show_hubs.unwrap_or(false),
-        findable_by_allies,
         widget_hidden,
         approval_status,
         roles,
@@ -463,14 +462,6 @@ pub async fn update_me(
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     }
-    if let Some(findable) = req.findable_by_allies {
-        sqlx::query("UPDATE users SET findable_by_allies = $1 WHERE public_key = $2")
-            .bind(findable)
-            .bind(pk)
-            .execute(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    }
     if let Some(ref birthday) = req.birthday {
         update_text_field(&state.db, pk, "birthday", birthday, usize::MAX, "birthday").await?;
     }
@@ -539,7 +530,7 @@ pub async fn update_me(
         json,
     ));
 
-    let (findable_by_allies, widget_hidden) = is_findable(&state.db, &user.public_key).await?;
+    let widget_hidden = is_widget_hidden(&state.db, &user.public_key).await?;
     let hidden_badges = fetch_hidden_badges(&state.db, pk).await?;
     Ok(Json(MeResponse {
         public_key: user.public_key,
@@ -553,7 +544,6 @@ pub async fn update_me(
         cover,
         favorite_hubs: parse_favorite_hubs(&favorite_hubs),
         show_hubs: show_hubs.unwrap_or(false),
-        findable_by_allies,
         widget_hidden,
         approval_status,
         roles,
@@ -683,9 +673,6 @@ pub struct MeResponse {
     /// Ids of badges hidden from other members on this card.
     #[serde(default)]
     pub hidden_badges: Vec<String>,
-    /// Listed to allied hubs' members (alliance-member-discovery.md). Off by default.
-    #[serde(default)]
-    pub findable_by_allies: bool,
     /// Left out of the hub's public online widget, whatever its mode.
     #[serde(default)]
     pub widget_hidden: bool,
@@ -737,8 +724,6 @@ pub struct UpdateMeRequest {
     /// Full replacement of the hidden-badge ids; `[]` unhides all.
     #[serde(default)]
     pub hidden_badges: Option<Vec<String>>,
-    #[serde(default)]
-    pub findable_by_allies: Option<bool>,
     #[serde(default)]
     pub widget_hidden: Option<bool>,
     /// "MM-DD", never a year. Empty string clears it. Rejected with 400 when

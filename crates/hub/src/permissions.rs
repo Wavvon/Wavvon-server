@@ -326,7 +326,26 @@ pub struct UserPermissions {
     pub is_owner: bool,
 }
 
+/// Whether `public_key` is a member of this hub.
+pub async fn is_member(db: &PgPool, public_key: &str) -> Result<bool, (StatusCode, String)> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE public_key = $1 AND is_member)")
+        .bind(public_key)
+        .fetch_one(db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))
+}
+
 impl UserPermissions {
+    /// Someone who may do nothing.
+    pub fn none() -> Self {
+        Self {
+            roles: Vec::new(),
+            effective: HashSet::new(),
+            max_priority: 0,
+            is_owner: false,
+        }
+    }
+
     pub fn has(&self, permission: &str) -> bool {
         self.is_owner || self.effective.contains(permission)
     }
@@ -717,6 +736,59 @@ pub async fn visitor_channel_permissions(
         max_priority: 0,
         is_owner: false,
     })
+}
+
+/// The members of this hub who may read `channel_id`. Answered once per set of
+/// roles rather than once per member.
+pub async fn readers_of(
+    db: &PgPool,
+    channel_id: &str,
+) -> Result<Vec<String>, (StatusCode, String)> {
+    let err = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
+    let members: Vec<(String, Vec<String>)> = sqlx::query_as(
+        "SELECT u.public_key, COALESCE(ARRAY_AGG(mr.role_id ORDER BY mr.role_id)
+                                       FILTER (WHERE mr.role_id IS NOT NULL), '{}')
+         FROM users u
+         LEFT JOIN member_roles mr ON mr.user_public_key = u.public_key
+         WHERE u.is_member
+           AND NOT EXISTS (SELECT 1 FROM bans b WHERE b.target_public_key = u.public_key)
+         GROUP BY u.public_key",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(err)?;
+    let banned: HashSet<String> =
+        sqlx::query_scalar("SELECT target_public_key FROM channel_bans WHERE channel_id = $1")
+            .bind(channel_id)
+            .fetch_all(db)
+            .await
+            .map_err(err)?
+            .into_iter()
+            .collect();
+    let chain = ancestor_chain(db, channel_id).await?;
+    let mut answers: HashMap<Vec<String>, bool> = HashMap::new();
+    let mut out = Vec::new();
+    for (public_key, roles) in members {
+        let owner = roles.iter().any(|r| r == BUILTIN_OWNER_ROLE_ID);
+        if !owner && banned.contains(&public_key) {
+            continue;
+        }
+        let reads = match answers.get(&roles) {
+            Some(r) => *r,
+            None => {
+                let ids: Vec<&str> = roles.iter().map(String::as_str).collect();
+                let base = fetch_permissions(db, &ids).await?;
+                let rows = fetch_overwrites(db, &chain, &roles).await?;
+                let r = owner || fold_overwrites(&base, &chain, &rows).contains(MESSAGES_READ);
+                answers.insert(roles, r);
+                r
+            }
+        };
+        if reads {
+            out.push(public_key);
+        }
+    }
+    Ok(out)
 }
 
 /// Returns the set of channel ids (of every channel currently in the

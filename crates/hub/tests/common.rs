@@ -417,6 +417,8 @@ pub fn base_state(db: PgPool) -> AppState {
         chat_tx,
         federation_client: FederationClient::new(),
         peer_tokens: RwLock::new(HashMap::new()),
+        link_client: wavvon_hub::state::link_client(),
+        allied: Default::default(),
         voice_channels: RwLock::new(HashMap::new()),
         voice_last_active: RwLock::new(HashMap::new()),
         voice_self_state: RwLock::new(HashMap::new()),

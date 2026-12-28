@@ -205,6 +205,15 @@ pub(super) async fn handle_socket(
         let _ = ws_tx.send(Message::Text(hello.to_string().into())).await;
     }
 
+    let mut allied_changed = state.allied.watch();
+    let allied_channels = if is_mini_app || alliance_voice_channel.is_some() {
+        Default::default()
+    } else {
+        crate::allied::readable(&state, &public_key).await
+    };
+    let mut subscribed = subscribed;
+    subscribed.extend(allied_channels.iter().cloned());
+
     let mut cs = ConnState::new(
         public_key.clone(),
         is_app,
@@ -212,6 +221,7 @@ pub(super) async fn handle_socket(
         alliance_voice_channel,
         session_id.clone(),
         subscribed,
+        allied_channels,
         my_conversations,
     );
 
@@ -304,6 +314,11 @@ pub(super) async fn handle_socket(
                             } = &event {
                                 if sender_key == &cs.public_key { continue; }
                             }
+                            if let crate::routes::chat_models::ChatEvent::Allied {
+                                actor: Some(actor), ..
+                            } = &event {
+                                if actor == &cs.public_key { continue; }
+                            }
                             // New message: ephemeral visibility filter.
                             if let crate::routes::chat_models::ChatEvent::New {
                                 message: ref m, ..
@@ -371,6 +386,16 @@ pub(super) async fn handle_socket(
                     }
                     Err(_) => break,
                 }
+            }
+
+            // ── Channels of allied hubs came, went or changed grants ──────
+            Ok(()) = allied_changed.changed(), if !is_mini_app && cs.alliance_voice_channel.is_none() => {
+                let readable = crate::allied::readable(&state, &cs.public_key).await;
+                for ch in cs.allied_channels.difference(&readable) {
+                    cs.subscribed.remove(ch);
+                }
+                cs.subscribed.extend(readable.iter().cloned());
+                cs.allied_channels = readable;
             }
 
             // ── Bot-targeted push messages ────────────────────────────────
@@ -1095,7 +1120,7 @@ pub async fn leave_voice(state: &AppState, public_key: &str, channel_id: &str) {
 /// the authorization, the same exception the voice-join gate makes.
 async fn recheck_access(cs: &mut ConnState, state: &Arc<AppState>) {
     let mut lost = Vec::new();
-    for ch in cs.subscribed.iter() {
+    for ch in cs.subscribed.difference(&cs.allied_channels) {
         let may_read = crate::permissions::channel_permissions(&state.db, &cs.public_key, ch)
             .await
             .is_ok_and(|p| p.has(crate::permissions::MESSAGES_READ));

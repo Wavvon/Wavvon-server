@@ -138,6 +138,19 @@ pub fn vouched_member(headers: &HeaderMap) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+/// The member's name, percent-encoded since a header is ASCII.
+pub const VOUCH_NAME_HEADER: &str = "x-wavvon-alliance-name";
+
+pub fn vouched_name(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(VOUCH_NAME_HEADER)?.to_str().ok()?;
+    let name = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .ok()?;
+    let name: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 pub fn vouched_alliance(headers: &HeaderMap) -> Option<String> {
     headers
         .get(VOUCH_ALLIANCE_HEADER)

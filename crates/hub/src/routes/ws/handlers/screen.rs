@@ -25,6 +25,14 @@ pub(in crate::routes::ws) async fn handle_subscribe(
     // ws/connection.rs -- a channel the caller can't effectively
     // MESSAGES_READ must never be inserted into `subscribed`, or its live
     // messages/edits/typing/reactions/pins would leak over this connection.
+    // An ally's channel is unknown to the permission tables here, and its own
+    // grants decided already.
+    if state.allied.knows(&channel_id).await {
+        if cs.allied_channels.contains(&channel_id) {
+            cs.subscribed.insert(channel_id);
+        }
+        return DispatchResult::Continue;
+    }
     let can_read =
         match crate::permissions::channel_permissions(&state.db, &cs.public_key, &channel_id).await
         {

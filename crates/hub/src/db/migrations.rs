@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 69;
+pub const SCHEMA_VERSION: i32 = 70;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1528,6 +1528,48 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             sqlx::query("ALTER TABLE messages ADD COLUMN IF NOT EXISTS poll_id TEXT")
                 .execute(&mut *conn)
                 .await?;
+        }
+        70 => {
+            // What a visitor writes is stored as theirs, with the allied hub it
+            // came through (#775). NULL is this hub, as in posts.author_hub.
+            for table in ["messages", "polls", "hub_events"] {
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS author_hub TEXT"
+                ))
+                .execute(&mut *conn)
+                .await?;
+            }
+            // Who is in a shared channel is in its member list; there is no
+            // separate consent to be found by allies.
+            for drop in [
+                "ALTER TABLE alliances DROP COLUMN IF EXISTS people_visible",
+                "ALTER TABLE users DROP COLUMN IF EXISTS findable_by_allies",
+                "ALTER TABLE hub_events DROP COLUMN IF EXISTS relayed_by",
+                "ALTER TABLE hub_events DROP COLUMN IF EXISTS relayed_label",
+            ] {
+                sqlx::query(drop).execute(&mut *conn).await?;
+            }
+            // The list now carries the grants too; an ally sends it again.
+            sqlx::query("DELETE FROM alliance_peer_channels")
+                .execute(&mut *conn)
+                .await?;
+            // Only that there is one: the message stays on the ally's hub. Ids
+            // come from the same sequence, so both lists page as one.
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS allied_notifications (
+                     id BIGINT PRIMARY KEY DEFAULT nextval('notifications_id_seq'),
+                     recipient TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     hub_public_key TEXT NOT NULL,
+                     channel_id TEXT NOT NULL,
+                     message_id TEXT NOT NULL,
+                     sender TEXT NOT NULL,
+                     created_at BIGINT NOT NULL,
+                     UNIQUE (recipient, message_id)
+                 )",
+            )
+            .execute(&mut *conn)
+            .await?;
         }
         _ => unreachable!("no schema step {version}"),
     }
@@ -3292,20 +3334,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
     let _ = sqlx::query("ALTER TABLE bans ADD COLUMN expires_at BIGINT")
         .execute(pool)
         .await;
-
-    // Alliance member discovery (alliance-member-discovery.md §2): two consent
-    // switches, both off. The alliance one is the manager's, the member one is
-    // the person's; a member is listed to allies only when both are on.
-    let _ = sqlx::query(
-        "ALTER TABLE alliances ADD COLUMN people_visible BOOLEAN NOT NULL DEFAULT FALSE",
-    )
-    .execute(pool)
-    .await;
-    let _ = sqlx::query(
-        "ALTER TABLE users ADD COLUMN findable_by_allies BOOLEAN NOT NULL DEFAULT FALSE",
-    )
-    .execute(pool)
-    .await;
 
     let _ = sqlx::query("ALTER TABLE invites ADD COLUMN grant_role_id TEXT REFERENCES roles(id)")
         .execute(pool)

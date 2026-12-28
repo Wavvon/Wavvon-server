@@ -1,0 +1,427 @@
+//! Channels of allied hubs, used from this one as if they were its own
+//! (alliance-channels.md).
+//!
+//! - [`guest`]: this hub's link to each ally, on which the ally publishes what
+//!   happens in the channels it shares.
+//! - [`owner`]: the other end, for the channels this hub shares.
+//! - [`forward`]: a member's request about an ally's channel, passed on to it.
+//! - [`members`]: who can read a channel, over every hub of the alliance.
+
+pub mod forward;
+pub mod guest;
+pub mod members;
+pub mod owner;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::{broadcast, watch, RwLock};
+
+use crate::permissions::{self, OverwriteRow, UserPermissions};
+use crate::routes::alliance_models::SharedChannelResponse;
+use crate::state::AppState;
+
+type ApiErr = (StatusCode, String);
+
+/// One alliance permission row, as its owner stores it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Grant {
+    pub channel_id: String,
+    pub role_id: String,
+    pub permission: String,
+    pub allow: bool,
+}
+
+/// A shared channel with what is needed to fold a visitor's permissions in it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct LinkedChannel {
+    pub info: SharedChannelResponse,
+    /// The channel and its ancestors, root first.
+    pub chain: Vec<String>,
+    pub grants: Vec<Grant>,
+}
+
+/// A member of the guest hub, as that hub presents them.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct LinkedPerson {
+    pub public_key: String,
+    pub display_name: Option<String>,
+    pub avatar: Option<String>,
+    pub online: bool,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub status_custom: Option<String>,
+    /// Alliance id to the alliance roles they hold in it.
+    pub alliances: BTreeMap<String, Vec<String>>,
+}
+
+/// What the owner of the channels sends.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OwnerFrame {
+    /// Every channel shared with this hub, by alliance. Replaces the last one.
+    Channels {
+        hub_name: String,
+        alliances: BTreeMap<String, Vec<LinkedChannel>>,
+        /// The hubs in each alliance, so a new one is learned of at once.
+        members: BTreeMap<String, Vec<String>>,
+    },
+    /// Something that happened in a channel: the envelope this hub's own
+    /// clients got. `actor` is who caused it, where they must not hear it back.
+    Event {
+        channel_id: String,
+        #[serde(default)]
+        actor: Option<String>,
+        event: Value,
+    },
+    /// A message mentions or answers one of the guest hub's members.
+    Notify {
+        channel_id: String,
+        member: String,
+        message_id: String,
+        sender: String,
+        created_at: i64,
+        kind: String,
+    },
+    /// Events were lost: whatever shows a channel has to read it again.
+    Resync,
+}
+
+/// What the guest hub sends.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GuestFrame {
+    /// Members who can read something shared here. `reset` starts a new list.
+    People {
+        reset: bool,
+        people: Vec<LinkedPerson>,
+    },
+    /// Someone no longer on the list.
+    PersonGone { public_key: String },
+    Typing {
+        alliance_id: String,
+        channel_id: String,
+        member: String,
+        roles: Vec<String>,
+        typing: bool,
+    },
+}
+
+/// An ally's channel as this hub knows it.
+#[derive(Clone, Debug)]
+pub struct Remote {
+    pub alliance_id: String,
+    pub hub_key: String,
+    pub hub_url: String,
+    pub hub_name: String,
+    pub channel: LinkedChannel,
+}
+
+impl Remote {
+    fn listed(&self, up: bool) -> SharedChannelResponse {
+        SharedChannelResponse {
+            hub_name: self.hub_name.clone(),
+            hub_public_key: self.hub_key.clone(),
+            unreachable: !up,
+            ..self.channel.info.clone()
+        }
+    }
+
+    /// The permissions `roles` give a visitor here, folded as the owner does.
+    fn fold(&self, roles: &[String]) -> UserPermissions {
+        let base = permissions::alliance_base_role_id(&self.alliance_id);
+        let rows: Vec<OverwriteRow> = self
+            .channel
+            .grants
+            .iter()
+            .filter(|g| g.role_id == base || roles.contains(&g.role_id))
+            .map(|g| OverwriteRow {
+                channel_id: g.channel_id.clone(),
+                role_id: g.role_id.clone(),
+                permission: g.permission.clone(),
+                allow: g.allow,
+            })
+            .collect();
+        let mut effective =
+            permissions::fold_overwrites(&Default::default(), &self.channel.chain, &rows);
+        effective.retain(|p| permissions::alliance_grantable(p));
+        UserPermissions {
+            effective,
+            ..UserPermissions::none()
+        }
+    }
+}
+
+/// One allied hub's channels and whether its link is up.
+#[derive(Default)]
+struct Ally {
+    up: bool,
+    channels: Vec<Arc<Remote>>,
+    /// To the task holding the link.
+    out: Option<tokio::sync::mpsc::Sender<GuestFrame>>,
+}
+
+pub struct Allied {
+    /// By the ally's public key.
+    allies: RwLock<HashMap<String, Ally>>,
+    /// On the owner's side: the people each guest hub presents.
+    guests: RwLock<HashMap<String, HashMap<String, LinkedPerson>>>,
+    /// Moves whenever shares, permissions, roles or members may have changed.
+    changed: watch::Sender<u64>,
+    /// Frames for one linked hub, by its key.
+    notify: broadcast::Sender<(String, OwnerFrame)>,
+    /// A change of the member lists is waiting to be announced.
+    announcing: AtomicBool,
+}
+
+impl Default for Allied {
+    fn default() -> Self {
+        Self {
+            allies: RwLock::default(),
+            guests: RwLock::default(),
+            changed: watch::channel(0).0,
+            notify: broadcast::channel(256).0,
+            announcing: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Allied {
+    /// Something an alliance depends on may have changed: links send again what
+    /// differs, sockets work out again what they may read.
+    pub fn touch(&self) {
+        self.changed.send_modify(|v| *v += 1);
+    }
+
+    pub fn watch(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    /// Whether `channel_id` is an ally's channel.
+    pub async fn knows(&self, channel_id: &str) -> bool {
+        self.allies.read().await.values().any(|a| {
+            a.channels
+                .iter()
+                .any(|r| r.channel.info.channel_id == channel_id)
+        })
+    }
+
+    /// The channels allies share into `alliance_id`, and whether their hub is
+    /// linked now.
+    pub async fn shared_into(&self, alliance_id: &str) -> Vec<SharedChannelResponse> {
+        self.into_alliance(alliance_id)
+            .await
+            .into_iter()
+            .map(|(r, up)| r.listed(up))
+            .collect()
+    }
+
+    async fn into_alliance(&self, alliance_id: &str) -> Vec<(Arc<Remote>, bool)> {
+        let allies = self.allies.read().await;
+        let mut hubs: Vec<_> = allies.iter().collect();
+        hubs.sort_by_key(|(key, _)| key.as_str());
+        hubs.into_iter()
+            .flat_map(|(_, ally)| ally.channels.iter().map(|r| (r.clone(), ally.up)))
+            .filter(|(r, _)| r.alliance_id == alliance_id)
+            .collect()
+    }
+
+    async fn remotes(&self, channel_id: &str) -> Vec<Arc<Remote>> {
+        self.allies
+            .read()
+            .await
+            .values()
+            .flat_map(|a| a.channels.iter())
+            .filter(|r| r.channel.info.channel_id == channel_id)
+            .cloned()
+            .collect()
+    }
+
+    pub async fn in_alliance(&self, alliance_id: &str, channel_id: &str) -> Option<Arc<Remote>> {
+        self.remotes(channel_id)
+            .await
+            .into_iter()
+            .find(|r| r.alliance_id == alliance_id)
+    }
+
+    async fn all_remotes(&self) -> Vec<Arc<Remote>> {
+        self.allies
+            .read()
+            .await
+            .values()
+            .flat_map(|a| a.channels.iter().cloned())
+            .collect()
+    }
+
+    async fn send_to(&self, hub_key: &str, frame: GuestFrame) {
+        let out = self
+            .allies
+            .read()
+            .await
+            .get(hub_key)
+            .and_then(|a| a.out.clone());
+        if let Some(out) = out {
+            let _ = out.try_send(frame);
+        }
+    }
+}
+
+/// How `member` reaches an ally's channel: through which alliance, and what
+/// they may do there. A channel shared into two alliances is reached through
+/// the one that allows more.
+pub struct Access {
+    pub remote: Arc<Remote>,
+    pub roles: Vec<String>,
+    pub permissions: UserPermissions,
+}
+
+/// `None` when no ally shares `channel_id`.
+pub async fn access(
+    state: &AppState,
+    member: &str,
+    channel_id: &str,
+) -> Result<Option<Access>, ApiErr> {
+    let mut best: Option<Access> = None;
+    for remote in state.allied.remotes(channel_id).await {
+        let roles =
+            crate::routes::alliances::vouch_roles(&state.db, &remote.alliance_id, member).await?;
+        let permissions = remote.fold(&roles);
+        if best
+            .as_ref()
+            .is_none_or(|b| permissions.effective.len() > b.permissions.effective.len())
+        {
+            best = Some(Access {
+                remote,
+                roles,
+                permissions,
+            });
+        }
+    }
+    Ok(best)
+}
+
+/// The allies' channels in `alliance_id`, as `member` finds them.
+pub async fn listed_for(
+    state: &AppState,
+    member: &str,
+    alliance_id: &str,
+) -> Result<Vec<SharedChannelResponse>, ApiErr> {
+    let roles = crate::routes::alliances::vouch_roles(&state.db, alliance_id, member).await?;
+    Ok(state
+        .allied
+        .into_alliance(alliance_id)
+        .await
+        .into_iter()
+        .map(|(r, up)| {
+            let p = r.fold(&roles);
+            SharedChannelResponse {
+                accessible: p.has(permissions::MESSAGES_READ) || p.has(permissions::VOICE_JOIN),
+                ..r.listed(up)
+            }
+        })
+        .collect())
+}
+
+/// The allies' channels `member` may read.
+pub async fn readable(state: &AppState, member: &str) -> std::collections::HashSet<String> {
+    let mut roles: HashMap<String, Vec<String>> = HashMap::new();
+    let mut out = std::collections::HashSet::new();
+    for r in state.allied.all_remotes().await {
+        if r.channel.info.is_category {
+            continue;
+        }
+        if !roles.contains_key(&r.alliance_id) {
+            let held = crate::routes::alliances::vouch_roles(&state.db, &r.alliance_id, member)
+                .await
+                .unwrap_or_default();
+            roles.insert(r.alliance_id.clone(), held);
+        }
+        if r.fold(&roles[&r.alliance_id])
+            .has(permissions::MESSAGES_READ)
+        {
+            out.insert(r.channel.info.channel_id.clone());
+        }
+    }
+    out
+}
+
+/// A member started or stopped typing in an ally's channel.
+pub async fn typing(state: &AppState, member: &str, channel_id: &str, typing: bool) {
+    let Ok(Some(a)) = access(state, member, channel_id).await else {
+        return;
+    };
+    let frame = GuestFrame::Typing {
+        alliance_id: a.remote.alliance_id.clone(),
+        channel_id: channel_id.to_string(),
+        member: member.to_string(),
+        roles: a.roles,
+        typing,
+    };
+    state.allied.send_to(&a.remote.hub_key, frame).await;
+}
+
+/// Files and stickers of an ally's channel are read through this hub, so a
+/// client never contacts a hub it did not choose.
+pub(crate) fn via_this_hub(v: &mut Value, r: &Remote) {
+    match v {
+        Value::Array(items) => items.iter_mut().for_each(|i| via_this_hub(i, r)),
+        Value::Object(map) => {
+            let ours = map.get("url").and_then(Value::as_str).and_then(|url| {
+                ["/uploads/", "/stickers/"]
+                    .iter()
+                    .any(|p| url.starts_with(p))
+                    .then(|| url.to_string())
+            });
+            if let Some(url) = ours {
+                // A sticker with no origin is the owner's own: naming it keeps a
+                // reader who saves it from taking this hub for one that holds it.
+                if url.starts_with("/stickers/")
+                    && map.get("origin_hub_url").is_none_or(Value::is_null)
+                {
+                    map.insert("origin_hub_url".into(), r.hub_url.clone().into());
+                    map.insert("origin_hub_name".into(), r.hub_name.clone().into());
+                }
+                map.insert(
+                    "url".into(),
+                    format!("/alliances/{}{url}", r.alliance_id).into(),
+                );
+            }
+            map.values_mut().for_each(|i| via_this_hub(i, r));
+        }
+        _ => {}
+    }
+}
+
+/// Unread counts of the allies' channels `member` may read, asked of their
+/// owners at once. One that does not answer is left out.
+pub async fn unread(state: &AppState, member: &str) -> Vec<crate::routes::channels::UnreadCount> {
+    let mut asked = std::collections::HashSet::new();
+    let mut calls = Vec::new();
+    for channel_id in readable(state, member).await {
+        let Ok(Some(a)) = access(state, member, &channel_id).await else {
+            continue;
+        };
+        if asked.insert((a.remote.hub_key.clone(), a.remote.alliance_id.clone())) {
+            calls.push(async move { forward::read(state, &a, member, "/channels/unread").await });
+        }
+    }
+    let answers = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        futures_util::future::join_all(calls),
+    )
+    .await
+    .unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    answers
+        .into_iter()
+        .flatten()
+        .filter_map(|v| serde_json::from_value::<Vec<crate::routes::channels::UnreadCount>>(v).ok())
+        .flatten()
+        .filter(|c| seen.insert(c.channel_id.clone()))
+        .collect()
+}

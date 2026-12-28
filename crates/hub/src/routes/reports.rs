@@ -5,6 +5,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
 
+use crate::auth::channel_caller::ChannelCaller;
 use crate::auth::middleware::AuthUser;
 use crate::permissions::{self, MODERATION_REPORTS_READ, MODERATION_REPORTS_REVIEW};
 use crate::state::AppState;
@@ -33,7 +34,7 @@ pub struct ReportsQuery {
 
 pub async fn report_message(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(message_id): Path<String>,
     Json(req): Json<ReportRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {

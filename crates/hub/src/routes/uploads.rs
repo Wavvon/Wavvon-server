@@ -6,6 +6,7 @@ use axum::response::Response;
 use axum::Json;
 
 use crate::attachments::AttachmentRef;
+use crate::auth::channel_caller::ChannelCaller;
 use crate::auth::middleware::AuthUser;
 use crate::state::AppState;
 
@@ -42,7 +43,7 @@ fn multipart_err(e: axum::extract::multipart::MultipartError, max: usize) -> (St
 /// WebP unless `as_file`, one blob per distinct stored file (attachments.md).
 pub async fn upload_file(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(channel_id): Path<String>,
     mut multipart: Multipart,
 ) -> Result<(StatusCode, Json<AttachmentRef>), (StatusCode, String)> {
@@ -57,7 +58,7 @@ pub async fn upload_file(
     // An upload is an attachment on its way into this channel: the channel's
     // own send permission applies, so it cannot be used to fill the disk
     // through a channel the caller could never post in.
-    crate::permissions::channel_permissions(&state.db, &user.public_key, &channel_id)
+    user.channel_permissions(&state.db, &channel_id)
         .await?
         .require(crate::permissions::MESSAGES_SEND)?;
 

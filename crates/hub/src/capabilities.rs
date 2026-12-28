@@ -51,26 +51,11 @@ pub const CAPABILITIES: &[&str] = &[
     // filed no application: the reason is read at `GET /application/status`.
     // Older hubs answer 404, so a client offers the button only here.
     "admission.rejectany",
-    // A file in a shared channel: `POST /alliances/{id}/channels/{ch}/attachments`
-    // stores it, or hands it on to the owning hub for a member of an allied
-    // one, and a relayed message carries its `attachment_ids`
-    // (Wavvon-server#719). Both the member's hub and the owning hub need it.
-    "alliance.attachments",
-    // Events in a shared channel: `GET/POST /alliances/{id}/channels/{ch}/events`
-    // and `POST .../events/{event}/rsvp`, relayed to the owning hub for a
-    // member of an allied one (Wavvon-server#711).
-    "alliance.events",
-    // In a forum an alliance shares, a member of an allied hub can take a
-    // post reaction back and add or remove one on a reply, not only add one
-    // to a post. Gated so a client does not offer controls an older hub
-    // answers 404/405 to.
-    "alliance.forumreactions",
-    // `GET /alliances/{id}/people` lists the members of one allied hub who
-    // opted in (`PATCH /me` `findable_by_allies`) under an alliance whose
-    // manager allowed it (`PUT /alliances/{id}/people-visibility`). Gated so a
-    // client does not offer a People tab, or the member switch, on a hub that
-    // would answer 404, which reads as "nobody is there".
-    "alliance.people",
+    // An ally's channel is used through the ordinary routes of the member's own
+    // hub, live over the link between the two (alliance-channels.md); members
+    // are at `GET /channels/{id}/members`. Replaces the per-feature
+    // `/alliances/{id}/channels/{ch}/...` routes and their capabilities.
+    "alliance.channels",
     // Alliance management is delegable: `alliances.manage` carries the
     // hub-scoped acts, and `alliance_managers` — a per-alliance grant list over
     // local roles — carries the ones that belong to one relationship (inviting
@@ -78,10 +63,6 @@ pub const CAPABILITIES: &[&str] = &[
     // client does not offer a delegation an older hub, where all ten endpoints
     // want the hub-wide permission, would answer 403 to.
     "alliance.permissions",
-    // Polls in a shared channel: `GET/POST /alliances/{id}/channels/{ch}/polls`
-    // and `POST .../polls/{poll}/vote`, relayed to the owning hub for a member
-    // of an allied one (Wavvon-server#711).
-    "alliance.polls",
     // Alliance roles: `GET/POST /alliances/{id}/roles` is one shared list, a
     // visitor's powers on a shared channel come from the base role "Alleati"
     // plus the roles its home hub vouches for, and a channel's permissions
@@ -89,11 +70,6 @@ pub const CAPABILITIES: &[&str] = &[
     // `forum_remote_write` and `voice_remote_join` policies, which a client
     // must not offer here.
     "alliance.roles",
-    // Stickers in a shared channel: `POST /alliances/{id}/channels/{ch}/stickers`
-    // makes the owning hub hold one, a relayed message carries its `sticker_id`,
-    // and `GET /alliances/{id}/stickers/{sha256}` serves the bytes through the
-    // reader's own hub (Wavvon-server#719). Both hubs need it.
-    "alliance.stickers",
     // A member seated through an invite bound to its key is seated approved,
     // past `require_approval` and the join application, and may set its app
     // profile and needs (`PUT /me/app/profile`, `GET /me/app`) without

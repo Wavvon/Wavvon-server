@@ -39,6 +39,8 @@ pub(super) struct ConnState {
     pub status_allowance: Option<(f64, Instant)>,
     /// Channels whose events this connection currently receives.
     pub subscribed: HashSet<String>,
+    /// Of those, the channels of allied hubs.
+    pub allied_channels: HashSet<String>,
     /// Streams for which `screen_share_started` has already been sent to this
     /// client.  Keyed by (channel_id, stream_id), so an announcement that
     /// reaches it twice (at connect and from the broadcast) is sent once.
@@ -62,6 +64,7 @@ impl ConnState {
         alliance_voice_channel: Option<String>,
         session_id: String,
         subscribed: HashSet<String>,
+        allied_channels: HashSet<String>,
         my_conversations: HashSet<String>,
     ) -> Self {
         Self {
@@ -75,6 +78,7 @@ impl ConnState {
             last_position_update: None,
             status_allowance: None,
             subscribed,
+            allied_channels,
             notified_streams: HashSet::new(),
             component_rate_limit: HashMap::new(),
             my_conversations,

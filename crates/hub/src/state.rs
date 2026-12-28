@@ -316,6 +316,11 @@ pub struct AppState {
     /// Plain HTTP client for outbound requests that don't go through the
     /// federation protocol (e.g. sending push invites to foreign hubs).
     pub http_client: reqwest::Client,
+    /// Opens the links to allied hubs. HTTP/1.1 only: a WebSocket upgrade does
+    /// not exist in HTTP/2, and no overall timeout, since a link stays open.
+    pub link_client: reqwest::Client,
+    /// Channels shared with allied hubs, both ways.
+    pub allied: crate::allied::Allied,
     // Voice (voice-transport-v3.md): channel_id → {public_key → transport
     // session}. `None` means the pubkey has joined voice over WS but hasn't
     // (yet, or no longer) bound a live transport session.
@@ -732,4 +737,13 @@ pub struct PendingChallenge {
     pub public_key: String,
     pub challenge_bytes: Vec<u8>,
     pub expires_at: Instant,
+}
+
+/// See [`AppState::link_client`].
+pub fn link_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .http1_only()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap_or_default()
 }

@@ -8,6 +8,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 
+use crate::auth::channel_caller::ChannelCaller;
 use crate::auth::middleware::AuthUser;
 use crate::permissions::{self, CHANNELS_PERMISSIONS};
 use crate::state::AppState;
@@ -246,12 +247,12 @@ pub struct MyChannelPermissionsResponse {
 /// enforce the real checks per action.
 pub async fn get_my_channel_permissions(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(channel_id): Path<String>,
 ) -> Result<Json<MyChannelPermissionsResponse>, (StatusCode, String)> {
     require_channel_exists(&state.db, &channel_id).await?;
 
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
     let is_owner = perms.is_owner;
     let mut permissions: Vec<String> = perms.effective.into_iter().collect();
     permissions.sort();

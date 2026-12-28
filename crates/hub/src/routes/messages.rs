@@ -5,7 +5,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 
-use crate::auth::middleware::AuthUser;
+use crate::auth::channel_caller::ChannelCaller;
 use crate::permissions;
 use crate::routes::chat_models::{
     ChatEvent, EditMessageRequest, MessageResponse, PaginationParams, ReactionRequest,
@@ -15,11 +15,11 @@ use crate::state::AppState;
 
 pub async fn send_message(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(channel_id): Path<String>,
     Json(req): Json<SendMessageRequest>,
 ) -> Result<(StatusCode, Json<MessageResponse>), (StatusCode, String)> {
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
     send_message_with(State(state), user, channel_id, req, perms).await
 }
 
@@ -29,9 +29,10 @@ pub async fn send_message(
 /// replies, which used to skip all four.
 pub(crate) async fn require_may_post(
     state: &AppState,
-    public_key: &str,
+    user: &ChannelCaller,
     channel_id: &str,
 ) -> Result<(), (StatusCode, String)> {
+    let public_key = user.public_key.as_str();
     // 30 messages per 60 seconds per user
     {
         let mut map = state
@@ -63,7 +64,7 @@ pub(crate) async fn require_may_post(
         entry.0 += 1;
     }
 
-    enforce_slowmode(state, public_key, channel_id).await?;
+    enforce_slowmode(state, user, channel_id).await?;
     crate::routes::lockdown::refuse_if_frozen(&state.db, public_key).await?;
 
     if crate::routes::moderation::is_muted(&state.db, public_key).await? {
@@ -92,7 +93,7 @@ pub(crate) async fn require_may_post(
 /// left, as JSON, so a client can count down.
 async fn enforce_slowmode(
     state: &AppState,
-    public_key: &str,
+    user: &ChannelCaller,
     channel_id: &str,
 ) -> Result<(), (StatusCode, String)> {
     let secs: i32 = sqlx::query_scalar("SELECT slowmode_secs FROM channels WHERE id = $1")
@@ -104,7 +105,8 @@ async fn enforce_slowmode(
     if secs <= 0 {
         return Ok(());
     }
-    let exempt = permissions::channel_permissions(&state.db, public_key, channel_id)
+    let exempt = user
+        .channel_permissions(&state.db, channel_id)
         .await
         .is_ok_and(|p| p.has(permissions::MESSAGES_SLOWMODE_BYPASS));
     if exempt {
@@ -120,7 +122,7 @@ async fn enforce_slowmode(
     if map.len() >= 5_000 {
         map.retain(|_, at| now.duration_since(*at) < std::time::Duration::from_secs(6 * 3600));
     }
-    let key = (channel_id.to_string(), public_key.to_string());
+    let key = (channel_id.to_string(), user.public_key.clone());
     if let Some(last) = map.get(&key) {
         let waited = now.duration_since(*last);
         if waited < window {
@@ -141,7 +143,7 @@ async fn enforce_slowmode(
 /// (`permissions::visitor_channel_permissions`), not from roles.
 pub async fn send_message_with(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     channel_id: String,
     req: SendMessageRequest,
     perms: permissions::UserPermissions,
@@ -153,7 +155,7 @@ pub async fn send_message_with(
 
 async fn store_message(
     state: Arc<AppState>,
-    user: AuthUser,
+    user: ChannelCaller,
     channel_id: String,
     req: SendMessageRequest,
     perms: permissions::UserPermissions,
@@ -168,7 +170,7 @@ async fn store_message(
     if crate::idempotent::is_repeat(stored, &user.public_key, &channel_id)? {
         return Ok((StatusCode::CREATED, Json(load_message(&state, &id).await?)));
     }
-    require_may_post(&state, &user.public_key, &channel_id).await?;
+    require_may_post(&state, &user, &channel_id).await?;
 
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM channels WHERE id = $1")
         .bind(&channel_id)
@@ -195,7 +197,7 @@ async fn store_message(
     // same rule as embeds/components elsewhere in the bot wire surface
     // (apps.md§15 "rejected on messages authored by non-bots").
     let game_json = if req.game.is_some() {
-        let perms = crate::permissions::user_permissions(&state.db, &user.public_key).await?;
+        let perms = user.hub_permissions(&state.db).await?;
         if !perms.has(crate::permissions::APPS_REGISTER) {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -324,7 +326,7 @@ async fn store_message(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     sqlx::query(
-        "INSERT INTO messages (id, channel_id, sender, content, reply_to, created_at, game, masquerade, sticker_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        "INSERT INTO messages (id, channel_id, sender, content, reply_to, created_at, game, masquerade, sticker_id, author_hub) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(&id)
     .bind(&channel_id)
@@ -335,6 +337,7 @@ async fn store_message(
     .bind(&game_json)
     .bind(&masquerade_json)
     .bind(&req.sticker_id)
+    .bind(user.origin_hub())
     .execute(&mut *tx)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -474,18 +477,18 @@ async fn store_message(
 
 pub async fn edit_message(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, message_id)): Path<(String, String)>,
     Json(req): Json<EditMessageRequest>,
 ) -> Result<Json<MessageResponse>, (StatusCode, String)> {
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT sender, channel_id FROM messages WHERE id = $1")
+    let row: Option<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT sender, channel_id, author_hub FROM messages WHERE id = $1")
             .bind(&message_id)
             .fetch_optional(&state.db)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    let (sender, msg_channel) =
+    let (sender, msg_channel, author_hub) =
         row.ok_or((StatusCode::NOT_FOUND, "Message not found".to_string()))?;
     if msg_channel != channel_id {
         return Err((
@@ -493,17 +496,25 @@ pub async fn edit_message(
             "Message not in this channel".to_string(),
         ));
     }
-    if sender != user.public_key {
+    if !user.wrote(&sender, author_hub.as_deref()) {
         return Err((
             StatusCode::FORBIDDEN,
             "You can only edit your own messages".to_string(),
         ));
     }
 
+    // A visitor's channel can be closed to them, or no longer shared, after they
+    // wrote in it.
+    if user.visitor.is_some() {
+        user.channel_permissions(&state.db, &channel_id)
+            .await?
+            .require(permissions::MESSAGES_SEND)?;
+    }
+
     // Result embed on edit (apps.md §7 step 5): bot authors
     // only, same rule as `SendMessageRequest.game` in `send_message` above.
     let embeds_json = if req.embeds.is_some() {
-        let perms = crate::permissions::user_permissions(&state.db, &user.public_key).await?;
+        let perms = user.hub_permissions(&state.db).await?;
         if !perms.has(crate::permissions::APPS_REGISTER) {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -560,20 +571,19 @@ pub async fn edit_message(
 
 pub async fn delete_message(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, message_id)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let may_manage = permissions::user_permissions(&state.db, &user.public_key)
-        .await?
-        .has(permissions::MESSAGES_MANAGE);
-    let sender = delete_message_as(
-        &state,
-        &user.public_key,
-        &channel_id,
-        &message_id,
-        may_manage,
-    )
-    .await?;
+    let may_manage = if user.visitor.is_some() {
+        let perms = user.channel_permissions(&state.db, &channel_id).await?;
+        perms.require(permissions::MESSAGES_READ)?;
+        perms.has(permissions::MESSAGES_MANAGE)
+    } else {
+        user.hub_permissions(&state.db)
+            .await?
+            .has(permissions::MESSAGES_MANAGE)
+    };
+    let sender = delete_message_as(&state, &user, &channel_id, &message_id, may_manage).await?;
     if sender != user.public_key {
         crate::apps::events::publish_hub_event(
             &state,
@@ -593,23 +603,24 @@ pub async fn delete_message(
 /// a member's hub-wide permission, or what a channel grants a visitor's roles.
 /// Returns the message's author, so the caller can record a deletion by
 /// someone else under its own event.
-pub(crate) async fn delete_message_as(
+async fn delete_message_as(
     state: &Arc<AppState>,
-    actor: &str,
+    actor: &ChannelCaller,
     channel_id: &str,
     message_id: &str,
     may_manage: bool,
 ) -> Result<String, (StatusCode, String)> {
     let channel_id = channel_id.to_string();
     let message_id = message_id.to_string();
-    let row: Option<(String, String, Option<String>)> =
-        sqlx::query_as("SELECT sender, channel_id, reply_to FROM messages WHERE id = $1")
-            .bind(&message_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let row: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT sender, channel_id, reply_to, author_hub FROM messages WHERE id = $1",
+    )
+    .bind(&message_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    let (sender, msg_channel, reply_to) =
+    let (sender, msg_channel, reply_to, author_hub) =
         row.ok_or((StatusCode::NOT_FOUND, "Message not found".to_string()))?;
     if msg_channel != channel_id {
         return Err((
@@ -619,7 +630,7 @@ pub(crate) async fn delete_message_as(
     }
 
     // Author can always delete their own. Others need manage_messages.
-    if sender != actor && !may_manage {
+    if !actor.wrote(&sender, author_hub.as_deref()) && !may_manage {
         return Err((
             StatusCode::FORBIDDEN,
             format!("Missing permission: {}", permissions::MESSAGES_MANAGE),
@@ -747,13 +758,13 @@ async fn load_message(
 
 pub async fn get_messages(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(channel_id): Path<String>,
     Query(params): Query<PaginationParams>,
 ) -> Result<Json<Vec<MessageResponse>>, (StatusCode, String)> {
     // Read-gating (§3.5): message history is rejected outright for a
     // channel the caller can't effectively read.
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
     perms.require(permissions::MESSAGES_READ)?;
 
     let limit = params.limit.unwrap_or(50).clamp(1, 100);
@@ -1025,37 +1036,7 @@ pub(crate) async fn load_reply_context(
     }))
 }
 
-/// Load aggregated reaction counts for one message, with `me` flagged for
-/// rows the viewer reacted to.
-pub(crate) async fn load_reactions(
-    db: &sqlx::PgPool,
-    message_id: &str,
-    viewer: &str,
-) -> Result<Vec<ReactionSummary>, (StatusCode, String)> {
-    let rows: Vec<(String, i64, i64)> = sqlx::query_as(
-        "SELECT emoji, COUNT(*) as cnt, MAX(CASE WHEN user_key = $1 THEN 1 ELSE 0 END)::BIGINT as mine
-         FROM message_reactions
-         WHERE message_id = $2
-         GROUP BY emoji
-         ORDER BY MIN(created_at) ASC",
-    )
-    .bind(viewer)
-    .bind(message_id)
-    .fetch_all(db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-    Ok(rows
-        .into_iter()
-        .map(|(emoji, count, mine)| ReactionSummary {
-            emoji,
-            count,
-            me: mine != 0,
-        })
-        .collect())
-}
-
-/// Same as load_reactions but for broadcast: `me` is false because we
+/// Aggregated reaction counts for a broadcast: `me` is false because we
 /// don't know who the recipient will be.
 async fn load_reactions_anon(
     db: &sqlx::PgPool,
@@ -1085,11 +1066,11 @@ async fn load_reactions_anon(
 
 pub async fn add_reaction(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, message_id)): Path<(String, String)>,
     Json(req): Json<ReactionRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
     perms.require(permissions::MESSAGES_SEND)?;
 
     let emoji = req.emoji.trim();
@@ -1159,7 +1140,7 @@ pub(crate) async fn broadcast_reactions(
 
 pub async fn remove_reaction(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, message_id, emoji)): Path<(String, String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     // The summary below is broadcast to the path's channel, so the message

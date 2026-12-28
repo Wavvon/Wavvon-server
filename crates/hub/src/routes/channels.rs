@@ -6,6 +6,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use uuid::Uuid;
 
+use crate::auth::channel_caller::ChannelCaller;
 use crate::auth::middleware::AuthUser;
 use crate::permissions;
 use crate::routes::chat_models::{
@@ -1094,7 +1095,7 @@ pub(crate) async fn read_max_depth(db: &sqlx::PgPool) -> u32 {
 // Unread counts (Feature 2)
 // ---------------------------------------------------------------------------
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct UnreadCount {
     pub channel_id: String,
     pub unread_count: i64,
@@ -1110,16 +1111,11 @@ pub struct UnreadCount {
 /// non-category channel the authenticated user can read.
 pub async fn get_unread_counts(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
 ) -> Result<Json<Vec<UnreadCount>>, (StatusCode, String)> {
     // A channel the caller cannot read is not reported at all: its id and
     // its activity are the hub's to keep.
-    let readable = permissions::channels_with_permission(
-        &state.db,
-        &user.public_key,
-        permissions::MESSAGES_READ,
-    )
-    .await?;
+    let readable = user.readable_channels(&state.db).await?;
     let channel_ids: Vec<String> =
         sqlx::query_scalar("SELECT id FROM channels WHERE is_category = false")
             .fetch_all(&state.db)
@@ -1167,6 +1163,9 @@ pub async fn get_unread_counts(
         });
     }
 
+    if user.visitor.is_none() {
+        result.extend(crate::allied::unread(&state, &user.public_key).await);
+    }
     Ok(Json(result))
 }
 
@@ -1188,7 +1187,7 @@ pub struct MarkReadResponse {
 /// ("mark unread"); without, it moves to now.
 pub async fn mark_channel_read(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(channel_id): Path<String>,
     body: Option<Json<MarkReadRequest>>,
 ) -> Result<Json<MarkReadResponse>, (StatusCode, String)> {
@@ -1200,6 +1199,11 @@ pub async fn mark_channel_read(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     if exists.is_none() {
         return Err((StatusCode::NOT_FOUND, "Channel not found".to_string()));
+    }
+    if user.visitor.is_some() {
+        user.channel_permissions(&state.db, &channel_id)
+            .await?
+            .require(permissions::MESSAGES_READ)?;
     }
 
     let previous_last_read_at: i64 = sqlx::query_scalar(

@@ -425,6 +425,14 @@ pub enum ChatEvent {
     /// Returns "" from channel_id() so the subscription filter never matches; the WS
     /// dispatch loop handles it as a special broadcast-to-all case.
     ChannelsUpdated,
+    /// Something in an ally's channel, already in the form clients receive.
+    /// `actor` is who caused it, where they must not hear it back.
+    Allied {
+        channel_id: String,
+        actor: Option<String>,
+    },
+    /// Who can read a shared channel changed, or how they look.
+    ChannelMembers { channel_id: String },
     /// Hub-wide notification that hub branding/settings changed (PATCH /hub).
     /// Payload-free — clients just refetch /info. Same broadcast-to-all handling
     /// as `ChannelsUpdated`.
@@ -473,6 +481,8 @@ impl ChatEvent {
             | ChatEvent::MessageUnpinned { channel_id }
             | ChatEvent::WhisperSignal { channel_id, .. }
             | ChatEvent::AppModal { channel_id }
+            | ChatEvent::Allied { channel_id, .. }
+            | ChatEvent::ChannelMembers { channel_id }
             | ChatEvent::Soundboard { channel_id } => channel_id,
             // ChannelsUpdated, HubUpdated, MemberOnline, MemberOffline,
             // WebhookDisabled are hub-wide; "" is never in any subscription
@@ -1166,6 +1176,13 @@ pub enum WsServerMessage {
         emoji: Option<String>,
         public_key: String,
     },
+
+    /// `GET /channels/{id}/members` has a different answer now.
+    #[serde(rename = "channel_members_changed")]
+    ChannelMembersChanged { channel_id: String },
+    /// Events of this channel were missed: read it again.
+    #[serde(rename = "channel_resync")]
+    ChannelResync { channel_id: String },
 
     /// Sent when the hub dropped messages destined for this connection because
     /// it was consuming the broadcast channel too slowly. The client should

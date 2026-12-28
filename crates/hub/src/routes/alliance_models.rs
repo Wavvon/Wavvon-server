@@ -24,9 +24,6 @@ pub struct AllianceDetailResponse {
     pub created_by: String,
     pub created_at: i64,
     pub members: Vec<AllianceMemberInfo>,
-    /// Whether this hub lists its opted-in members to the alliance's partners.
-    #[serde(default)]
-    pub people_visible: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -48,7 +45,7 @@ pub struct ShareChannelRequest {
     pub include_descendants: bool,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SharedChannelResponse {
     pub channel_id: String,
     pub channel_name: String,
@@ -70,6 +67,13 @@ pub struct SharedChannelResponse {
     /// so the channel stays visible but cannot be used (Wavvon-server#729).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unreachable: bool,
+    /// Whether the caller may enter it: read it, or join it for a voice room.
+    #[serde(default = "yes")]
+    pub accessible: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_channel_type() -> String {

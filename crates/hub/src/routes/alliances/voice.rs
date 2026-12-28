@@ -160,105 +160,76 @@ pub async fn mint_voice_grant(
         return Err((StatusCode::CONFLICT, "channel_is_local".to_string()));
     }
 
-    // Ask each peer whether it owns this channel, exactly as the alliance
-    // message read does. `local_only` on the peer means "your own effective
-    // set", so `include_descendants` and the depth-32 guard are already
-    // applied by the owner — this hub does not re-implement either.
-    let members = sqlx::query_as::<_, super::models::MemberRow>(
-        "SELECT hub_public_key, hub_name, hub_url, joined_at
-         FROM alliance_members WHERE alliance_id = $1 AND hub_public_key != $2",
-    )
-    .bind(&alliance_id)
-    .bind(&our_pubkey)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB: {e}")))?;
-
-    for member in members {
-        let token = match crate::federation::peer_token(&state, &member.hub_url).await {
-            Some(t) => t,
-            None => continue,
-        };
-        let shared = match state
-            .federation_client
-            .get_alliance_shared_channels(&member.hub_url, &token, &alliance_id)
-            .await
-        {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let Some(entry) = shared.iter().find(|s| s.channel_id == req.channel_id) else {
-            continue;
-        };
-
-        // Only a voice channel is a room (decisions.md, "Voice lives in voice
-        // channels").
-        if entry.is_category || entry.channel_type != "voice" {
-            return Err((StatusCode::BAD_REQUEST, "not_a_voice_space".to_string()));
-        }
-
-        let display_name: Option<String> =
-            sqlx::query_scalar("SELECT display_name FROM users WHERE public_key = $1")
-                .bind(&user.public_key)
-                .fetch_optional(&state.db)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB: {e}")))?
-                .flatten();
-
-        let our_url = load_hub_url(&state).await;
-        let payload = AllianceVoiceGrantPayload {
-            alliance_id: alliance_id.clone(),
-            owner_hub_pubkey: member.hub_public_key.clone(),
-            channel_id: req.channel_id.clone(),
-            // The canonical identity, not the device subkey: the owner
-            // re-authenticates the *master* through its own challenge, and a
-            // grant naming a subkey would not match on a paired device.
-            subject_pubkey: user
-                .identity_id
-                .clone()
-                .unwrap_or_else(|| user.public_key.clone()),
-            origin_hub_pubkey: our_pubkey.clone(),
-            origin_hub_url: our_url,
-            display_name,
-            alliance_role_ids: super::vouch_roles(&state.db, &alliance_id, &user.public_key)
-                .await?,
-            issued_at: now,
-            expires_at: now + GRANT_TTL_SECS,
-        };
-        let payload_json = serde_json::to_string(&payload).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Serialise error: {e}"),
-            )
-        })?;
-        let signature = hex::encode(
-            state
-                .hub_identity
-                .sign(&wavvon_identity::voice_grant_signing_bytes(
-                    payload_json.as_bytes(),
-                ))
-                .to_bytes(),
-        );
-
-        tracing::info!(
-            alliance = %alliance_id,
-            channel = %req.channel_id,
-            owner = %member.hub_public_key,
-            "Minted alliance voice grant"
-        );
-
-        return Ok(Json(MintGrantResponse {
-            grant: AllianceVoiceGrant { payload, signature },
-            owner_hub_url: member.hub_url,
-            owner_hub_pubkey: member.hub_public_key,
-            channel_name: entry.channel_name.clone(),
-        }));
+    let remote = state
+        .allied
+        .in_alliance(&alliance_id, &req.channel_id)
+        .await
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            "alliance_channel_not_found".to_string(),
+        ))?;
+    let entry = &remote.channel.info;
+    // Only a voice channel is a room (decisions.md, "Voice lives in voice
+    // channels").
+    if entry.is_category || entry.channel_type != "voice" {
+        return Err((StatusCode::BAD_REQUEST, "not_a_voice_space".to_string()));
     }
 
-    Err((
-        StatusCode::NOT_FOUND,
-        "alliance_channel_not_found".to_string(),
-    ))
+    let display_name: Option<String> =
+        sqlx::query_scalar("SELECT display_name FROM users WHERE public_key = $1")
+            .bind(&user.public_key)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB: {e}")))?
+            .flatten();
+
+    let our_url = load_hub_url(&state).await;
+    let payload = AllianceVoiceGrantPayload {
+        alliance_id: alliance_id.clone(),
+        owner_hub_pubkey: remote.hub_key.clone(),
+        channel_id: req.channel_id.clone(),
+        // The canonical identity, not the device subkey: the owner
+        // re-authenticates the *master* through its own challenge, and a
+        // grant naming a subkey would not match on a paired device.
+        subject_pubkey: user
+            .identity_id
+            .clone()
+            .unwrap_or_else(|| user.public_key.clone()),
+        origin_hub_pubkey: our_pubkey.clone(),
+        origin_hub_url: our_url,
+        display_name,
+        alliance_role_ids: super::vouch_roles(&state.db, &alliance_id, &user.public_key).await?,
+        issued_at: now,
+        expires_at: now + GRANT_TTL_SECS,
+    };
+    let payload_json = serde_json::to_string(&payload).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Serialise error: {e}"),
+        )
+    })?;
+    let signature = hex::encode(
+        state
+            .hub_identity
+            .sign(&wavvon_identity::voice_grant_signing_bytes(
+                payload_json.as_bytes(),
+            ))
+            .to_bytes(),
+    );
+
+    tracing::info!(
+        alliance = %alliance_id,
+        channel = %req.channel_id,
+        owner = %remote.hub_key,
+        "Minted alliance voice grant"
+    );
+
+    Ok(Json(MintGrantResponse {
+        grant: AllianceVoiceGrant { payload, signature },
+        owner_hub_url: remote.hub_url.clone(),
+        owner_hub_pubkey: remote.hub_key.clone(),
+        channel_name: entry.channel_name.clone(),
+    }))
 }
 
 /// What the owning hub concluded about a presented grant.

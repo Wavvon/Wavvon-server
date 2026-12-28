@@ -1,0 +1,610 @@
+//! Who can read a channel: this hub's members, and those of the allied hubs it
+//! is shared with. One list for everyone in the channel, wherever they are from.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use serde::{Deserialize, Serialize};
+
+use super::{ApiErr, GuestFrame, LinkedPerson, OwnerFrame};
+use crate::auth::channel_caller::ChannelCaller;
+use crate::permissions;
+use crate::routes::chat_models::{ChatEvent, WsServerMessage};
+use crate::state::AppState;
+
+/// People one allied hub may present.
+const MAX_PEOPLE: usize = 50_000;
+/// A crowd coming online is one change to the list, not hundreds.
+const ANNOUNCE_AFTER: Duration = Duration::from_millis(700);
+
+fn db_err(e: sqlx::Error) -> ApiErr {
+    (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelMember {
+    pub public_key: String,
+    pub display_name: Option<String>,
+    pub avatar: Option<String>,
+    pub online: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_custom: Option<String>,
+    /// The role they are listed under: an alliance role in a shared channel,
+    /// the hub's own separately displayed role in any other.
+    pub group_role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_role_priority: Option<i64>,
+    /// The hub they are a member of, for their card.
+    pub hub_public_key: String,
+    pub hub_name: String,
+}
+
+#[derive(Deserialize)]
+pub struct ListQuery {
+    pub limit: Option<i64>,
+    /// The `public_key` of the last member of the previous page.
+    pub cursor: Option<String>,
+}
+
+type LocalRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+);
+
+/// GET /channels/{channel_id}/members — by name, a page at a time.
+pub async fn list_channel_members(
+    State(state): State<Arc<AppState>>,
+    user: ChannelCaller,
+    Path(channel_id): Path<String>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<Vec<ChannelMember>>, ApiErr> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE id = $1)")
+        .bind(&channel_id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(db_err)?;
+    if !exists {
+        return Err((StatusCode::NOT_FOUND, "Channel not found".to_string()));
+    }
+    user.channel_permissions(&state.db, &channel_id)
+        .await?
+        .require(permissions::MESSAGES_READ)?;
+
+    let mut all = everyone(&state, &channel_id).await?;
+    all.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+    let from = match q.cursor.as_deref() {
+        None | Some("") => 0,
+        Some(c) => {
+            all.iter()
+                .position(|m| m.public_key == c)
+                .ok_or((StatusCode::BAD_REQUEST, "invalid_cursor".to_string()))?
+                + 1
+        }
+    };
+    let limit = q.limit.unwrap_or(200).clamp(1, 500) as usize;
+    let page: Vec<_> = all.drain(from..).take(limit).collect();
+    Ok(Json(page))
+}
+
+fn sort_key(m: &ChannelMember) -> (String, &str) {
+    (
+        m.display_name.as_deref().unwrap_or("").to_lowercase(),
+        &m.public_key,
+    )
+}
+
+/// The alliances `channel_id` is shared into.
+async fn alliances_of(db: &sqlx::PgPool, channel_id: &str) -> Result<Vec<String>, ApiErr> {
+    let chain = permissions::ancestor_chain(db, channel_id).await?;
+    sqlx::query_scalar(
+        "SELECT DISTINCT alliance_id FROM alliance_shared_channels
+         WHERE channel_id = ANY($1) AND (channel_id = $2 OR include_descendants)",
+    )
+    .bind(&chain)
+    .bind(channel_id)
+    .fetch_all(db)
+    .await
+    .map_err(db_err)
+}
+
+async fn everyone(state: &AppState, channel_id: &str) -> Result<Vec<ChannelMember>, ApiErr> {
+    let own_key = state.hub_identity.public_key_hex();
+    let own_name = crate::routes::hub::current_hub_name(state).await;
+    let alliances = alliances_of(&state.db, channel_id).await?;
+
+    // Alliance roles, first by age: the order the alliance page lists them in.
+    let roles: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, name FROM alliance_roles WHERE alliance_id = ANY($1) AND NOT deleted
+         ORDER BY name, id",
+    )
+    .bind(&alliances)
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err)?;
+    let rank = |held: &HashSet<&str>| {
+        roles
+            .iter()
+            .position(|(id, _)| held.contains(id.as_str()))
+            .map(|i| (roles[i].1.clone(), (roles.len() - i) as i64))
+    };
+    let holders: Vec<(String, String)> = sqlx::query_as(
+        "SELECT user_public_key, role_id FROM alliance_role_holders WHERE role_id = ANY($1)",
+    )
+    .bind(roles.iter().map(|r| r.0.clone()).collect::<Vec<_>>())
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err)?;
+    let mut held: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for (member, role) in &holders {
+        held.entry(member).or_default().insert(role);
+    }
+
+    let readers = permissions::readers_of(&state.db, channel_id).await?;
+    let locals: Vec<LocalRow> = sqlx::query_as(
+        "SELECT u.public_key, u.display_name, u.avatar, u.presence_status, u.presence_custom,
+                r.name, r.priority
+         FROM users u
+         LEFT JOIN LATERAL (
+             SELECT r.name, r.priority FROM roles r
+             JOIN member_roles mr ON mr.role_id = r.id
+             WHERE mr.user_public_key = u.public_key AND r.display_separately
+             ORDER BY r.priority DESC LIMIT 1
+         ) r ON TRUE
+         WHERE u.public_key = ANY($1)",
+    )
+    .bind(&readers)
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err)?;
+    let online = state.online_users.read().await;
+    let mut out: Vec<ChannelMember> = locals
+        .into_iter()
+        .map(
+            |(public_key, display_name, avatar, status, custom, role, priority)| {
+                let is_online = crate::routes::users::reported_online(
+                    online.contains_key(&public_key),
+                    status.as_deref(),
+                );
+                let (group_role, group_role_priority) = if alliances.is_empty() {
+                    (role, priority)
+                } else {
+                    held.get(public_key.as_str()).and_then(rank).unzip()
+                };
+                ChannelMember {
+                    online: is_online,
+                    status: status.filter(|_| is_online),
+                    status_custom: custom.filter(|_| is_online),
+                    public_key,
+                    display_name,
+                    avatar,
+                    group_role,
+                    group_role_priority,
+                    hub_public_key: own_key.clone(),
+                    hub_name: own_name.clone(),
+                }
+            },
+        )
+        .collect();
+    drop(online);
+
+    let mut seen: HashSet<String> = out.iter().map(|m| m.public_key.clone()).collect();
+    let mut visitors = visitors_of(state, channel_id, &alliances).await?;
+    let keys: Vec<String> = visitors.iter().map(|(_, p)| p.public_key.clone()).collect();
+    let mut avatars: HashMap<String, Option<String>> =
+        sqlx::query_as("SELECT public_key, avatar FROM users WHERE public_key = ANY($1)")
+            .bind(&keys)
+            .fetch_all(&state.db)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .collect();
+    let names: HashMap<String, String> =
+        sqlx::query_as("SELECT DISTINCT hub_public_key, hub_name FROM alliance_members")
+            .fetch_all(&state.db)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .collect();
+    // Someone who came through two allied hubs is one person: shown online if
+    // either says so.
+    visitors.sort_by_key(|(_, p)| !p.online);
+    for (hub, p) in visitors {
+        if !seen.insert(p.public_key.clone()) {
+            continue;
+        }
+        let roles: HashSet<&str> = p.alliances.values().flatten().map(String::as_str).collect();
+        let (group_role, group_role_priority) = rank(&roles).unzip();
+        out.push(ChannelMember {
+            avatar: avatars.remove(&p.public_key).flatten(),
+            public_key: p.public_key,
+            display_name: p.display_name,
+            online: p.online,
+            status: p.status,
+            status_custom: p.status_custom,
+            group_role,
+            group_role_priority,
+            hub_name: names.get(&hub).cloned().unwrap_or_default(),
+            hub_public_key: hub,
+        });
+    }
+    Ok(out)
+}
+
+/// Members of allied hubs who may read `channel_id`, with their hub.
+async fn visitors_of(
+    state: &AppState,
+    channel_id: &str,
+    alliances: &[String],
+) -> Result<Vec<(String, LinkedPerson)>, ApiErr> {
+    let mut answers: HashMap<(String, Vec<String>), bool> = HashMap::new();
+    let candidates: Vec<(String, LinkedPerson)> = state
+        .allied
+        .guests
+        .read()
+        .await
+        .iter()
+        .flat_map(|(hub, people)| people.values().map(|p| (hub.clone(), p.clone())))
+        .filter(|(_, p)| p.alliances.keys().any(|a| alliances.contains(a)))
+        .collect();
+    let banned: HashSet<String> = sqlx::query_scalar(
+        "SELECT target_public_key FROM channel_bans WHERE channel_id = $1
+         UNION SELECT target_public_key FROM bans",
+    )
+    .bind(channel_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err)?
+    .into_iter()
+    .collect();
+    let mut out = Vec::new();
+    for (hub, person) in candidates {
+        if banned.contains(&person.public_key) {
+            continue;
+        }
+        for (alliance_id, roles) in &person.alliances {
+            if !alliances.contains(alliance_id) {
+                continue;
+            }
+            let key = (alliance_id.clone(), roles.clone());
+            let reads = match answers.get(&key) {
+                Some(r) => *r,
+                None => {
+                    let r = permissions::visitor_channel_permissions(
+                        &state.db,
+                        alliance_id,
+                        roles,
+                        channel_id,
+                    )
+                    .await?
+                    .has(permissions::MESSAGES_READ);
+                    answers.insert(key, r);
+                    r
+                }
+            };
+            if reads {
+                out.push((hub, person));
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The hub whose member `public_key` is, if they may read `channel_id` from it.
+pub async fn visiting_from(state: &AppState, public_key: &str, channel_id: &str) -> Option<String> {
+    let known = state
+        .allied
+        .guests
+        .read()
+        .await
+        .values()
+        .any(|people| people.contains_key(public_key));
+    if !known {
+        return None;
+    }
+    let alliances = alliances_of(&state.db, channel_id).await.ok()?;
+    visitors_of(state, channel_id, &alliances)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|(_, p)| p.public_key == public_key)
+        .map(|(hub, _)| hub)
+}
+
+/// What an allied hub says about its members.
+pub(super) async fn receive(state: &Arc<AppState>, peer: &str, frame: GuestFrame) {
+    match frame {
+        GuestFrame::People { reset, people } => {
+            if let Err((_, e)) = take_people(state, peer, reset, people).await {
+                tracing::warn!("could not keep an ally's people: {e}");
+            }
+        }
+        GuestFrame::PersonGone { public_key } => {
+            if let Some(people) = state.allied.guests.write().await.get_mut(peer) {
+                people.remove(&public_key);
+            }
+        }
+        GuestFrame::Typing {
+            alliance_id,
+            channel_id,
+            member,
+            roles,
+            typing,
+        } => {
+            show_typing(
+                state,
+                peer,
+                &alliance_id,
+                channel_id,
+                member,
+                &roles,
+                typing,
+            )
+            .await;
+            return;
+        }
+    }
+    announce(state);
+}
+
+async fn take_people(
+    state: &AppState,
+    peer: &str,
+    reset: bool,
+    people: Vec<LinkedPerson>,
+) -> Result<(), ApiErr> {
+    let common: HashSet<String> =
+        sqlx::query_scalar("SELECT alliance_id FROM alliance_members WHERE hub_public_key = $1")
+            .bind(peer)
+            .fetch_all(&state.db)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .collect();
+    let now = crate::auth::handlers::unix_timestamp();
+    let mut kept = Vec::new();
+    for mut p in people {
+        let key_ok =
+            p.public_key.len() == 64 && p.public_key.bytes().all(|b| b.is_ascii_hexdigit());
+        p.alliances.retain(|a, _| common.contains(a));
+        if !key_ok || p.alliances.is_empty() {
+            continue;
+        }
+        p.public_key = p.public_key.to_ascii_lowercase();
+        p.display_name = p
+            .display_name
+            .map(|n| {
+                n.chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect::<String>()
+            })
+            .filter(|n| !n.trim().is_empty());
+        // Names what a visitor writes. A member of this hub is described by
+        // this hub, whatever another one says of them.
+        sqlx::query(
+            "INSERT INTO users (public_key, display_name, avatar, first_seen_at, last_seen_at,
+                                approval_status, is_member)
+             VALUES ($1, $2, $3, $4, $4, 'left', FALSE)
+             ON CONFLICT (public_key) DO UPDATE
+                SET display_name = excluded.display_name, avatar = excluded.avatar
+              WHERE NOT users.is_member",
+        )
+        .bind(&p.public_key)
+        .bind(&p.display_name)
+        .bind(&p.avatar)
+        .bind(now)
+        .execute(&state.db)
+        .await
+        .map_err(db_err)?;
+        // Kept in the row above; thousands of pictures do not belong in memory.
+        p.avatar = None;
+        kept.push(p);
+    }
+    let mut guests = state.allied.guests.write().await;
+    let list = guests.entry(peer.to_string()).or_default();
+    if reset {
+        list.clear();
+    }
+    for p in kept {
+        if list.len() < MAX_PEOPLE || list.contains_key(&p.public_key) {
+            list.insert(p.public_key.clone(), p);
+        }
+    }
+    Ok(())
+}
+
+/// The link to `peer` ended: its members can still read once it is back, so
+/// they stay listed, as offline.
+pub(super) async fn guest_gone(state: &Arc<AppState>, peer: &str) {
+    let allied: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM alliance_members WHERE hub_public_key = $1)",
+    )
+    .bind(peer)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(true);
+    {
+        let mut guests = state.allied.guests.write().await;
+        if allied {
+            for p in guests
+                .get_mut(peer)
+                .into_iter()
+                .flat_map(HashMap::values_mut)
+            {
+                (p.online, p.status, p.status_custom) = (false, None, None);
+            }
+        } else {
+            guests.remove(peer);
+        }
+    }
+    announce(state);
+}
+
+async fn show_typing(
+    state: &AppState,
+    peer: &str,
+    alliance_id: &str,
+    channel_id: String,
+    member: String,
+    roles: &[String],
+    typing: bool,
+) {
+    let name = match state
+        .allied
+        .guests
+        .read()
+        .await
+        .get(peer)
+        .and_then(|people| people.get(&member))
+    {
+        Some(p) if p.alliances.contains_key(alliance_id) => p.display_name.clone(),
+        _ => return,
+    };
+    let caller = ChannelCaller::visitor(member.clone(), peer, alliance_id, roles.to_vec());
+    let may = caller
+        .channel_permissions(&state.db, &channel_id)
+        .await
+        .is_ok_and(|p| p.has(permissions::MESSAGES_READ));
+    if !may {
+        return;
+    }
+    let msg = WsServerMessage::Typing {
+        channel_id: channel_id.clone(),
+        public_key: member.clone(),
+        display_name: name.clone(),
+        typing,
+    };
+    if let Ok(json) = serde_json::to_string(&msg) {
+        let event = ChatEvent::Typing {
+            channel_id,
+            public_key: member,
+            display_name: name,
+            typing,
+        };
+        let _ = state.chat_tx.send((event, Arc::from(json)));
+    }
+}
+
+/// Says that who can read the shared channels, or how they look, changed.
+pub fn announce(state: &Arc<AppState>) {
+    if state.allied.announcing.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(ANNOUNCE_AFTER).await;
+        state.allied.announcing.store(false, Ordering::Release);
+        let alliances: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT alliance_id FROM alliance_shared_channels")
+                .fetch_all(&state.db)
+                .await
+                .unwrap_or_default();
+        let mut channels = HashSet::new();
+        for a in alliances {
+            let shared = crate::routes::alliances::effective_shared_channels(&state.db, &a)
+                .await
+                .unwrap_or_default();
+            channels.extend(shared.into_iter().filter(|c| !c.is_category).map(|c| c.id));
+        }
+        for channel_id in channels {
+            let msg = WsServerMessage::ChannelMembersChanged {
+                channel_id: channel_id.clone(),
+            };
+            if let Ok(json) = serde_json::to_string(&msg) {
+                let event = ChatEvent::ChannelMembers { channel_id };
+                let _ = state.chat_tx.send((event, Arc::from(json)));
+            }
+        }
+    });
+}
+
+/// Announces the list when one of this hub's own members changes.
+pub fn spawn_watch(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut chat = state.chat_tx.subscribe();
+        loop {
+            match chat.recv().await {
+                Ok((
+                    ChatEvent::MemberOnline { .. }
+                    | ChatEvent::MemberOffline { .. }
+                    | ChatEvent::MemberUpdated { .. }
+                    | ChatEvent::MemberStatus { .. }
+                    | ChatEvent::RolesUpdated
+                    | ChatEvent::ChannelsUpdated,
+                    _,
+                ))
+                | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => announce(&state),
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    });
+}
+
+/// Tells the hub of a visitor that a message here is for them.
+pub fn notify_visitor(state: &AppState, hub: String, frame: OwnerFrame) {
+    let _ = state.allied.notify.send((hub, frame));
+}
+
+/// An ally says one of our members was mentioned or answered in its channel.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn notified(
+    state: &Arc<AppState>,
+    hub: &str,
+    channel_id: &str,
+    member: &str,
+    message_id: &str,
+    sender: &str,
+    created_at: i64,
+    kind: &str,
+) {
+    let kind = match kind {
+        "mention" => "mention",
+        "reply" => "reply",
+        "everyone" => "everyone",
+        _ => return,
+    };
+    if super::guest::owned(state, hub, channel_id).await.is_none()
+        || !permissions::is_member(&state.db, member)
+            .await
+            .unwrap_or(false)
+        || !super::readable(state, member).await.contains(channel_id)
+    {
+        return;
+    }
+    let new = sqlx::query(
+        "INSERT INTO allied_notifications
+             (recipient, kind, hub_public_key, channel_id, message_id, sender, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (recipient, message_id) DO NOTHING",
+    )
+    .bind(member)
+    .bind(kind)
+    .bind(hub)
+    .bind(channel_id)
+    .bind(message_id)
+    .bind(sender)
+    .bind(created_at)
+    .execute(&state.db)
+    .await;
+    match new {
+        Ok(r) if r.rows_affected() == 1 => {
+            crate::push::push_channel(state, member, channel_id, kind).await;
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("could not record a notification from an ally: {e}"),
+    }
+}

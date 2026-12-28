@@ -30,6 +30,11 @@ pub(in crate::routes::ws) async fn handle_typing(
         return DispatchResult::Continue;
     }
 
+    if cs.allied_channels.contains(&channel_id) {
+        crate::allied::typing(state, &cs.public_key, &channel_id, typing).await;
+        return DispatchResult::Continue;
+    }
+
     let display_name: Option<String> =
         sqlx::query_scalar("SELECT display_name FROM users WHERE public_key = $1")
             .bind(&cs.public_key)
