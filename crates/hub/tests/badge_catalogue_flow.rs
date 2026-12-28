@@ -186,7 +186,9 @@ async fn chat_counters_feed_a_rule_badge() {
     let state = server.state();
     let now = wavvon_hub::auth::handlers::unix_timestamp();
     for _ in 0..3 {
-        wavvon_hub::routes::badge_defs::count_message(&state.db, &pk, now).await;
+        wavvon_hub::routes::badge_defs::count_message(&state.db, &pk, now)
+            .await
+            .unwrap();
     }
     let (messages, days): (i64, i64) =
         sqlx::query_as("SELECT messages, active_days FROM member_stats WHERE public_key = $1")
