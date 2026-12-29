@@ -1873,3 +1873,84 @@ async fn a_visitor_in_voice_is_what_their_hub_says_now() {
         .unwrap();
     assert_eq!(visits, 0);
 }
+
+#[tokio::test]
+async fn a_visitor_whose_hub_leaves_the_alliance_is_told_they_left_the_room() {
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (alliance, room) = ally(&a, &[&b], "voice").await;
+    let bea = Identity::generate();
+    join_as(&b.url, &bea, "Bea").await;
+    let mut ws = visit(&b, &a, &alliance, &room, &bea).await;
+    say(&mut ws, json!({ "type": "voice_join", "channel_id": room })).await;
+    wait_for(&mut ws, "voice_joined", |_| true).await;
+    let path = format!("/alliances/{alliance}/leave");
+    let (s, e) = call(&b.url, &b.owner, "DELETE", &path, Value::Null).await;
+    assert!(s.is_success(), "{e}");
+    wait_for(&mut ws, "voice_kicked", |_| true).await;
+}
+
+#[tokio::test]
+async fn people_who_leave_a_room_together_all_leave_the_list() {
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (alliance, room) = ally(&a, &[&b], "voice").await;
+    let base = format!("alleati-{alliance}");
+    let mut on_a = socket(&a.url, &a.owner).await;
+    // The list goes to who is in the room.
+    let enter = json!({ "type": "voice_join", "channel_id": room });
+    say(&mut on_a, enter).await;
+    wait_for(&mut on_a, "voice_joined", |_| true).await;
+    let mut inside = Vec::new();
+    for i in 0..6 {
+        let who = Identity::generate();
+        join_as(&b.url, &who, &format!("Guest{i}")).await;
+        let mut ws = visit(&b, &a, &alliance, &room, &who).await;
+        say(&mut ws, json!({ "type": "voice_join", "channel_id": room })).await;
+        wait_for(&mut ws, "voice_joined", |_| true).await;
+        inside.push(ws);
+    }
+    let here = |e: &Value| e["participants"].as_array().unwrap().len();
+    wait_for(&mut on_a, "voice_roster_update", |e| here(e) == 7).await;
+    grant(&a, &room, &base, &["messages.read"]).await;
+    for ws in &mut inside {
+        wait_for(ws, "voice_kicked", |_| true).await;
+    }
+    let mut last = 7;
+    while let Ok(Some(Ok(msg))) =
+        tokio::time::timeout(Duration::from_millis(1500), on_a.next()).await
+    {
+        let e: Value = serde_json::from_str(msg.to_text().unwrap_or("")).unwrap_or(Value::Null);
+        if e["type"] == "voice_roster_update" {
+            last = here(&e);
+        }
+    }
+    assert_eq!(last, 1, "the last list heard keeps someone who left");
+}
+
+#[tokio::test]
+async fn an_ally_s_emojis_are_listed_and_shown_through_the_readers_hub() {
+    let (a, b, c) = tokio::join!(hub("alfa"), hub("bravo"), hub("charlie"));
+    let (alliance, _) = ally(&a, &[&b, &c], "text").await;
+    // A 1x1 PNG.
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let body = json!({ "name": "raid", "mime": "image/png", "data_b64": png });
+    let (s, e) = call(&a.url, &a.owner, "POST", "/admin/emojis", body).await;
+    assert!(s.is_success(), "{e}");
+    let (cam, _) = join(&c.url, "Cam").await;
+    let path = format!("/alliances/{alliance}/emojis");
+    let (s, list) = get(&c.url, &cam, &path).await;
+    assert_eq!(s, 200, "{list}");
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list[0]["name"], "raid");
+    assert_eq!(
+        list[0]["hub_public_key"],
+        a.state.hub_identity.public_key_hex()
+    );
+    let image = format!("{}{}", c.url, list[0]["url"].as_str().unwrap());
+    let resp = reqwest::get(image).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "image/png");
+    assert_eq!(&resp.bytes().await.unwrap()[1..4], b"PNG");
+    // Not for someone who is no member there.
+    let (s, _) = get(&c.url, "nobody", &path).await;
+    assert_eq!(s, 401);
+}

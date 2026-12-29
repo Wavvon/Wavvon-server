@@ -255,6 +255,23 @@ pub async fn get_alliance_sticker(
     .await
 }
 
+/// GET /alliances/{alliance_id}/emojis/{id}/image -- as [`get_alliance_sticker`].
+pub async fn get_alliance_emoji(
+    State(state): State<Arc<AppState>>,
+    Path((alliance_id, id)): Path<(String, String)>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    if uuid::Uuid::parse_str(&id).is_err() {
+        return Err((StatusCode::NOT_FOUND, "Emoji not found".to_string()));
+    }
+    proxy_from_members(
+        &state,
+        &alliance_id,
+        &format!("emojis/{id}/image"),
+        "Emoji not found",
+    )
+    .await
+}
+
 /// GET /alliances/{alliance_id}/uploads/{id}
 ///
 /// Streams an attachment from whichever member hub holds it, so a reader of an

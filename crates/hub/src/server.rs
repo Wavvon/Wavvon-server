@@ -1298,6 +1298,14 @@ pub fn create_router_full(
             "/alliances/{alliance_id}/stickers/{sha256}",
             get(routes::alliances::get_alliance_sticker),
         )
+        .route(
+            "/alliances/{alliance_id}/emojis",
+            get(routes::emojis::list_alliance_emojis),
+        )
+        .route(
+            "/alliances/{alliance_id}/emojis/{id}/image",
+            get(routes::alliances::get_alliance_emoji),
+        )
         // ---- Soundboard (soundboard.md §1) ----
         .route(
             "/soundboard",

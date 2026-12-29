@@ -9,8 +9,8 @@ use crate::state::{AppState, PendingVoiceBind};
 
 use crate::routes::ws::conn_state::{ConnState, DispatchResult};
 use crate::routes::ws::voice::{
-    apply_pending_voice_move_assignment, get_voice_participants, get_voice_roster,
-    re_resolve_whisper_sessions, resolve_whisper_target_pubkeys, send_whisper_notification,
+    apply_pending_voice_move_assignment, get_voice_participants, re_resolve_whisper_sessions,
+    resolve_whisper_target_pubkeys, send_whisper_notification,
 };
 
 use super::{send_error, WsTx};
@@ -511,14 +511,7 @@ pub(in crate::routes::ws) async fn handle_voice_join(
         ));
     }
 
-    let roster = get_voice_roster(state, &channel_id).await;
-    let _ = state.voice_event_tx.send((
-        channel_id.clone(),
-        WsServerMessage::VoiceRosterUpdate {
-            channel_id: channel_id.clone(),
-            participants: roster,
-        },
-    ));
+    super::super::voice::announce_roster(state, &channel_id).await;
 
     re_resolve_whisper_sessions(state).await;
 

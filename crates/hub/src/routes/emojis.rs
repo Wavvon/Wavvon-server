@@ -11,11 +11,86 @@ use crate::auth::middleware::AuthUser;
 use crate::permissions::{self, EMOJIS_MANAGE};
 use crate::state::AppState;
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct EmojiInfo {
     pub id: String,
     pub name: String,
     pub url: String,
+}
+
+/// An emoji of a hub in the same alliance.
+#[derive(Serialize)]
+pub struct AllianceEmoji {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub hub_public_key: String,
+}
+
+const ALLY_EMOJIS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const ALLY_EMOJIS_MAX_BYTES: usize = 1024 * 1024;
+
+/// GET /alliances/{alliance_id}/emojis -- what the other hubs of the alliance
+/// call `:name:`, so their members' messages read here as they do there. A hub
+/// that does not answer is left out.
+pub async fn list_alliance_emojis(
+    State(state): State<Arc<AppState>>,
+    _user: AuthUser,
+    Path(alliance_id): Path<String>,
+) -> Result<Json<Vec<AllianceEmoji>>, (StatusCode, String)> {
+    let hubs: Vec<(String, String)> = sqlx::query_as(
+        "SELECT hub_public_key, hub_url FROM alliance_members
+         WHERE alliance_id = $1 AND hub_public_key != $2 ORDER BY joined_at, hub_public_key",
+    )
+    .bind(&alliance_id)
+    .bind(state.hub_identity.public_key_hex())
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let asked = hubs.into_iter().map(|(hub_public_key, url)| {
+        let (state, alliance_id) = (&state, &alliance_id);
+        async move {
+            let list = emojis_of(state, &url).await.unwrap_or_else(|e| {
+                tracing::info!("no emojis from allied hub {url}: {e}");
+                Vec::new()
+            });
+            list.into_iter()
+                .filter(|e| uuid::Uuid::parse_str(&e.id).is_ok())
+                .map(|e| AllianceEmoji {
+                    url: format!("/alliances/{alliance_id}/emojis/{}/image", e.id),
+                    id: e.id,
+                    name: e.name,
+                    hub_public_key: hub_public_key.clone(),
+                })
+                .collect::<Vec<_>>()
+        }
+    });
+    let lists = futures_util::future::join_all(asked).await;
+    Ok(Json(lists.into_iter().flatten().collect()))
+}
+
+async fn emojis_of(state: &AppState, hub_url: &str) -> Result<Vec<EmojiInfo>, String> {
+    use futures_util::StreamExt;
+    let url = format!("{}/emojis", hub_url.trim_end_matches('/'));
+    let resp = crate::routes::preview::fetch_checked(
+        &url,
+        state.allow_private_webhooks,
+        ALLY_EMOJIS_TIMEOUT,
+    )
+    .await
+    .map_err(|(_, e)| e)?;
+    if !resp.status().is_success() {
+        return Err(resp.status().to_string());
+    }
+    let mut body = Vec::new();
+    let mut chunks = resp.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        body.extend_from_slice(&chunk.map_err(|e| e.to_string())?);
+        if body.len() > ALLY_EMOJIS_MAX_BYTES {
+            return Err("too long".to_string());
+        }
+    }
+    serde_json::from_slice(&body).map_err(|e| e.to_string())
 }
 
 pub async fn list_emojis(State(state): State<Arc<AppState>>) -> Json<Vec<EmojiInfo>> {

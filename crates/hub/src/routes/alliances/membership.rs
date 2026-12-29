@@ -939,6 +939,7 @@ pub async fn receive_alliance_member_left(
         .execute(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    crate::allied::members::left_alliance(&state, &peer.public_key, &req.alliance_id).await;
 
     tracing::info!(
         "Alliance {}: hub {} left",

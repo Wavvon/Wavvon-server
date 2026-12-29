@@ -416,12 +416,28 @@ pub async fn push_event_move(
     );
 }
 
+/// Tells everyone who is in a room. One at a time: when several people leave
+/// together, a list read earlier and sent later would be the last one heard,
+/// and keep someone who is gone.
+pub(crate) async fn announce_roster(state: &AppState, channel_id: &str) {
+    static ORDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = ORDER.lock().await;
+    let participants = get_voice_roster(state, channel_id).await;
+    let _ = state.voice_event_tx.send((
+        channel_id.to_string(),
+        WsServerMessage::VoiceRosterUpdate {
+            channel_id: channel_id.to_string(),
+            participants,
+        },
+    ));
+}
+
 /// Roster (sender_id ↔ pubkey map) for `VoiceRosterUpdate` broadcasts.
 /// Invisible members are omitted unconditionally — the broadcast is one
 /// payload for all recipients, so there is no per-viewer exemption here.
 /// Audio stays functional: clients play frames from unmapped sender_ids at
 /// default gain, so a hidden participant is still heard.
-pub async fn get_voice_roster(state: &AppState, channel_id: &str) -> Vec<VoiceRosterEntry> {
+async fn get_voice_roster(state: &AppState, channel_id: &str) -> Vec<VoiceRosterEntry> {
     let sender_ids = state.voice_sender_ids.read().await;
     let ch_map = match sender_ids.get(channel_id) {
         Some(m) => m.clone(),
@@ -514,13 +530,6 @@ pub(crate) async fn hide_from_room(state: &AppState, public_key: &str, hidden: b
         }
         // Refresh the sender_id roster too — it is filtered by the same
         // gate (get_voice_roster), and the DB status is already updated.
-        let roster = get_voice_roster(state, &ch).await;
-        let _ = state.voice_event_tx.send((
-            ch.clone(),
-            WsServerMessage::VoiceRosterUpdate {
-                channel_id: ch,
-                participants: roster,
-            },
-        ));
+        announce_roster(state, &ch).await;
     }
 }

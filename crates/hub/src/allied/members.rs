@@ -810,6 +810,16 @@ pub(crate) async fn invisible(state: &AppState) -> HashSet<String> {
         .collect()
 }
 
+/// `peer` is out of one alliance, though perhaps still an ally through another.
+pub(crate) async fn left_alliance(state: &AppState, peer: &str, alliance_id: &str) {
+    if let Some(people) = state.allied.guests.write().await.get_mut(peer) {
+        for person in people.values_mut() {
+            person.alliances.remove(alliance_id);
+        }
+    }
+    follow_visits(state, peer).await;
+}
+
 /// Who is in a voice room here stays in it as what their hub says of them now,
 /// not as what it said when they came in.
 async fn follow_visits(state: &AppState, peer: &str) {

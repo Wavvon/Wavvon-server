@@ -12,7 +12,8 @@ pub(crate) use models::require_alliance_visibility;
 
 // Re-export all public items so server.rs paths remain unchanged.
 pub use channels::{
-    get_alliance_sticker, get_alliance_upload, list_shared_channels, share_channel, unshare_channel,
+    get_alliance_emoji, get_alliance_sticker, get_alliance_upload, list_shared_channels,
+    share_channel, unshare_channel,
 };
 pub use crud::{create_alliance, get_alliance, leave_alliance, list_alliances};
 pub use managers::{
