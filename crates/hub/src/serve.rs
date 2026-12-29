@@ -10,6 +10,7 @@ use wavvon_hub::cert_worker;
 use wavvon_hub::db;
 use wavvon_hub::dm_worker;
 use wavvon_hub::federation::client::FederationClient;
+use wavvon_hub::friend_worker;
 use wavvon_hub::server;
 use wavvon_hub::state::AppState;
 use wavvon_identity::Identity;
@@ -141,14 +142,15 @@ pub async fn run(
          voice fails silently when the port is blocked.",
         voice_udp_port
     );
-    match settings.web_client_dir.as_deref() {
-        Some(dir) => tracing::info!("web client: serving from {dir}"),
-        None => match settings.web_client_url.as_deref() {
-            Some(url) => tracing::info!("web client: serving the pinned download from {url}"),
-            None => tracing::info!(
-                "web client: disabled (set WAVVON_WEB_CLIENT_DIR or WAVVON_WEB_CLIENT_URL to enable)"
-            ),
-        },
+    match settings
+        .web_client
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+    {
+        Some(value) => tracing::info!("web client: {value}"),
+        None => tracing::info!(
+            "web client: none hosted (set WAVVON_WEB_CLIENT to an address or a path to serve one)"
+        ),
     }
 
     if is_new {
@@ -266,54 +268,10 @@ pub async fn run(
         tracing::warn!("default soundboard not installed: {e}");
     }
 
-    // If owner_pubkey is configured, seed that key as the hub owner before
-    // serving any traffic. Idempotent: skipped if the key is already owner.
-    // The farm sets this when spawning a hub created by a specific user.
-    if let Some(owner_pk) = settings.owner_pubkey.as_deref() {
-        let owner_pk = owner_pk.trim().to_lowercase();
-        if owner_pk.len() == 64 && owner_pk.chars().all(|c| c.is_ascii_hexdigit()) {
-            let current: Option<String> = sqlx::query_scalar(
-                "SELECT user_public_key FROM user_roles WHERE role_id = 'builtin-owner' LIMIT 1",
-            )
-            .fetch_optional(&db)
-            .await
-            .unwrap_or(None);
-
-            if current.as_deref() != Some(&owner_pk) {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs() as i64;
-                sqlx::query(
-                    "INSERT INTO users (public_key, first_seen_at, is_member) VALUES ($1, $2, TRUE)
-                         ON CONFLICT (public_key) DO UPDATE SET is_member = TRUE",
-                )
-                .bind(&owner_pk)
-                .bind(now)
-                .execute(&db)
-                .await
-                .ok();
-                sqlx::query("DELETE FROM user_roles WHERE role_id = 'builtin-owner'")
-                    .execute(&db)
-                    .await
-                    .ok();
-                sqlx::query(
-                    "INSERT INTO user_roles (user_public_key, role_id, assigned_at) VALUES ($1, 'builtin-owner', $2)
-                     ON CONFLICT (user_public_key, role_id) DO UPDATE SET assigned_at = excluded.assigned_at",
-                )
-                .bind(&owner_pk)
-                .bind(now)
-                .execute(&db)
-                .await
-                .ok();
-                tracing::info!(
-                    "Hub owner seeded from owner_pubkey: {}…",
-                    &owner_pk[..16.min(owner_pk.len())]
-                );
-            }
-        } else {
-            tracing::warn!("owner_pubkey is set but not a valid 64-char hex key; ignoring");
-        }
+    // Before serving any traffic. The farm sets this when spawning a hub
+    // created by a specific user.
+    if let Some(key) = settings.owner_pubkey.as_deref() {
+        wavvon_hub::owner::seat_configured(&db, key).await?;
     }
 
     if settings.owner_pubkey.is_none() {
@@ -454,6 +412,9 @@ pub async fn run(
         chat_tx,
         federation_client: FederationClient::new(),
         peer_tokens: RwLock::new(HashMap::new()),
+        peer_logins: Default::default(),
+        link_client: wavvon_hub::state::link_client(),
+        allied: Default::default(),
         http_client,
         voice_channels: RwLock::new(HashMap::new()),
         voice_last_active: RwLock::new(HashMap::new()),
@@ -470,7 +431,9 @@ pub async fn run(
         dm_tx,
         online_users: RwLock::new(HashMap::new()),
         screen_shares: RwLock::new(HashMap::new()),
-        federated_masters: RwLock::new(HashMap::new()),
+        remote_device_keys: RwLock::new(HashMap::new()),
+        voice_device_records: RwLock::new(HashMap::new()),
+        voice_device_chains: RwLock::new(HashMap::new()),
         app_sessions: RwLock::new(HashMap::new()),
         farm_url,
         cached_farm_pubkey,
@@ -490,6 +453,7 @@ pub async fn run(
         voice_pending_binds: RwLock::new(HashMap::new()),
         ws_key_senders: RwLock::new(HashMap::new()),
         rate_limiters: Default::default(),
+        sends: Default::default(),
         preview_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         search,
         reindex_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -560,6 +524,7 @@ pub async fn run(
 
     // Retry undelivered federated DMs in the background.
     dm_worker::spawn(state.clone());
+    friend_worker::spawn(state.clone());
 
     // Issue certifications to eligible members daily.
     cert_worker::spawn(state.clone());
@@ -573,9 +538,15 @@ pub async fn run(
 
     // Sync federated ban lists from subscribed sources every 6 hours.
     wavvon_hub::banlist_worker::spawn(state.clone());
+    wavvon_hub::alliance_names_worker::spawn(state.clone());
+    wavvon_hub::allied::guest::spawn(state.clone());
+    wavvon_hub::allied::members::load(&state).await?;
+    wavvon_hub::allied::members::spawn_watch(state.clone());
 
     // Poll known subkey issuers for revocations every 6 hours.
     wavvon_hub::subkey_revocation_worker::spawn(state.clone());
+    wavvon_hub::device_keys_worker::spawn(state.clone());
+    wavvon_hub::recovery_worker::spawn(state.clone());
 
     // Post event reminder cards a configured number of minutes before start.
     wavvon_hub::reminder_worker::spawn(state.clone());
@@ -696,13 +667,14 @@ pub async fn run(
     // Load and validate the web client directory when configured.
     // Fail fast here so a misconfigured path doesn't silently result in a
     // running hub that 404s everything at /.
-    let web_client_dir = match wavvon_hub::web_client_fetch::resolve_settings(&settings).await {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::error!("web client configuration error: {e:#}");
-            std::process::exit(1);
-        }
-    };
+    let web_client_dir =
+        match wavvon_hub::web_client_fetch::resolve(settings.web_client.as_deref()).await {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::error!("web client configuration error: {e:#}");
+                std::process::exit(1);
+            }
+        };
     let web_client_cfg = match web_client_dir {
         Some(dir) => match wavvon_hub::web_client::WebClientConfig::load(&dir) {
             Ok(cfg) => {

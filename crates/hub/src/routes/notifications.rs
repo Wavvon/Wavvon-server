@@ -170,40 +170,133 @@ pub async fn list_notifications(
         held.iter().find(|(r, _)| *r == id).map(|(_, n)| n.clone())
     };
 
-    Ok(Json(
-        rows.into_iter()
-            .map(
-                |(
-                    id,
+    let mut out: Vec<Notification> = rows
+        .into_iter()
+        .map(
+            |(
+                id,
+                kind,
+                channel_id,
+                channel_name,
+                message_id,
+                sender,
+                sender_name,
+                content,
+                parent,
+                created_at,
+                read,
+            )| {
+                Notification {
+                    role_name: role_name(&kind, &content),
+                    id: id.to_string(),
                     kind,
                     channel_id,
                     channel_name,
                     message_id,
                     sender,
                     sender_name,
-                    content,
-                    parent,
+                    excerpt: content.chars().take(EXCERPT_CHARS).collect(),
+                    reply_excerpt: parent.map(|p| p.chars().take(EXCERPT_CHARS).collect()),
                     created_at,
                     read,
-                )| {
-                    Notification {
-                        role_name: role_name(&kind, &content),
-                        id: id.to_string(),
-                        kind,
-                        channel_id,
-                        channel_name,
-                        message_id,
-                        sender,
-                        sender_name,
-                        excerpt: content.chars().take(EXCERPT_CHARS).collect(),
-                        reply_excerpt: parent.map(|p| p.chars().take(EXCERPT_CHARS).collect()),
-                        created_at,
-                        read,
-                    }
-                },
-            )
-            .collect(),
-    ))
+                }
+            },
+        )
+        .collect();
+    out.extend(from_allies(&state, &user.public_key, cursor, q.unread, limit).await?);
+    out.sort_by_key(|n| std::cmp::Reverse(n.id.parse::<i64>().unwrap_or(0)));
+    out.truncate(limit as usize);
+    Ok(Json(out))
+}
+
+type AlliedRow = (i64, String, String, String, String, i64, bool);
+
+/// Those about messages in allies' channels. Only the reference is kept here,
+/// so each message is read from its hub; one that cannot be is left out.
+async fn from_allies(
+    state: &AppState,
+    recipient: &str,
+    cursor: Option<i64>,
+    unread: bool,
+    limit: i64,
+) -> Result<Vec<Notification>, (StatusCode, String)> {
+    let readable: Vec<String> = crate::allied::readable(state, recipient)
+        .await
+        .into_iter()
+        .collect();
+    let waiting: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM allied_notifications n
+         LEFT JOIN channel_last_read r
+           ON r.user_pubkey = n.recipient AND r.channel_id = n.channel_id
+         WHERE n.recipient = $1 AND n.channel_id = ANY($2)
+           AND n.created_at > COALESCE(r.last_read_at, 0))",
+    )
+    .bind(recipient)
+    .bind(&readable)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if waiting {
+        // Read since, on the ally's hub, by a member of both.
+        crate::allied::unread(state, recipient).await?;
+    }
+    let rows: Vec<AlliedRow> = sqlx::query_as(
+        "SELECT n.id, n.kind, n.channel_id, n.message_id, n.sender, n.created_at,
+                n.created_at <= COALESCE(r.last_read_at, 0)
+         FROM allied_notifications n
+         LEFT JOIN channel_last_read r
+           ON r.user_pubkey = n.recipient AND r.channel_id = n.channel_id
+         WHERE n.recipient = $1
+           AND n.channel_id = ANY($2)
+           AND ($3::BIGINT IS NULL OR n.id < $3)
+           AND (NOT $4 OR n.created_at > COALESCE(r.last_read_at, 0))
+         ORDER BY n.id DESC
+         LIMIT $5",
+    )
+    .bind(recipient)
+    .bind(&readable)
+    .bind(cursor)
+    .bind(unread)
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let read = |row: AlliedRow| async move {
+        let (id, kind, channel_id, message_id, sender, created_at, read) = row;
+        let access = crate::allied::access(state, recipient, &channel_id)
+            .await
+            .ok()??;
+        let path = format!("/channels/{channel_id}/messages/{message_id}");
+        let message = crate::allied::forward::read(state, &access, recipient, &path).await?;
+        let start = |v: &serde_json::Value| {
+            v.as_str()
+                .map(|s| s.chars().take(EXCERPT_CHARS).collect::<String>())
+        };
+        Some(Notification {
+            role_name: None,
+            id: id.to_string(),
+            kind,
+            channel_name: access.remote.channel.info.channel_name.clone(),
+            channel_id,
+            message_id,
+            sender,
+            sender_name: message["sender_name"].as_str().map(str::to_string),
+            excerpt: start(&message["content"]).unwrap_or_default(),
+            reply_excerpt: start(&message["reply_to"]["content_preview"]),
+            created_at,
+            read,
+        })
+    };
+    use futures_util::StreamExt;
+    let fetched = futures_util::stream::iter(rows.into_iter().map(read))
+        .buffered(8)
+        .filter_map(std::future::ready)
+        .collect();
+    Ok(
+        tokio::time::timeout(std::time::Duration::from_secs(5), fetched)
+            .await
+            .unwrap_or_default(),
+    )
 }
 
 /// The channels holding a notification for this member that they may still
@@ -238,7 +331,9 @@ pub async fn unread_counts(
 ) -> Result<std::collections::HashMap<String, i64>, sqlx::Error> {
     let rows: Vec<(String, i64)> = sqlx::query_as(
         "SELECT n.channel_id, COUNT(*)
-         FROM notifications n
+         FROM (SELECT recipient, channel_id, created_at FROM notifications
+               UNION ALL
+               SELECT recipient, channel_id, created_at FROM allied_notifications) n
          LEFT JOIN channel_last_read r
            ON r.user_pubkey = n.recipient AND r.channel_id = n.channel_id
          WHERE n.recipient = $1 AND n.created_at > COALESCE(r.last_read_at, 0)

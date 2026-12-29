@@ -1055,10 +1055,10 @@ async fn fetch_portfolio(
     state: &AppState,
     issuer_pubkey: &str,
     issuer_url: &str,
-    master_pubkey: &str,
+    identity_id: &str,
 ) -> Vec<Certification> {
     let now = unix_timestamp();
-    let key = (issuer_pubkey.to_string(), master_pubkey.to_string());
+    let key = (issuer_pubkey.to_string(), identity_id.to_string());
 
     if let Some((fetched_at, cached)) = state.cert_portfolio_cache.read().await.get(&key) {
         if now - fetched_at < PORTFOLIO_CACHE_TTL_SECS {
@@ -1069,7 +1069,7 @@ async fn fetch_portfolio(
     let url = format!(
         "{}/identity/{}/certs",
         issuer_url.trim_end_matches('/'),
-        master_pubkey
+        identity_id
     );
     let fetched: Vec<Certification> = match state
         .http_client
@@ -1099,7 +1099,7 @@ async fn fetch_portfolio(
     fetched
 }
 
-/// Every cert the trusted issuers hold for `master_pubkey`, fetched
+/// Every cert the trusted issuers hold for `identity_id`, fetched
 /// concurrently (hub-certifications.md §11).
 ///
 /// The receiving hub pulls because nothing pushes: no client sends the
@@ -1111,7 +1111,7 @@ pub async fn pull_portfolios(
     state: &AppState,
     trusted_issuers: &[String],
     urls: &std::collections::HashMap<String, String>,
-    master_pubkey: &str,
+    identity_id: &str,
 ) -> Vec<Certification> {
     let targets: Vec<(&String, &String)> = trusted_issuers
         .iter()
@@ -1124,7 +1124,7 @@ pub async fn pull_portfolios(
 
     let fetches = targets
         .into_iter()
-        .map(|(pk, url)| fetch_portfolio(state, pk, url, master_pubkey));
+        .map(|(pk, url)| fetch_portfolio(state, pk, url, identity_id));
 
     futures_util::future::join_all(fetches)
         .await

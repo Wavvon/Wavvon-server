@@ -27,7 +27,7 @@ fn list(issuer: &Identity, signer: &Identity, target: &str) -> serde_json::Value
     let payload = json!({
         "issuer_pubkey": issuer.public_key_hex(),
         "issued_at": 1,
-        "entries": [{ "master_pubkey": target, "reason": null, "added_at": 1 }],
+        "entries": [{ "identity_id": target, "reason": null, "added_at": 1 }],
     });
     let sig = signer.sign(serde_json::to_string(&payload).unwrap().as_bytes());
     json!({ "payload": payload, "signature": hex::encode(sig.to_bytes()) })

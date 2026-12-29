@@ -38,7 +38,9 @@ impl Visibility {
                 .fetch_all(db)
                 .await?;
         let rows: Vec<(String, bool)> = sqlx::query_as(
-            "SELECT channel_id, shown FROM channel_visibility WHERE user_public_key = $1",
+            "SELECT channel_id, shown FROM channel_visibility WHERE user_public_key = $1
+             UNION ALL
+             SELECT channel_id, shown FROM allied_channel_visibility WHERE user_public_key = $1",
         )
         .bind(member)
         .fetch_all(db)
@@ -103,6 +105,14 @@ async fn readable_channel(
     member: &str,
     channel_id: &str,
 ) -> Result<(), ApiError> {
+    if state.allied.knows(channel_id).await {
+        let open = crate::allied::reach(state, member).await.open;
+        return if open.contains(channel_id) {
+            Ok(())
+        } else {
+            Err((StatusCode::NOT_FOUND, "Channel not found".to_string()))
+        };
+    }
     let is_category: Option<bool> =
         sqlx::query_scalar("SELECT is_category FROM channels WHERE id = $1")
             .bind(channel_id)
@@ -134,6 +144,20 @@ pub async fn set_visibility(
     Json(req): Json<SetVisibilityRequest>,
 ) -> Result<StatusCode, ApiError> {
     readable_channel(&state, &user.public_key, &channel_id).await?;
+    if state.allied.knows(&channel_id).await {
+        sqlx::query(
+            "INSERT INTO allied_channel_visibility (user_public_key, channel_id, shown)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (user_public_key, channel_id) DO UPDATE SET shown = EXCLUDED.shown",
+        )
+        .bind(&user.public_key)
+        .bind(&channel_id)
+        .bind(req.shown)
+        .execute(&state.db)
+        .await
+        .map_err(db_err)?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     sqlx::query(
         "INSERT INTO channel_visibility (user_public_key, channel_id, shown, set_at, source)
          VALUES ($1, $2, $3, $4, 'member')
@@ -157,12 +181,17 @@ pub async fn reset_visibility(
     Path(channel_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     readable_channel(&state, &user.public_key, &channel_id).await?;
-    sqlx::query("DELETE FROM channel_visibility WHERE user_public_key = $1 AND channel_id = $2")
-        .bind(&user.public_key)
-        .bind(&channel_id)
-        .execute(&state.db)
-        .await
-        .map_err(db_err)?;
+    for sql in [
+        "DELETE FROM channel_visibility WHERE user_public_key = $1 AND channel_id = $2",
+        "DELETE FROM allied_channel_visibility WHERE user_public_key = $1 AND channel_id = $2",
+    ] {
+        sqlx::query(sql)
+            .bind(&user.public_key)
+            .bind(&channel_id)
+            .execute(&state.db)
+            .await
+            .map_err(db_err)?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

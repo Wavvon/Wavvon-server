@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, StatusCode},
     response::Response,
     Json,
@@ -41,6 +41,7 @@ const ALT_MAX: usize = 120;
 const IMAGE_MAX_BYTES: usize = 64 * 1024;
 const IMAGE_HEIGHT: u32 = 72;
 const URL_MAX: usize = 512;
+const NAME_MAX: usize = 100;
 /// Level 0 and a badge's ten levels.
 const LEVELS_MAX: usize = 11;
 const DEF_MAX_BYTES: usize = 64 * 1024;
@@ -224,7 +225,7 @@ pub async fn held_level(state: &AppState, pubkey: &str) -> ApiResult<Option<i32>
     }
     let member: Option<String> = sqlx::query_scalar(
         "SELECT public_key FROM users
-         WHERE (public_key = $1 OR master_pubkey = $1) AND is_member
+         WHERE (public_key = $1 OR identity_id = $1) AND is_member
            AND NOT EXISTS (SELECT 1 FROM bans b WHERE b.target_public_key = users.public_key)
          LIMIT 1",
     )
@@ -475,7 +476,33 @@ pub async fn put_crest(
         },
     )
     .await?;
-    Ok(Json(load_own(&state).await?))
+    let own = load_own(&state).await?;
+    // Members wearing this hub's crest read it from the cache: refresh every
+    // copy that is this hub's own now, not at the next stale pass.
+    let own_urls: Vec<String> =
+        sqlx::query_scalar("SELECT hub_url FROM crest_remote WHERE is_self")
+            .fetch_all(&state.db)
+            .await
+            .map_err(db_err)?;
+    for url in &own_urls {
+        let _ = cache_crest(&state, url, own.clone(), true).await;
+    }
+    // Open clients redraw every member wearing it (#699).
+    let wearers: Vec<String> = sqlx::query_scalar(
+        "SELECT public_key FROM users
+          WHERE crest_level IS NOT NULL AND crest_hub_url = ANY($1)",
+    )
+    .bind(&own_urls)
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err)?;
+    let announce = state.clone();
+    tokio::spawn(async move {
+        for pk in wearers {
+            crate::routes::me::announce_member_updated(&announce, &pk).await;
+        }
+    });
+    Ok(Json(own))
 }
 
 // ---------------------------------------------------------------------------
@@ -550,7 +577,7 @@ fn valid_url(u: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// A crest as members of this hub see it next to someone's name.
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct WornCrest {
     pub hub_url: String,
     pub hub_name: String,
@@ -562,7 +589,8 @@ pub struct WornCrest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     pub colors: Vec<String>,
-    /// This hub's cached copy of the image.
+    /// The copy of the image on the hub that answers. `from` is the hub that
+    /// made it: a hub allied with that one fetches it there on first use.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -632,7 +660,7 @@ enum Answer {
 /// The member's level at `url`, refreshing that hub's crest in the cache.
 /// This hub's own crest is answered locally.
 async fn ask(state: &AppState, url: &str, pubkey: &str) -> Answer {
-    if url == normalize_url(&load_hub_url(state).await) {
+    if is_self(state, url).await {
         let crest = match load_own(state).await {
             Ok(c) => c,
             Err(_) => return Answer::Unreachable,
@@ -662,6 +690,35 @@ async fn ask(state: &AppState, url: &str, pubkey: &str) -> Answer {
             }
         }
         _ => Answer::Unreachable,
+    }
+}
+
+/// Whether `url` is this hub: its configured `hub_url`, an address already
+/// recognised, or one whose `/info` answers with this hub's key. The last
+/// covers a hub with no `hub_url` setting, which would otherwise read its own
+/// crest from a cache that the owner's changes never reach.
+async fn is_self(state: &AppState, url: &str) -> bool {
+    if url == normalize_url(&load_hub_url(state).await) {
+        return true;
+    }
+    let known: Option<bool> =
+        sqlx::query_scalar("SELECT is_self FROM crest_remote WHERE hub_url = $1")
+            .bind(url)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+    if known == Some(true) {
+        return true;
+    }
+    let own = state.hub_identity.public_key_hex();
+    match get_capped(state, &format!("{url}/info"), 64 * 1024).await {
+        Some((status, body)) if status.is_success() => {
+            serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .is_some_and(|v| v["public_key"].as_str() == Some(own.as_str()))
+        }
+        _ => false,
     }
 }
 
@@ -707,34 +764,42 @@ async fn cache_crest(state: &AppState, url: &str, mut crest: Crest, local: bool)
             continue;
         };
         let hash = hex::encode(Sha256::digest(&bytes));
-        let mime = if bytes.starts_with(b"\x89PNG") {
-            "image/png"
-        } else {
-            "image/webp"
-        };
-        let _ = sqlx::query(
-            "INSERT INTO crest_remote_images (hash, mime, data) VALUES ($1, $2, $3)
-             ON CONFLICT (hash) DO NOTHING",
-        )
-        .bind(&hash)
-        .bind(mime)
-        .bind(&bytes)
-        .execute(&state.db)
-        .await;
+        keep_image(state, &hash, &bytes).await;
         level.image_url = Some(format!("/crests/image/{hash}"));
     }
     let def = serde_json::to_value(&crest).map_err(|_| ())?;
     sqlx::query(
-        "INSERT INTO crest_remote (hub_url, def, fetched_at) VALUES ($1, $2, $3)
-         ON CONFLICT (hub_url) DO UPDATE SET def = excluded.def, fetched_at = excluded.fetched_at",
+        "INSERT INTO crest_remote (hub_url, def, fetched_at, is_self) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (hub_url) DO UPDATE SET def = excluded.def, fetched_at = excluded.fetched_at,
+                                             is_self = excluded.is_self",
     )
     .bind(url)
     .bind(def)
     .bind(unix_timestamp())
+    .bind(local)
     .execute(&state.db)
     .await
     .map_err(|_| ())?;
     Ok(())
+}
+
+/// Caches an image under its hash; answers its type.
+async fn keep_image(state: &AppState, hash: &str, bytes: &[u8]) -> &'static str {
+    let mime = if bytes.starts_with(b"\x89PNG") {
+        "image/png"
+    } else {
+        "image/webp"
+    };
+    let _ = sqlx::query(
+        "INSERT INTO crest_remote_images (hash, mime, data) VALUES ($1, $2, $3)
+         ON CONFLICT (hash) DO NOTHING",
+    )
+    .bind(hash)
+    .bind(mime)
+    .bind(bytes)
+    .execute(&state.db)
+    .await;
+    mime
 }
 
 async fn fetch_image(state: &AppState, url: &str, path: &str) -> Option<Vec<u8>> {
@@ -802,6 +867,7 @@ fn sanitize(mut crest: Crest) -> Crest {
 pub async fn get_cached_image(
     State(state): State<Arc<AppState>>,
     Path(hash): Path<String>,
+    Query(q): Query<ImageQuery>,
 ) -> ApiResult<Response> {
     let row: Option<(Vec<u8>, String)> =
         sqlx::query_as("SELECT data, mime FROM crest_remote_images WHERE hash = $1")
@@ -809,8 +875,104 @@ pub async fn get_cached_image(
             .fetch_optional(&state.db)
             .await
             .map_err(db_err)?;
-    let (bytes, mime) = row.ok_or((StatusCode::NOT_FOUND, "No such crest image".to_string()))?;
-    image_response(bytes, &mime)
+    if let Some((bytes, mime)) = row {
+        return image_response(bytes, &mime);
+    }
+    let none = || (StatusCode::NOT_FOUND, "No such crest image".to_string());
+    let from = q.from.filter(|_| is_hash(&hash)).ok_or_else(none)?;
+    let ally: String = sqlx::query_scalar(
+        "SELECT hub_url FROM alliance_members WHERE hub_public_key = $1 LIMIT 1",
+    )
+    .bind(&from)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_err)?
+    .filter(|_| from != state.hub_identity.public_key_hex())
+    .ok_or_else(none)?;
+    let bytes = fetch_image(
+        &state,
+        &normalize_url(&ally),
+        &format!("/crests/image/{hash}"),
+    )
+    .await
+    .filter(|b| hex::encode(Sha256::digest(b)) == hash)
+    .ok_or_else(none)?;
+    let mime = keep_image(&state, &hash, &bytes).await;
+    image_response(bytes, mime)
+}
+
+#[derive(Deserialize)]
+pub struct ImageQuery {
+    /// Public key of the hub that made the copy.
+    pub from: Option<String>,
+}
+
+fn is_hash(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A crest an ally says one of its members wears: held to this hub's limits
+/// and policy, its image nowhere but on a hub.
+pub fn from_ally(mut crest: WornCrest, shown: &Shown) -> Option<WornCrest> {
+    crest.hub_url = normalize_url(&crest.hub_url);
+    if !valid_url(&crest.hub_url) || !shown.allows(&crest.hub_url, false) {
+        return None;
+    }
+    crest.hub_name = crest.hub_name.chars().take(NAME_MAX).collect();
+    crest.level_name = crest.level_name.chars().take(NAME_MAX).collect();
+    let cut = |s: &mut Option<String>, n: usize| {
+        if let Some(v) = s {
+            *v = v.chars().take(n).collect();
+        }
+    };
+    cut(&mut crest.icon, ICON_MAX);
+    cut(&mut crest.text, TEXT_MAX);
+    cut(&mut crest.alt, ALT_MAX);
+    crest.colors.truncate(2);
+    let ours = |u: &String| {
+        let rest = u.strip_prefix("/crests/image/").unwrap_or_default();
+        let (hash, from) = rest.split_once("?from=").unwrap_or((rest, ""));
+        is_hash(hash) && is_hash(from)
+    };
+    crest.image_url = crest.image_url.filter(ours);
+    Some(crest)
+}
+
+/// Which crests this hub lets show.
+pub struct Shown {
+    policy: CrestPolicy,
+    own: String,
+    allies: Vec<String>,
+}
+
+impl Shown {
+    pub async fn load(state: &AppState) -> Self {
+        let policy = load_policy(&state.db).await;
+        let allies = if policy.policy == "allies" {
+            sqlx::query_scalar::<_, String>("SELECT DISTINCT hub_url FROM alliance_members")
+                .fetch_all(&state.db)
+                .await
+                .unwrap_or_default()
+                .iter()
+                .map(|u| normalize_url(u))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            policy,
+            own: normalize_url(&load_hub_url(state).await),
+            allies,
+        }
+    }
+
+    fn allows(&self, url: &str, is_self: bool) -> bool {
+        // This hub's own crest is always one of "allies", hub_url or not.
+        let near = || is_self || url == self.own || self.allies.iter().any(|a| a == url);
+        self.policy.policy != "none"
+            && !self.policy.blocklist.iter().any(|b| b == url)
+            && (self.policy.policy != "allies" || near())
+    }
 }
 
 /// The crests `pubkeys` wear here, as this hub's policy lets them show.
@@ -819,12 +981,12 @@ pub async fn worn_crests(state: &AppState, pubkeys: &[String]) -> HashMap<String
     if pubkeys.is_empty() {
         return out;
     }
-    let policy = load_policy(&state.db).await;
-    if policy.policy == "none" {
+    let shown = Shown::load(state).await;
+    if shown.policy.policy == "none" {
         return out;
     }
-    let rows: Vec<(String, String, i32, bool, serde_json::Value)> = sqlx::query_as(
-        "SELECT u.public_key, u.crest_hub_url, u.crest_level, u.crest_verified, r.def
+    let rows: Vec<(String, String, i32, bool, serde_json::Value, bool)> = sqlx::query_as(
+        "SELECT u.public_key, u.crest_hub_url, u.crest_level, u.crest_verified, r.def, r.is_self
          FROM users u JOIN crest_remote r ON r.hub_url = u.crest_hub_url
          WHERE u.public_key = ANY($1) AND u.crest_level IS NOT NULL",
     )
@@ -832,22 +994,8 @@ pub async fn worn_crests(state: &AppState, pubkeys: &[String]) -> HashMap<String
     .fetch_all(&state.db)
     .await
     .unwrap_or_default();
-    let own = normalize_url(&load_hub_url(state).await);
-    let allies: Vec<String> = if policy.policy == "allies" {
-        sqlx::query_scalar::<_, String>("SELECT DISTINCT hub_url FROM alliance_members")
-            .fetch_all(&state.db)
-            .await
-            .unwrap_or_default()
-            .iter()
-            .map(|u| normalize_url(u))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    for (pk, url, level, verified, def) in rows {
-        if policy.blocklist.contains(&url)
-            || (policy.policy == "allies" && url != own && !allies.contains(&url))
-        {
+    for (pk, url, level, verified, def, is_self) in rows {
+        if !shown.allows(&url, is_self) {
             continue;
         }
         let Ok(crest) = serde_json::from_value::<Crest>(def) else {
@@ -875,7 +1023,10 @@ pub async fn worn_crests(state: &AppState, pubkeys: &[String]) -> HashMap<String
                 icon: look.icon.clone(),
                 text: look.text.clone(),
                 colors: look.colors.clone(),
-                image_url: look.image_url.clone(),
+                image_url: look
+                    .image_url
+                    .as_ref()
+                    .map(|u| format!("{u}?from={}", state.hub_identity.public_key_hex())),
                 alt: look.alt.clone(),
                 verified,
             },

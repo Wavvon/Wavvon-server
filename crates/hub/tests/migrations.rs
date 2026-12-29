@@ -210,6 +210,7 @@ async fn peers_admitted_as_members_are_demoted_once_and_people_are_spared() {
         "INSERT INTO user_roles (user_public_key, role_id, assigned_at) VALUES ('hub-owner', 'builtin-owner', 1)",
         "INSERT INTO sessions (token, public_key, created_at, scope) VALUES ('t1', 'hub-only', 1, 'member')",
         "DELETE FROM hub_settings WHERE key = 'peer_membership_cleanup_v1'",
+        "ALTER TABLE users RENAME COLUMN identity_id TO master_pubkey",
     ] {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
@@ -282,6 +283,25 @@ async fn a_step_does_not_rerun_on_restart() {
 async fn a_database_without_the_marker_runs_every_step() {
     let (pool, _guard) = common::create_test_db().await;
 
+    // The shape of a database that predates the marker: the personal-axis
+    // tables still key by `master_pubkey`, which step 54 renames.
+    for table in [
+        "users",
+        "home_hub_designations",
+        "subkey_certs",
+        "subkey_revocations",
+        "prefs_blobs",
+        "pairing_offers",
+        "device_keys",
+        "device_retirements",
+    ] {
+        sqlx::query(&format!(
+            "ALTER TABLE {table} RENAME COLUMN identity_id TO master_pubkey"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
     for sql in [
         "DROP TABLE schema_version",
         "INSERT INTO users (public_key, first_seen_at) VALUES ('owner', 1)",
@@ -837,4 +857,48 @@ async fn at_most_one_hub_theme_is_in_use() {
     };
     insert("a").await.unwrap();
     assert!(insert("b").await.is_err());
+}
+
+#[tokio::test]
+async fn step_70_lets_whoever_may_join_an_allied_room_share_in_it() {
+    let (pool, _guard) = common::create_test_db().await;
+    for sql in [
+        "INSERT INTO users (public_key, first_seen_at, last_seen_at) VALUES ('u', 1, 1)",
+        "INSERT INTO alliances (id, name, created_by, created_at) VALUES ('al', 'Al', 'u', 1)",
+        "INSERT INTO channels (id, name, created_by, created_at) VALUES
+           ('open', 'v1', 'u', 1), ('shut', 'v2', 'u', 1)",
+        "INSERT INTO channel_alliance_overwrites
+           (channel_id, alliance_id, role_id, permission, allow, created_at) VALUES
+           ('open', 'al', 'alleati-al', 'voice.join', TRUE, 1),
+           ('shut', 'al', 'alleati-al', 'voice.join', FALSE, 1)",
+        "ALTER TABLE messages DROP COLUMN author_hub",
+        "ALTER TABLE alliances ADD COLUMN people_visible BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE users ADD COLUMN findable_by_allies BOOLEAN NOT NULL DEFAULT FALSE",
+        "UPDATE schema_version SET version = 69",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+
+    let granted: Vec<(String, String)> = sqlx::query_as(
+        "SELECT channel_id, permission FROM channel_alliance_overwrites
+         WHERE allow ORDER BY permission",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let of_open = |p: &str| ("open".to_string(), p.to_string());
+    assert_eq!(
+        granted,
+        ["voice.camera", "voice.join", "voice.screen_share"].map(of_open)
+    );
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::TEXT FROM information_schema.columns
+         WHERE column_name IN ('author_hub', 'people_visible', 'findable_by_allies')
+           AND table_name IN ('messages', 'alliances', 'users')",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(columns, ["author_hub"]);
 }

@@ -163,9 +163,13 @@ async fn full_def(db: &sqlx::PgPool, row: DefRow) -> ApiResult<BadgeDef> {
 
 /// A message a member sent: one more message, and one more active day if it
 /// is the first today.
-pub async fn count_message(db: &sqlx::PgPool, pubkey: &str, now: i64) {
+pub async fn count_message(
+    db: impl sqlx::PgExecutor<'_>,
+    pubkey: &str,
+    now: i64,
+) -> Result<(), sqlx::Error> {
     let day = now / 86400;
-    let _ = sqlx::query(
+    sqlx::query(
         "INSERT INTO member_stats (public_key, messages, active_days, last_active_day)
          VALUES ($1, 1, 1, $2)
          ON CONFLICT (public_key) DO UPDATE SET
@@ -177,7 +181,8 @@ pub async fn count_message(db: &sqlx::PgPool, pubkey: &str, now: i64) {
     .bind(pubkey)
     .bind(day)
     .execute(db)
-    .await;
+    .await?;
+    Ok(())
 }
 
 /// The first socket of a member opened: time online starts. The socket

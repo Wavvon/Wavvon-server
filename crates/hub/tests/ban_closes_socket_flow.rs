@@ -121,45 +121,21 @@ async fn a_kick_closes_the_members_open_socket() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revocation_closes_the_devices_open_socket() {
     let (base, _state, _guard) = start_hub().await;
+    let owner = common::Owner::new();
     let device = Identity::generate();
-    let token = authenticate(&base, &device).await;
-    let master = device.master().unwrap();
-    let (master_pk, device_pk) = (master.public_key_hex(), device.public_key_hex());
-
+    let cert = owner.cert_for(&device.public_key_hex(), "phone");
+    let token =
+        crate::device_keys_flow::http_device_token(&base, &device, &cert, &owner.records()).await;
+    let master_pk = owner.id.clone();
+    let device_pk = device.public_key_hex();
     let client = reqwest::Client::new();
-    let bytes = wavvon_identity::SubkeyCert::signing_bytes(
-        &master_pk,
+    let revocation = wavvon_identity::RevocationEntry::issue(
+        &owner.controller,
+        &owner.id,
+        owner.chain.sequence(),
         &device_pk,
-        "phone",
-        1_700_000_000,
-        None,
-        &[],
+        1,
     );
-    let cert = wavvon_identity::SubkeyCert {
-        master_pubkey: master_pk.clone(),
-        subkey_pubkey: device_pk.clone(),
-        device_label: "phone".to_string(),
-        issued_at: 1_700_000_000,
-        not_after: None,
-        fallback_hubs: vec![],
-        signature: hex::encode(master.sign(&bytes).to_bytes()),
-    };
-    let r = client
-        .post(format!("{base}/identity/{master_pk}/devices"))
-        .bearer_auth(&token)
-        .json(&cert)
-        .send()
-        .await
-        .unwrap();
-    assert!(r.status().is_success(), "devices: {}", r.status());
-
-    let bytes = wavvon_identity::RevocationEntry::signing_bytes(&master_pk, &device_pk, 1);
-    let revocation = wavvon_identity::RevocationEntry {
-        master_pubkey: master_pk.clone(),
-        subkey_pubkey: device_pk,
-        revoked_at: 1,
-        signature: hex::encode(master.sign(&bytes).to_bytes()),
-    };
     let closed = closed_by_server(&base, &token, async {
         let r = client
             .post(format!("{base}/identity/{master_pk}/revocations"))
@@ -181,7 +157,7 @@ async fn banlist_server(issuer: &Identity, target: &str) -> String {
     let payload = json!({
         "issuer_pubkey": issuer.public_key_hex(),
         "issued_at": 1,
-        "entries": [{ "master_pubkey": target, "reason": "spam", "added_at": 1 }],
+        "entries": [{ "identity_id": target, "reason": "spam", "added_at": 1 }],
     });
     let sig = issuer.sign(serde_json::to_string(&payload).unwrap().as_bytes());
     let body = json!({ "payload": payload, "signature": hex::encode(sig.to_bytes()) });

@@ -676,6 +676,47 @@ async fn a_hub_sends_a_sticker_from_another_hubs_pack() {
 }
 
 #[tokio::test]
+async fn a_saved_sticker_from_another_hub_is_held_for_its_image() {
+    let a = start_hub("origin-hub").await;
+    let b = start_hub("home-hub").await;
+    let pack = a.pack("p").await;
+    let s = upload_ok(&a, &pack, 1213).await;
+    let sha = s["sha256"].as_str().unwrap();
+    let member = b.member().await;
+    assert_eq!(b.get(&format!("/stickers/{sha}"), "").await.status(), 404);
+
+    let ask = json!({ "sha256": sha, "origin_hub_url": a.url, "name": "wave" });
+    let r = b.post("/stickers/hold", &member, ask.clone()).await;
+    assert_eq!(r.status(), 201, "{:?}", r.text().await);
+    let held: Value = r.json().await.unwrap();
+    assert_eq!(held["origin_hub_name"], "origin-hub");
+    assert_eq!(b.get(&format!("/stickers/{sha}"), "").await.status(), 200);
+    assert_eq!(
+        b.post("/stickers/hold", &member, ask.clone())
+            .await
+            .status(),
+        200
+    );
+
+    // A stranger cannot make the hub fetch, and a member without
+    // stickers.external cannot either.
+    assert_eq!(b.post("/stickers/hold", "", ask).await.status(), 401);
+    sqlx::query("DELETE FROM role_permissions WHERE permission = 'stickers.external'")
+        .execute(&b.state.db)
+        .await
+        .unwrap();
+    let other = upload_ok(&a, &pack, 1214).await;
+    let r = b
+        .post(
+            "/stickers/hold",
+            &member,
+            json!({ "sha256": other["sha256"], "origin_hub_url": a.url }),
+        )
+        .await;
+    assert_eq!(r.status(), 403);
+}
+
+#[tokio::test]
 async fn external_stickers_need_the_permission_but_own_packs_do_not() {
     let b = start_hub("home").await;
     let chan = b.channel().await;

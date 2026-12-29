@@ -1,8 +1,8 @@
 //! Integration tests for the optional static web-client serving feature.
 //!
 //! Tests are split into two sections:
-//! - With `web_client_dir` set to a temp dir containing index.html + an asset.
-//! - With `web_client_dir` unset (API-only, today's behaviour).
+//! - With a hosted client (`WAVVON_WEB_CLIENT`) set to a temp dir containing index.html + an asset.
+//! - With `WAVVON_WEB_CLIENT` unset (API-only, today's behaviour).
 
 use std::sync::Arc;
 

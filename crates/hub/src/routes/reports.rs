@@ -5,6 +5,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
 
+use crate::auth::channel_caller::ChannelCaller;
 use crate::auth::middleware::AuthUser;
 use crate::permissions::{self, MODERATION_REPORTS_READ, MODERATION_REPORTS_REVIEW};
 use crate::state::AppState;
@@ -33,7 +34,7 @@ pub struct ReportsQuery {
 
 pub async fn report_message(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(message_id): Path<String>,
     Json(req): Json<ReportRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
@@ -53,7 +54,13 @@ pub async fn report_message(
     .bind(now)
     .execute(&state.db)
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(|e| {
+        if crate::routes::input::is_fk_violation(&e) {
+            (StatusCode::NOT_FOUND, "Message not found".to_string())
+        } else {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
+    })?;
 
     if result.rows_affected() == 0 {
         return Err((StatusCode::TOO_MANY_REQUESTS, "Already reported".into()));

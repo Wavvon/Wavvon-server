@@ -510,7 +510,7 @@ pub mod presets {
             "roles": [
                 { "name": "Member", "priority": 5,
                   "permissions": ["messages.read", "messages.send", "forum.posts.create"] },
-                { "name": "Moderator", "priority": 50,
+                { "name": "Moderator", "priority": 50, "talk_power": 100,
                   "permissions": ["messages.manage", "moderation.mute", "moderation.kick", "channels.manage", "voice.stage", "voice.kick"] }
             ],
             "settings": {
@@ -552,7 +552,7 @@ pub mod presets {
             "roles": [
                 { "name": "Member", "priority": 5,
                   "permissions": ["messages.read", "messages.send", "forum.posts.create", "events.create"] },
-                { "name": "Moderator", "priority": 50,
+                { "name": "Moderator", "priority": 50, "talk_power": 50,
                   "permissions": ["messages.manage", "moderation.mute", "moderation.kick", "moderation.timeout", "channels.manage", "voice.stage", "voice.kick"] }
             ],
             "settings": {
@@ -592,6 +592,31 @@ pub mod presets {
             let err = resolve("nonexistent").unwrap_err();
             assert!(err.contains("nonexistent"));
             assert!(err.contains("gaming"));
+        }
+
+        #[test]
+        fn a_preset_gives_someone_the_talk_power_its_channels_ask_for() {
+            for name in PRESET_NAMES {
+                let tpl = resolve(name).unwrap();
+                let needed = tpl["channels"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|c| c["min_talk_power"].as_i64())
+                    .max()
+                    .unwrap_or(0);
+                let granted = tpl["roles"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|r| r["talk_power"].as_i64())
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    granted >= needed,
+                    "preset '{name}' asks {needed} to speak but its best role has {granted}"
+                );
+            }
         }
 
         #[test]

@@ -6,6 +6,7 @@ use axum::response::Response;
 use axum::Json;
 
 use crate::attachments::AttachmentRef;
+use crate::auth::channel_caller::ChannelCaller;
 use crate::auth::middleware::AuthUser;
 use crate::state::AppState;
 
@@ -42,7 +43,7 @@ fn multipart_err(e: axum::extract::multipart::MultipartError, max: usize) -> (St
 /// WebP unless `as_file`, one blob per distinct stored file (attachments.md).
 pub async fn upload_file(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(channel_id): Path<String>,
     mut multipart: Multipart,
 ) -> Result<(StatusCode, Json<AttachmentRef>), (StatusCode, String)> {
@@ -57,7 +58,7 @@ pub async fn upload_file(
     // An upload is an attachment on its way into this channel: the channel's
     // own send permission applies, so it cannot be used to fill the disk
     // through a channel the caller could never post in.
-    crate::permissions::channel_permissions(&state.db, &user.public_key, &channel_id)
+    user.channel_permissions(&state.db, &channel_id)
         .await?
         .require(crate::permissions::MESSAGES_SEND)?;
 
@@ -68,6 +69,30 @@ pub async fn upload_file(
         crate::routes::hub::read_upload_cap(&state.db).await as usize
     };
 
+    let (bytes, name, as_file) = read_file(&mut multipart, effective_max, is_banner).await?;
+
+    let stored = crate::attachments::ingest(
+        &state.db,
+        crate::attachments::Upload {
+            channel_id,
+            uploader: user.public_key,
+            name,
+            bytes,
+            as_file,
+            banner: is_banner,
+        },
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(stored)))
+}
+
+/// The `file` part of an upload (and its `as_file` flag), refused past
+/// `max` bytes.
+pub(crate) async fn read_file(
+    multipart: &mut Multipart,
+    effective_max: usize,
+    is_banner: bool,
+) -> Result<(Vec<u8>, String, bool), (StatusCode, String)> {
     let mut file: Option<(Vec<u8>, String)> = None;
     let mut as_file = false;
     while let Some(field) = multipart
@@ -109,20 +134,7 @@ pub async fn upload_file(
             "No 'file' field in upload".to_string(),
         )
     })?;
-
-    let stored = crate::attachments::ingest(
-        &state.db,
-        crate::attachments::Upload {
-            channel_id,
-            uploader: user.public_key,
-            name,
-            bytes,
-            as_file,
-            banner: is_banner,
-        },
-    )
-    .await?;
-    Ok((StatusCode::CREATED, Json(stored)))
+    Ok((bytes, name, as_file))
 }
 
 const CSP: &str = "default-src 'none'; sandbox";

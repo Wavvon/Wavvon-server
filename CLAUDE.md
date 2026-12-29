@@ -99,13 +99,16 @@ sqlx + Tantivy FTS. Handles: channels (text + voice + forum + banner + spawner),
 messages, polls/events (incl. organizer staging), roles + role categories,
 moderation, E2E DMs, federation (outbox DMs, alliances, federated ban lists),
 apps (slash commands, mini-apps, hub events) and webhooks, soundboard,
-recovery-contact attestation, and background workers for DM outbox delivery,
-ban-list sync, data retention + rotation-request expiry, and cert maintenance.
+and background workers for DM outbox delivery, ban-list sync, data retention
+and cert maintenance. A hub also keeps the control chain of every identity it
+is a home hub of (`identity_chain.rs`).
 
 It is also a **home hub** for whoever designates it: `routes/identity.rs` holds
-the personal axis — the master-signed `HomeHubList` designation, the device
-registry (`subkey_certs`) and revocations, pairing's short-lived state, and the
-user's encrypted prefs blob. A DM accepted here is mirror-forwarded to the
+the personal axis — the controller-signed `HomeHubList` designation, the
+control chain, the device registry (`subkey_certs`) and revocations, pairing's
+short-lived state, and the user's encrypted prefs blob. A hub never designates
+itself as anyone's home hub: every recovery and home-hub choice is signed by
+the user. A DM accepted here is mirror-forwarded to the
 recipient's other home hubs through the same outbox. See the wiki's
 `home-hub.md`; the split from community-axis state is the two-axis rule below.
 
@@ -134,15 +137,23 @@ of the hub's version; an unchanged version is skipped. It is packaged and
 compiled in one job and published with `--no-verify` from another, so the
 OIDC credential never sits beside a build.
 
-The hub image bundles the web client from the Wavvon-clients tag named in
-`clients.ref`, not from its `develop`: **bump `clients.ref` to the latest
-clients release before a hub release**, or the image ships the older client.
+The hub image carries no web client. `WAVVON_WEB_CLIENT` (and the `web_client`
+key of `hub.toml`) names the one a hub hosts: with `https://` or `http://` it
+is downloaded once and the copy kept under `web-client-cache/` (a changed value
+downloads again), any other `<scheme>://` refuses to start, no scheme is a
+path (a directory with `index.html`, or a `.tar.gz` of one), unset or empty
+hosts nothing. `wavvon-hub setup` asks for it and `--doctor` reports it. Each
+clients release publishes the address to copy; nothing in this repo pins a
+clients version. An invite page (`/join/<code>`) lists the hosted client and
+the entries the admin keeps in `invite_clients` (`/admin/invite-clients`).
 
-Defines every signed envelope type: `HomeHubList`, `SubkeyCert`, `PairingOffer`,
-DM envelopes, prefs blob, recovery request/attestation
-(`wavvon/recovery-request/v1`, `wavvon/recovery-attestation/v1`), and more. Each
-has a versioned tag (`b"wavvon/<name>/v1\0"`) and length-prefixed binary
-encoding. Also: BIP39 recovery phrases (24 words <-> secret key), X25519 ECDH
+Defines every signed envelope type: `ControlRecord` (genesis, transfer,
+recovery), `HomeHubList`, `SubkeyCert`, `PairingOffer`, DM envelopes, prefs
+blob, the recovery policy, request, guardian proofs and vouch
+(`wavvon/recovery-request/v2` and friends), and more. Each has a versioned tag
+(`b"wavvon/<name>/v1\0"`) and length-prefixed binary encoding. Also: the
+recovery-phrase guardian factor (24 BIP39 words, a recovery factor and never
+an identity), a pure-Rust WebAuthn verifier for passkey guardians, X25519 ECDH
 from an Ed25519 seed for E2E DMs, AES-256-GCM, PoW helpers.
 
 **Every client must match this crate byte-for-byte.** Test vectors are data in
@@ -174,6 +185,14 @@ reaches `Settings`.
 ---
 
 ## Non-obvious constraints
+
+**Every write a user sends is idempotent.** The client makes the UUID and the
+hub adopts it as the id of the row. The same id from the same author in the
+same place answers with what is stored: no second row, broadcast, notification
+or count; an id that belongs to someone else, or somewhere else, is a 409. A
+relay passes the id on. For any new write, ask what happens when the request
+arrives twice, and test it. In the same way, a thing that refers to another
+carries its id: never leave a client to match by text or by time.
 
 **CI's clippy can be newer than yours, and it fails the build.** `build.yml`
 uses `dtolnay/rust-toolchain@…  # stable`, so it picks up new lints the day
@@ -325,30 +344,54 @@ the hub belongs in that cleanup too; a table left out of it outlives the
 membership silently. A *voice* kick is different: it only takes someone out
 of one room.
 
-**Recovery/attestation signing uses the identity key the hub knows the user by**
-(the roster pubkey), NOT a derived multi-device master key — contacts are
-designated and requests approved against hub-known pubkeys. The master key signs
-only multi-device material (subkey certs, etc.).
+**Signing roles (identity-control.md).** The identity id is the public half of
+a one-time genesis key, not derived from anything; the genesis key signs record
+0 and is dropped. One master device holds the controller key. Genesis is signed
+by the genesis key, a transfer by the **outgoing** controller, a recovery by the
+**incoming** controller plus guardian evidence. Certs, the home-hub list,
+revocations, idle policy and the recovery policy are signed by the controller;
+a prefs blob by any linked device with its cert. Getting these roles backwards
+is the bug class to watch for.
+
+**Recovery runs at one home hub and is kept at all of them**
+(`identity_recovery.rs`, `recovery_worker.rs`, `routes/recovery_*.rs`). The hub a
+recovering device goes to is the *running hub*: it announces the request to the other
+home hubs before its clock starts, and its worker (30 s pass) signs the `RecoveryVouch`
+once K factors are proven, the wait has elapsed and head and policy are unchanged. A proof,
+a cancel and the lock travel hub to hub (`/federation/recovery/...`); a hub that already
+holds one forwards nothing, which ends the exchange. When every factor is proven the request
+is *locked*: that hub refuses its cancel, a transfer and a new policy. A new head voids every
+other open request, and a recovery also deletes the identity's certs and sessions. The
+worker's `tick` takes `now`, so tests do not wait a day.
+
+**Guardian factors are set up by the master device only** (`require_master` in
+`routes/recovery_guardians.rs`: the session's device must be the head's controller subkey),
+and a policy is refused unless this hub already holds what it must check itself: the
+authenticator secret (`recovery_totp`, copied to every home hub by
+`POST /federation/recovery-totp/{id}`), the passkey credential registered on the page at
+`/recovery/passkey`, the friend's signed acceptance (`recovery_friend_guardians`). A code is
+checked only at the hub running the request. The hub admin is a guardian through the permission
+`identity.recovery.approve`.
 
 **Two-axis state model.** Community-axis state (channels, messages, roles) lives
 on community hubs. Personal-axis state (prefs, DM history, block/mute/ignore,
 home hub list, custom themes, drafts) lives on the user's home hub(s). Don't mix
 them.
 
-**Identity is a keypair, not an account.** No email, password, or username.
-Identity = Ed25519 public key (hex). Multi-device via BIP39 master phrase +
-signed subkey certs. Auth accepts an optional subkey cert — see
-`resolve_canonical_identity` in `crates/hub/src/auth/handlers.rs`; don't bypass
-it in endpoints that key off user identity.
+**Identity is an id under a control chain, not an account.** No email,
+password or username. The roster key of a user is the identity id; devices are
+subkeys with certs the controller signed. Auth takes a subkey cert and the
+`control_chain` it was issued under — see `resolve_canonical_identity` in
+`crates/hub/src/auth/handlers.rs`; don't bypass it in endpoints that key off
+user identity. A cert is judged against the higher of the presented chain and
+the chain the hub holds, so a stale chain never revives a dead device. A key
+with no cert (a hub, a peer, a program) stays its own canonical id.
 
-**Resolving a roster pubkey to its master: use `master_of`, never
-`users.master_pubkey` alone.** Clients register a device cert when they
-*connect*, which is strictly earlier than the auth that presents it and writes
-`users.master_pubkey` — so `subkey_certs` is the only place the link exists for
-a while, and often forever. The DM fan-out read `users` alone while the
-mirror path already fell back to certs, so the same recipient was mirrored to
-and never fanned out to, silently. Anything that answers "which master is this
-member?" goes through one resolver.
+**Resolving a device key to its identity: use `master_of`.** Clients register a
+device cert when they *connect*, which is strictly earlier than the auth that
+presents it, so `subkey_certs` is the only place the link exists for a while.
+Anything that answers "which identity is this member?" goes through one
+resolver.
 
 ---
 

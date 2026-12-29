@@ -45,6 +45,21 @@ async fn create_dm_conversation() {
     let conv: ConversationResponse = resp.json();
     assert_eq!(conv.conv_type, "dm");
     assert_eq!(conv.members.len(), 2);
+
+    // The id is derived from the pair, so the other member, or another of
+    // their home hubs, arrives at the same conversation (#695).
+    let bob_token = common::authenticate(&server, &bob).await;
+    let from_bob: ConversationResponse = server
+        .post("/conversations")
+        .authorization_bearer(&bob_token)
+        .json(&json!({ "members": [alice.public_key_hex()] }))
+        .await
+        .json();
+    assert_eq!(from_bob.id, conv.id);
+    assert_eq!(
+        uuid::Uuid::parse_str(&conv.id).unwrap().get_version_num(),
+        5
+    );
 }
 
 #[tokio::test]
@@ -182,6 +197,12 @@ async fn cannot_send_to_conversation_youre_not_in() {
     let charlie_token = common::authenticate(&server, &charlie).await;
 
     // Alice + Bob create a DM
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&alice.public_key_hex(), &bob.public_key_hex()],
+    )
+    .await;
     let resp = server
         .post("/conversations")
         .authorization_bearer(&alice_token)
@@ -230,7 +251,7 @@ async fn cannot_create_empty_conversation() {
 
 // --- Cross-hub federated DM tests ---
 
-async fn authenticate_http(hub_url: &str, identity: &Identity) -> String {
+pub(crate) async fn authenticate_http(hub_url: &str, identity: &Identity) -> String {
     let client = reqwest::Client::new();
     let pub_key = identity.public_key_hex();
 
@@ -349,13 +370,14 @@ async fn start_real_hub(name: &str) -> (String, Arc<AppState>, common::TestDbGua
 #[tokio::test]
 async fn dm_delivered_across_hubs() {
     let (hub_a, hub_a_state, _hub_a_guard) = start_real_hub("hub-a").await;
-    let (hub_b, _hub_b_state, _hub_b_guard) = start_real_hub("hub-b").await;
+    let (hub_b, hub_b_state, _hub_b_guard) = start_real_hub("hub-b").await;
     let client = reqwest::Client::new();
 
     let alice = Identity::generate();
     let bob = Identity::generate();
     let alice_token = authenticate_http(&hub_a, &alice).await;
     let bob_token = authenticate_http(&hub_b, &bob).await;
+    common::home_here(&hub_b_state.db, &hub_b, &[&bob.public_key_hex()]).await;
 
     // Alice creates a conversation on Hub A that includes Bob, routing to Hub B.
     let mut member_hubs = HashMap::new();
@@ -397,6 +419,232 @@ async fn dm_delivered_across_hubs() {
     assert_eq!(arr.len(), 1, "Bob should see the federated DM");
     assert_eq!(arr[0]["content"], content);
     assert_eq!(arr[0]["sender"], alice.public_key_hex());
+}
+
+async fn member_hub(
+    state: &wavvon_hub::state::AppState,
+    conversation_id: &str,
+    key: &str,
+) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT hub_url FROM conversation_members WHERE conversation_id = $1 AND public_key = $2",
+    )
+    .bind(conversation_id)
+    .bind(key)
+    .fetch_one(&state.db)
+    .await
+    .unwrap()
+}
+
+/// Wavvon-server#738: Alice meets Bob on hub B, but Bob's home hub is C. Her hub
+/// has never seen him, and asks B, where he published his list.
+#[tokio::test]
+async fn a_first_dm_goes_to_the_home_hub_published_where_they_met() {
+    let (hub_a, hub_a_state, _a_guard) = start_real_hub("hub-a").await;
+    let (hub_b, hub_b_state, _b_guard) = start_real_hub("hub-b").await;
+    let (hub_c, hub_c_state, _c_guard) = start_real_hub("hub-c").await;
+    *hub_a_state.canonical_url.write().await = Some(hub_a.clone());
+    let client = reqwest::Client::new();
+
+    use crate::device_keys_flow::{http_device_token, join_and_designate, Owner};
+    let alice = Identity::generate();
+    let alice_token = authenticate_http(&hub_a, &alice).await;
+    let bob = Owner::new();
+    for hub in [&hub_b, &hub_c] {
+        join_and_designate(hub, &bob, std::slice::from_ref(&hub_c)).await;
+    }
+
+    let conv: ConversationResponse = client
+        .post(format!("{hub_a}/conversations"))
+        .bearer_auth(&alice_token)
+        .json(&json!({ "members": [bob.id], "member_hubs": { bob.id.clone(): hub_b } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let body = common::signed_dm_body(&alice, &conv.id, &conv.conv_type, "hi", &conv.members);
+    let sent = client
+        .post(format!("{hub_a}/conversations/{}/messages", conv.id))
+        .bearer_auth(&alice_token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sent.status(), reqwest::StatusCode::CREATED);
+
+    let bob_token = http_device_token(
+        &hub_c,
+        &bob.master_device,
+        &bob.master_cert(),
+        &bob.records(),
+    )
+    .await;
+    let got = wait_for_federated_dms(&client, &hub_a_state, &hub_c, &bob_token, &conv.id, 1).await;
+    assert_eq!(got[0]["content"], "hi");
+    // Bob's hub knows where to answer, and B never saw the message.
+    assert_eq!(
+        member_hub(&hub_c_state, &conv.id, &alice.public_key_hex()).await,
+        Some(hub_a.clone())
+    );
+    let on_b: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dm_messages")
+        .fetch_one(&hub_b_state.db)
+        .await
+        .unwrap();
+    assert_eq!(on_b, 0);
+}
+
+/// Wavvon-server#738: with no address for someone who is not here, the sender is
+/// told; opening the conversation again with the address repairs it.
+#[tokio::test]
+async fn a_dm_with_nowhere_to_go_is_refused_until_an_address_is_given() {
+    let (hub_a, hub_a_state, _a_guard) = start_real_hub("hub-a").await;
+    let (hub_b, hub_b_state, _b_guard) = start_real_hub("hub-b").await;
+    let client = reqwest::Client::new();
+    let (alice, bob) = (Identity::generate(), Identity::generate());
+    let alice_token = authenticate_http(&hub_a, &alice).await;
+    let bob_token = authenticate_http(&hub_b, &bob).await;
+    common::home_here(&hub_b_state.db, &hub_b, &[&bob.public_key_hex()]).await;
+
+    let open = |member_hubs: serde_json::Value| {
+        client
+            .post(format!("{hub_a}/conversations"))
+            .bearer_auth(&alice_token)
+            .json(&json!({ "members": [bob.public_key_hex()], "member_hubs": member_hubs }))
+            .send()
+    };
+    let conv: ConversationResponse = open(json!({})).await.unwrap().json().await.unwrap();
+    let send = |content: &'static str| {
+        let body =
+            common::signed_dm_body(&alice, &conv.id, &conv.conv_type, content, &conv.members);
+        client
+            .post(format!("{hub_a}/conversations/{}/messages", conv.id))
+            .bearer_auth(&alice_token)
+            .json(&body)
+            .send()
+    };
+    assert_eq!(
+        send("lost").await.unwrap().status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dm_messages")
+        .fetch_one(&hub_a_state.db)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+
+    let again = open(json!({ bob.public_key_hex(): hub_b.clone() }))
+        .await
+        .unwrap();
+    assert_eq!(again.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        send("found you").await.unwrap().status(),
+        reqwest::StatusCode::CREATED
+    );
+    let messages =
+        wait_for_federated_dms(&client, &hub_a_state, &hub_b, &bob_token, &conv.id, 1).await;
+    assert_eq!(messages[0]["content"], "found you");
+}
+
+/// Wavvon-server#736: the first DM from another hub reaches a recipient who is
+/// already connected, with the sender's name, and the name never becomes a
+/// profile on the recipient's hub.
+#[tokio::test]
+async fn first_dm_from_another_hub_is_announced_with_the_sender_name() {
+    use futures_util::StreamExt;
+
+    let (hub_a, hub_a_state, _a_guard) = start_real_hub("hub-a").await;
+    let (hub_b, hub_b_state, _b_guard) = start_real_hub("hub-b").await;
+    let client = reqwest::Client::new();
+    let (alice, bob) = (Identity::generate(), Identity::generate());
+    let alice_token = authenticate_http(&hub_a, &alice).await;
+    let bob_token = authenticate_http(&hub_b, &bob).await;
+    common::home_here(&hub_b_state.db, &hub_b, &[&bob.public_key_hex()]).await;
+    sqlx::query("UPDATE users SET display_name = 'Alice' WHERE public_key = $1")
+        .bind(alice.public_key_hex())
+        .execute(&hub_a_state.db)
+        .await
+        .unwrap();
+
+    let ws_url = format!("{}/ws?token={bob_token}", hub_b.replace("http://", "ws://"));
+    let (mut bob_ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    // The connection reads its conversations before its first frame.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(300), bob_ws.next()).await;
+
+    let conv: ConversationResponse = client
+        .post(format!("{hub_a}/conversations"))
+        .bearer_auth(&alice_token)
+        .json(&json!({
+            "members": [bob.public_key_hex()],
+            "member_hubs": { bob.public_key_hex(): hub_b.clone() },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let body = common::signed_dm_body(&alice, &conv.id, &conv.conv_type, "hi", &conv.members);
+    client
+        .post(format!("{hub_a}/conversations/{}/messages", conv.id))
+        .bearer_auth(&alice_token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    wait_for_federated_dms(&client, &hub_a_state, &hub_b, &bob_token, &conv.id, 1).await;
+
+    let mut seen: Vec<serde_json::Value> = Vec::new();
+    while !seen.iter().any(|f| f["type"] == "dm") {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(15), bob_ws.next())
+            .await
+            .unwrap_or_else(|_| panic!("no dm frame, only {seen:?}"))
+            .unwrap()
+            .unwrap();
+        if let Ok(text) = msg.into_text() {
+            if let Ok(frame) = serde_json::from_str(&text) {
+                seen.push(frame);
+            }
+        }
+    }
+    let announced = seen.iter().position(|f| f["type"] == "dm_member_changed");
+    let dm = seen.iter().position(|f| f["type"] == "dm").unwrap();
+    assert!(announced.is_some_and(|a| a < dm), "{seen:?}");
+    assert_eq!(seen[dm]["sender_name"], "Alice");
+
+    let get = |path: String| {
+        client
+            .get(format!("{hub_b}{path}"))
+            .bearer_auth(&bob_token)
+            .send()
+    };
+    let list: Vec<ConversationResponse> = get("/conversations".into())
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        list[0].member_names.get(&alice.public_key_hex()),
+        Some(&"Alice".to_string())
+    );
+    let messages: serde_json::Value = get(format!("/conversations/{}/messages", conv.id))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(messages[0]["sender_name"], "Alice");
+    let profile: Option<String> =
+        sqlx::query_scalar("SELECT display_name FROM users WHERE public_key = $1")
+            .bind(alice.public_key_hex())
+            .fetch_one(&hub_b_state.db)
+            .await
+            .unwrap();
+    assert_eq!(profile, None);
 }
 
 #[tokio::test]
@@ -474,6 +722,12 @@ async fn dm_retries_when_recipient_hub_comes_online() {
         voice_event_tx: voice_event_tx_b,
         ..common::base_state(hub_b_db)
     });
+    common::home_here(
+        &hub_b_state.db,
+        &hub_b_url_planned,
+        &[&bob.public_key_hex()],
+    )
+    .await;
     let app_b = server::create_router(hub_b_state.clone());
     let listener_b = tokio::net::TcpListener::bind(format!("127.0.0.1:{dead_port}"))
         .await
@@ -592,6 +846,12 @@ async fn list_dm_messages_returns_delivery_failed_false_for_local_conversation()
     let bob = Identity::generate();
     common::authenticate(&server, &bob).await;
 
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&bob.public_key_hex()],
+    )
+    .await;
     let resp = server
         .post("/conversations")
         .authorization_bearer(&alice_token)
@@ -625,7 +885,7 @@ async fn list_dm_messages_returns_delivery_failed_false_for_local_conversation()
 #[tokio::test]
 async fn send_dm_uses_home_hub_designation_when_present() {
     let (hub_a, hub_a_state, _hub_a_guard) = start_real_hub("hub-a-desig").await;
-    let (hub_b, _hub_b_state, _hub_b_guard) = start_real_hub("hub-b-desig").await;
+    let (hub_b, hub_b_state, _hub_b_guard) = start_real_hub("hub-b-desig").await;
     let client = reqwest::Client::new();
 
     let alice = Identity::generate();
@@ -633,6 +893,7 @@ async fn send_dm_uses_home_hub_designation_when_present() {
     let bob_master = Identity::generate();
     let alice_token = authenticate_http(&hub_a, &alice).await;
     authenticate_http(&hub_b, &bob).await;
+    common::home_here(&hub_b_state.db, &hub_b, &[&bob.public_key_hex()]).await;
 
     // Alice creates a conversation on Hub A. She supplies an unreachable
     // placeholder as Bob's hub_url — the designation should override it.
@@ -650,9 +911,9 @@ async fn send_dm_uses_home_hub_designation_when_present() {
     assert!(resp.status().is_success());
     let conv: ConversationResponse = resp.json().await.unwrap();
 
-    // Give Bob a master_pubkey in Hub A's users table.
+    // Give Bob a identity_id in Hub A's users table.
     let bob_master_hex = bob_master.public_key_hex();
-    sqlx::query("UPDATE users SET master_pubkey = $1 WHERE public_key = $2")
+    sqlx::query("UPDATE users SET identity_id = $1 WHERE public_key = $2")
         .bind(&bob_master_hex)
         .bind(bob.public_key_hex())
         .execute(&hub_a_state.db)
@@ -667,7 +928,7 @@ async fn send_dm_uses_home_hub_designation_when_present() {
         .as_secs() as i64;
     sqlx::query(
         "INSERT INTO home_hub_designations
-         (master_pubkey, hubs_json, issued_at, sequence, signature, updated_at)
+         (identity_id, hubs_json, issued_at, sequence, signature, updated_at)
          VALUES ($1, $2, $3, 1, 'test', $4)",
     )
     .bind(&bob_master_hex)
@@ -712,14 +973,14 @@ async fn send_dm_uses_home_hub_designation_when_present() {
 
 /// The roster→master link can come from a registered cert alone, with no auth
 /// that ever carried it — a device registers its self-cert on connect, and
-/// `users.master_pubkey` is only written when a *later* auth presents it. The
+/// `users.identity_id` is only written when a *later* auth presents it. The
 /// fan-out used to read `users` only while the mirror path already fell back to
 /// `subkey_certs`, so these members were mirrored to and never fanned out to.
 /// Nothing surfaced: the DM was stored locally and the sender saw success.
 #[tokio::test]
 async fn send_dm_uses_designation_when_master_is_known_only_from_a_cert() {
     let (hub_a, hub_a_state, _hub_a_guard) = start_real_hub("hub-a-certlink").await;
-    let (hub_b, _hub_b_state, _hub_b_guard) = start_real_hub("hub-b-certlink").await;
+    let (hub_b, hub_b_state, _hub_b_guard) = start_real_hub("hub-b-certlink").await;
     let client = reqwest::Client::new();
 
     let alice = Identity::generate();
@@ -727,6 +988,7 @@ async fn send_dm_uses_designation_when_master_is_known_only_from_a_cert() {
     let bob_master = Identity::generate();
     let alice_token = authenticate_http(&hub_a, &alice).await;
     authenticate_http(&hub_b, &bob).await;
+    common::home_here(&hub_b_state.db, &hub_b, &[&bob.public_key_hex()]).await;
 
     let placeholder_url = "http://placeholder.invalid";
     let resp = client
@@ -748,11 +1010,11 @@ async fn send_dm_uses_designation_when_master_is_known_only_from_a_cert() {
         .unwrap()
         .as_secs() as i64;
 
-    // Deliberately NOT setting users.master_pubkey: the cert row is the only
+    // Deliberately NOT setting users.identity_id: the cert row is the only
     // place this hub can learn the link from.
     sqlx::query(
         "INSERT INTO subkey_certs
-         (master_pubkey, subkey_pubkey, device_label, issued_at, not_after,
+         (identity_id, subkey_pubkey, device_label, issued_at, not_after,
           fallback_hubs_json, signature, registered_at)
          VALUES ($1, $2, 'This device', $3, NULL, '[]', 'test', $3)",
     )
@@ -766,7 +1028,7 @@ async fn send_dm_uses_designation_when_master_is_known_only_from_a_cert() {
     let hubs_json = serde_json::to_string(&vec![hub_b.clone()]).unwrap();
     sqlx::query(
         "INSERT INTO home_hub_designations
-         (master_pubkey, hubs_json, issued_at, sequence, signature, updated_at)
+         (identity_id, hubs_json, issued_at, sequence, signature, updated_at)
          VALUES ($1, $2, $3, 1, 'test', $4)",
     )
     .bind(&bob_master_hex)
@@ -800,20 +1062,20 @@ async fn send_dm_uses_designation_when_master_is_known_only_from_a_cert() {
     assert_eq!(arr[0]["content"], content);
 }
 
-/// When no home_hub_designations row exists, send_dm falls back to the
-/// hub_url from conversation_members (existing behaviour, no regression).
+/// A list that cannot be verified settles nothing: the message goes to the hub
+/// where they met, which knows their home hubs.
 #[tokio::test]
-async fn send_dm_falls_back_to_hub_url_when_no_designation() {
+async fn a_dm_goes_to_the_hub_where_they_met_when_their_list_does_not_verify() {
     let (hub_a, hub_a_state, _hub_a_guard) = start_real_hub("hub-a-fallback").await;
-    let (hub_b, _hub_b_state, _hub_b_guard) = start_real_hub("hub-b-fallback").await;
+    let (hub_b, hub_b_state, _hub_b_guard) = start_real_hub("hub-b-fallback").await;
     let client = reqwest::Client::new();
 
     let alice = Identity::generate();
     let bob = Identity::generate();
     let alice_token = authenticate_http(&hub_a, &alice).await;
     authenticate_http(&hub_b, &bob).await;
+    common::home_here(&hub_b_state.db, &hub_b, &[&bob.public_key_hex()]).await;
 
-    // No designation row — only hub_url in member_hubs.
     let resp = client
         .post(format!("{hub_a}/conversations"))
         .bearer_auth(&alice_token)
@@ -906,7 +1168,7 @@ async fn federated_dm_rejects_normal_user() {
 /// invalid signature, because only the victim can sign with the victim's key.
 #[tokio::test]
 async fn federated_dm_rejects_is_hub_attacker_with_spoofed_sender() {
-    let (hub, _state, _guard) = start_real_hub("hub-h4-bypass").await;
+    let (hub, state, _guard) = start_real_hub("hub-h4-bypass").await;
     let client = reqwest::Client::new();
 
     // Attacker generates their own keypair and authenticates with is_hub=true
@@ -1001,6 +1263,17 @@ async fn federated_dm_rejects_is_hub_attacker_with_spoofed_sender() {
         "federated DM signed by wrong key must be rejected"
     );
 
+    // Neither refusal left a conversation behind (#702).
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM conversations WHERE id = $1)
+              + (SELECT COUNT(*) FROM conversation_members WHERE conversation_id = $1)",
+    )
+    .bind(conv_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(rows, 0, "a refused federated DM stores nothing");
+
     // --- Case 3: properly signed, but the id is not a UUID ---
     // It would reach dm_outbox through the mirror queue, where the worker
     // logs a prefix of it; a short one used to panic the worker for good.
@@ -1076,6 +1349,7 @@ async fn federated_dm_accepts_correctly_signed_plaintext() {
     let conv_id = "dddd0000111122223333444455556666";
     let content = "legitimate message from real sender";
 
+    common::home_here(&state.db, &hub, &[&hub_identity.public_key_hex()]).await;
     let payload = common::signed_fed_dm(
         |b| sender.sign(b).to_bytes(),
         serde_json::json!({
@@ -1126,6 +1400,25 @@ async fn federated_dm_accepts_correctly_signed_plaintext() {
         .await
         .unwrap();
     assert_eq!(stored, 1);
+    // A copy that arrives late is announced with the message's own id and time.
+    let mut late = payload.clone();
+    let sent_at = wavvon_hub::auth::handlers::unix_timestamp() - 60;
+    late["message_id"] = serde_json::json!("ccccccccddddeeee0000111122223338");
+    late["created_at"] = serde_json::json!(sent_at);
+    let late = common::signed_fed_dm(|b| sender.sign(b).to_bytes(), late);
+    let mut events = state.dm_tx.subscribe();
+    assert_eq!(post(late).await, reqwest::StatusCode::OK);
+    match events.try_recv().expect("a live event") {
+        wavvon_hub::state::DmEvent::Message {
+            message_id,
+            timestamp,
+            ..
+        } => {
+            assert_eq!(message_id, "ccccccccddddeeee0000111122223338");
+            assert_eq!(timestamp, sent_at);
+        }
+        _ => panic!("expected the message event"),
+    }
     // Into a conversation with members the sender did not sign: refused.
     let mut moved = payload.clone();
     moved["members"] = serde_json::json!([
@@ -1152,13 +1445,14 @@ async fn federated_dm_accepts_registered_peer_hub() {
     // federation path.  If the PeerHub extractor incorrectly rejects a
     // registered peer, the message will not appear on Hub B.
     let (hub_a, hub_a_state, _hub_a_guard) = start_real_hub("hub-h4-a").await;
-    let (hub_b, _hub_b_state, _hub_b_guard) = start_real_hub("hub-h4-b").await;
+    let (hub_b, hub_b_state, _hub_b_guard) = start_real_hub("hub-h4-b").await;
     let client = reqwest::Client::new();
 
     let alice = Identity::generate();
     let bob = Identity::generate();
     let alice_token = authenticate_http(&hub_a, &alice).await;
     authenticate_http(&hub_b, &bob).await;
+    common::home_here(&hub_b_state.db, &hub_b, &[&bob.public_key_hex()]).await;
 
     // Alice creates a cross-hub conversation.
     let mut member_hubs = std::collections::HashMap::new();
@@ -1211,44 +1505,6 @@ async fn federated_dm_accepts_registered_peer_hub() {
 // home-hub.md "DM delivery", step 2: mirror-forward between home hubs
 // ---------------------------------------------------------------------------
 
-/// Sign a self-cert: `master` certifying `subkey` as one of its own devices.
-/// That is the link a hub uses to answer "which master does this roster pubkey
-/// belong to", and so "where else does this person read their DMs".
-fn self_cert(master: &Identity, subkey_pubkey: &str, hub_url: &str) -> serde_json::Value {
-    let issued_at = 1_700_000_000u64;
-    let fallback = vec![hub_url.to_string()];
-    let bytes = wavvon_identity::SubkeyCert::signing_bytes(
-        &master.public_key_hex(),
-        subkey_pubkey,
-        "test device",
-        issued_at,
-        None,
-        &fallback,
-    );
-    json!({
-        "master_pubkey": master.public_key_hex(),
-        "subkey_pubkey": subkey_pubkey,
-        "device_label": "test device",
-        "issued_at": issued_at,
-        "not_after": null,
-        "fallback_hubs": fallback,
-        "signature": hex::encode(master.sign(&bytes).to_bytes()),
-    })
-}
-
-fn home_hub_list(master: &Identity, hubs: &[String]) -> serde_json::Value {
-    let issued_at = 1_700_000_000u64;
-    let bytes =
-        wavvon_identity::HomeHubList::signing_bytes(&master.public_key_hex(), hubs, issued_at, 1);
-    json!({
-        "master_pubkey": master.public_key_hex(),
-        "hubs": hubs,
-        "issued_at": issued_at,
-        "sequence": 1,
-        "signature": hex::encode(master.sign(&bytes).to_bytes()),
-    })
-}
-
 /// The sender's hub knows one address for the recipient; the recipient reads
 /// from another. Without the mirror-forward the message is simply invisible
 /// there — which is the reported bug, and the half of "any hub in the list is
@@ -1257,66 +1513,54 @@ fn home_hub_list(master: &Identity, hubs: &[String]) -> serde_json::Value {
 async fn an_accepting_hub_mirrors_a_dm_to_the_other_home_hubs() {
     let (hub_a, hub_a_state, _hub_a_guard) = start_real_hub("hub-a").await;
     let (hub_b, hub_b_state, _hub_b_guard) = start_real_hub("hub-b").await;
-    let (hub_c, _hub_c_state, _hub_c_guard) = start_real_hub("hub-c").await;
+    let (hub_c, hub_c_state, _hub_c_guard) = start_real_hub("hub-c").await;
+    *hub_a_state.canonical_url.write().await = Some(hub_a.clone());
     let client = reqwest::Client::new();
 
+    use crate::device_keys_flow::{http_device_token, join_and_designate, Owner};
     let alice = Identity::generate();
-    let bob = Identity::generate();
-    let bob_master = Identity::generate();
     let alice_token = authenticate_http(&hub_a, &alice).await;
-    let bob_token_c = authenticate_http(&hub_c, &bob).await;
-    let bob_token_b = authenticate_http(&hub_b, &bob).await;
 
-    // Bob's home hubs are B and C, and both hubs learn which master he is —
-    // the designation is signed by, and stored under, that key. Registering
-    // the cert needs Bob's session on each hub: it is the device proving it
-    // holds the subkey the cert names.
-    for (hub, bob_token) in [(&hub_b, &bob_token_b), (&hub_c, &bob_token_c)] {
-        let resp = client
-            .post(format!(
-                "{hub}/identity/{}/devices",
-                bob_master.public_key_hex()
-            ))
-            .bearer_auth(bob_token)
-            .json(&self_cert(&bob_master, &bob.public_key_hex(), hub))
-            .send()
-            .await
-            .unwrap();
-        assert!(
-            resp.status().is_success(),
-            "register cert on {hub}: {}",
-            resp.status()
-        );
-
-        let resp = client
-            .post(format!(
-                "{hub}/identity/{}/designation",
-                bob_master.public_key_hex()
-            ))
-            .json(&home_hub_list(&bob_master, &[hub_b.clone(), hub_c.clone()]))
-            .send()
-            .await
-            .unwrap();
-        assert!(
-            resp.status().is_success(),
-            "publish designation on {hub}: {}",
-            resp.status()
-        );
+    // Bob's home hubs are B and C: his master device signs in at each and the
+    // controller publishes the list there.
+    let bob = Owner::new();
+    let bob_homes = vec![hub_b.clone(), hub_c.clone()];
+    for hub in [&hub_b, &hub_c] {
+        join_and_designate(hub, &bob, &bob_homes).await;
     }
+    let bob_token_c = http_device_token(
+        &hub_c,
+        &bob.master_device,
+        &bob.master_cert(),
+        &bob.records(),
+    )
+    .await;
 
     // Alice's hub knows exactly one address for Bob: hub B. This is the case
     // the mirror exists for — a sender that cannot fan out itself.
     let mut member_hubs = HashMap::new();
-    member_hubs.insert(bob.public_key_hex(), hub_b.clone());
+    member_hubs.insert(bob.id.clone(), hub_b.clone());
     let resp = client
         .post(format!("{hub_a}/conversations"))
         .bearer_auth(&alice_token)
-        .json(&json!({ "members": [bob.public_key_hex()], "member_hubs": member_hubs }))
+        .json(&json!({ "members": [bob.id], "member_hubs": member_hubs }))
         .send()
         .await
         .unwrap();
     assert!(resp.status().is_success());
     let conv: ConversationResponse = resp.json().await.unwrap();
+    // The list her hub holds is an old one with B alone: with the current one
+    // it would deliver to both hubs itself.
+    sqlx::query(
+        "INSERT INTO home_hub_designations
+         (identity_id, hubs_json, issued_at, sequence, signature, updated_at)
+         VALUES ($1, $2, 1, 1, 'test', 1)",
+    )
+    .bind(&bob.id)
+    .bind(serde_json::to_string(&vec![hub_b.clone()]).unwrap())
+    .execute(&hub_a_state.db)
+    .await
+    .unwrap();
 
     let content = "you should see this on either hub";
     let sig = common::signed_dm_body(&alice, &conv.id, &conv.conv_type, content, &conv.members);
@@ -1330,7 +1574,13 @@ async fn an_accepting_hub_mirrors_a_dm_to_the_other_home_hubs() {
     assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
 
     // It lands on B, the address Alice's hub had.
-    let bob_token_b = authenticate_http(&hub_b, &bob).await;
+    let bob_token_b = http_device_token(
+        &hub_b,
+        &bob.master_device,
+        &bob.master_cert(),
+        &bob.records(),
+    )
+    .await;
     wait_for_federated_dms(&client, &hub_a_state, &hub_b, &bob_token_b, &conv.id, 1).await;
 
     // B queues the copy for C; the wait below drives B's outbox to deliver it.
@@ -1344,6 +1594,12 @@ async fn an_accepting_hub_mirrors_a_dm_to_the_other_home_hubs() {
         "the other home hub should have the message too"
     );
     assert_eq!(arr[0]["content"], content);
+
+    // The copy says where Alice is reached, not where the copy came from.
+    assert_eq!(
+        member_hub(&hub_c_state, &conv.id, &alice.public_key_hex()).await,
+        Some(hub_a.clone())
+    );
 
     // And C does not forward it onward: a copy is one hop, or n hubs cost n²
     // deliveries before dedupe settles.
@@ -1437,9 +1693,7 @@ async fn unreadable_outbox_row_bounces_without_stalling_the_queue() {
         "the unreadable row should be bounced, not delivered hollow"
     );
     assert!(
-        last_error
-            .unwrap_or_default()
-            .contains("EncryptedDmEnvelope"),
+        last_error.unwrap_or_default().contains("DmEnvelopeV3"),
         "the bounce should say what could not be read"
     );
 
@@ -1462,6 +1716,7 @@ async fn federated_dm_block_check_ignores_an_empty_member_list() {
     let alice = Identity::generate();
     let alice_token = authenticate_http(&hub, &alice).await;
 
+    common::home_here(&state.db, &hub, &[&alice.public_key_hex()]).await;
     let peer = Identity::generate();
     let challenge: ChallengeResponse = client
         .post(format!("{hub}/auth/challenge"))
@@ -1552,6 +1807,7 @@ async fn federated_plaintext_dm_accepts_a_cert_chained_signature() {
     let alice = Identity::generate();
     authenticate_http(&hub, &alice).await;
 
+    common::home_here(&state.db, &hub, &[&alice.public_key_hex()]).await;
     let peer = Identity::generate();
     let challenge: ChallengeResponse = client
         .post(format!("{hub}/auth/challenge"))
@@ -1578,16 +1834,13 @@ async fn federated_plaintext_dm_accepts_a_cert_chained_signature() {
         .unwrap()
         .token;
 
-    // The sender's canonical key and its master, as this hub already knows them.
-    let master = Identity::generate();
-    let canonical = Identity::generate().public_key_hex();
-    sqlx::query("INSERT INTO users (public_key, first_seen_at, last_seen_at, master_pubkey) VALUES ($1, 0, 0, $2)")
-        .bind(&canonical)
-        .bind(master.public_key_hex())
-        .execute(&state.db)
-        .await
-        .unwrap();
+    // The sender is an identity this hub has met through one of its devices.
+    use crate::device_keys_flow::{http_device_token, Owner};
+    let owner = Owner::new();
     let device = Identity::generate();
+    let device_cert = owner.cert_for(&device.public_key_hex(), "test device");
+    http_device_token(&hub, &device, &device_cert, &owner.records()).await;
+    let canonical = owner.id.clone();
     let conv = "eeee0000111122223333444455556666";
 
     let deliver = |id: &'static str, cert: serde_json::Value| {
@@ -1619,7 +1872,7 @@ async fn federated_plaintext_dm_accepts_a_cert_chained_signature() {
 
     let ok = deliver(
         "aaaa0000111122223333444455556661",
-        self_cert(&master, &device.public_key_hex(), &hub),
+        serde_json::to_value(&device_cert).unwrap(),
     )
     .await;
     assert!(
@@ -1627,10 +1880,10 @@ async fn federated_plaintext_dm_accepts_a_cert_chained_signature() {
         "a cert-chained plaintext DM must be accepted: {ok}"
     );
 
-    let stranger = Identity::generate();
+    let stranger = Owner::new();
     let refused = deliver(
         "aaaa0000111122223333444455556662",
-        self_cert(&stranger, &device.public_key_hex(), &hub),
+        serde_json::to_value(stranger.cert_for(&device.public_key_hex(), "test device")).unwrap(),
     )
     .await;
     assert_eq!(refused, reqwest::StatusCode::UNAUTHORIZED);
@@ -1685,6 +1938,8 @@ async fn federated_dm_roster_is_the_one_this_hub_holds() {
         Identity::generate(),
     );
     let (xk, yk, zk) = (x.public_key_hex(), y.public_key_hex(), z.public_key_hex());
+
+    common::home_here(&state.db, &hub, &[&xk, &yk, &zk]).await;
 
     let deliver =
         |n: u8, conv_id: &str, conv_type: &str, sender: &Identity, members: Vec<String>| {
@@ -1759,6 +2014,12 @@ async fn encrypted_dm_refuses_attachments_outside_the_ciphertext() {
     let alice_token = common::authenticate(&server, &alice).await;
     common::authenticate(&server, &bob).await;
 
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&bob.public_key_hex()],
+    )
+    .await;
     let resp = server
         .post("/conversations")
         .authorization_bearer(&alice_token)
@@ -1769,11 +2030,14 @@ async fn encrypted_dm_refuses_attachments_outside_the_ciphertext() {
 
     // Refused before the signature is looked at, so any envelope will do.
     let envelope = json!({
-        "sender_pubkey": alice.public_key_hex(),
+        "v": 3,
         "conv_id": conv.id,
-        "ciphertext_hex": "00",
-        "nonce_hex": "00".repeat(12),
-        "dh_pubkey_hex": "aa".repeat(32),
+        "message_id": uuid::Uuid::new_v4().to_string(),
+        "sender_pubkey": alice.public_key_hex(),
+        "sender_device_id": "22".repeat(16),
+        "body_nonce_hex": "00".repeat(12),
+        "body_ct_hex": "00".repeat(20),
+        "slots": [],
         "signature_hex": "00".repeat(64),
     });
     let resp = server
@@ -1785,4 +2049,358 @@ async fn encrypted_dm_refuses_attachments_outside_the_ciphertext() {
         }))
         .await;
     resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
+}
+
+/// An address nothing answers at. A freed ephemeral port would not do: another
+/// test running at the same time can be given it. These are below that range.
+fn dead_hub() -> String {
+    static PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(2);
+    let port = PORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("http://127.0.0.1:{port}")
+}
+
+/// Alice on one hub, writing to Bob, whose home hubs are `bob_homes`. Answers
+/// the conversation, her token and the status of the send.
+async fn alice_writes_to_bob(
+    hub: &str,
+    state: &AppState,
+    bob: &Identity,
+    bob_homes: &[&str],
+) -> (String, String, reqwest::StatusCode, String) {
+    let client = reqwest::Client::new();
+    let alice = Identity::generate();
+    let token = authenticate_http(hub, &alice).await;
+    common::choose_home_hubs(&state.db, &bob.public_key_hex(), bob_homes).await;
+    let conv: ConversationResponse = client
+        .post(format!("{hub}/conversations"))
+        .bearer_auth(&token)
+        .json(&json!({ "members": [bob.public_key_hex()] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sent = client
+        .post(format!("{hub}/conversations/{}/messages", conv.id))
+        .bearer_auth(&token)
+        .json(&common::signed_dm_body(
+            &alice,
+            &conv.id,
+            &conv.conv_type,
+            "hi",
+            &conv.members,
+        ))
+        .send()
+        .await
+        .unwrap();
+    let status = sent.status();
+    let body = sent.text().await.unwrap();
+    (conv.id, token, status, body)
+}
+
+async fn first_message(hub: &str, token: &str, conv: &str) -> serde_json::Value {
+    let all: serde_json::Value = reqwest::Client::new()
+        .get(format!("{hub}/conversations/{conv}/messages"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    all[0].clone()
+}
+
+/// Rows of the outbox as (hub, attempts, mirror, bounced).
+async fn outbox(state: &AppState) -> Vec<(String, i64, bool, bool)> {
+    sqlx::query_as(
+        "SELECT recipient_hub_url, attempts, COALESCE(mirror, FALSE), bounced_at IS NOT NULL
+           FROM dm_outbox ORDER BY recipient_hub_url",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap()
+}
+
+/// Every first attempt, which `send_dm` makes in the background, has ended.
+async fn first_attempts_made(state: &AppState) {
+    common::eventually("the first attempts to end", || async {
+        outbox(state).await.iter().all(|r| r.1 > 0)
+    })
+    .await;
+}
+
+/// Wavvon-server#753: someone with no home hub has no direct messages. The
+/// sender is told, and nothing is kept waiting, here or where they met.
+#[tokio::test]
+async fn a_dm_to_someone_with_no_home_hub_is_refused() {
+    let (hub_a, state_a, _a) = start_real_hub("hub-a").await;
+    let (hub_b, state_b, _b) = start_real_hub("hub-b").await;
+    let client = reqwest::Client::new();
+    let (alice, here, there) = (
+        Identity::generate(),
+        Identity::generate(),
+        Identity::generate(),
+    );
+    let token = authenticate_http(&hub_a, &alice).await;
+    authenticate_http(&hub_a, &here).await;
+    authenticate_http(&hub_b, &there).await;
+
+    for (bob, hubs) in [
+        (&here, json!({})),
+        (&there, json!({ there.public_key_hex(): hub_b })),
+    ] {
+        let conv: ConversationResponse = client
+            .post(format!("{hub_a}/conversations"))
+            .bearer_auth(&token)
+            .json(&json!({ "members": [bob.public_key_hex()], "member_hubs": hubs }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let body = common::signed_dm_body(&alice, &conv.id, &conv.conv_type, "hi", &conv.members);
+        let sent = client
+            .post(format!("{hub_a}/conversations/{}/messages", conv.id))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sent.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(sent.headers()["x-wavvon-error-code"], "no_home_hub");
+    }
+    for state in [&state_a, &state_b] {
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dm_messages")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(stored, 0);
+        assert!(outbox(state).await.is_empty());
+    }
+}
+
+/// The hub where they met was down when the message was sent, so nobody could
+/// say. Once it is back it refuses the message, and never keeps it.
+#[tokio::test]
+async fn a_hub_keeps_no_dm_for_someone_with_no_home_hub() {
+    let (hub, state, _guard) = start_real_hub("hub").await;
+    let client = reqwest::Client::new();
+    let bob = Identity::generate();
+    authenticate_http(&hub, &bob).await;
+    let token = peer_session(&client, &hub).await;
+    let sender = Identity::generate();
+    let resp = client
+        .post(format!("{hub}/federation/dm"))
+        .bearer_auth(&token)
+        .json(&common::signed_fed_dm(
+            |b| sender.sign(b).to_bytes(),
+            json!({
+                "message_id": "abab0000111122223333444455556666",
+                "conversation_id": "cdcd0000111122223333444455556666",
+                "conv_type": "dm",
+                "sender": sender.public_key_hex(),
+                "members": [sender.public_key_hex(), bob.public_key_hex()],
+                "content": "hi",
+                "attachments": [],
+                "created_at": wavvon_hub::auth::handlers::unix_timestamp(),
+            }),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let kept: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM dm_messages) + (SELECT COUNT(*) FROM conversations)",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(kept, 0);
+}
+
+/// One home hub of two is down. The message arrived at the other, so it has
+/// not failed, and the one that is down is owed a copy.
+#[tokio::test]
+async fn one_home_hub_that_takes_the_dm_is_enough() {
+    let (hub_a, state_a, _a) = start_real_hub("hub-a").await;
+    let (hub_b, state_b, _b) = start_real_hub("hub-b").await;
+    let dead = dead_hub();
+    let bob = Identity::generate();
+    authenticate_http(&hub_b, &bob).await;
+    common::home_here(&state_b.db, &hub_b, &[&bob.public_key_hex()]).await;
+
+    let (conv, token, status, _) =
+        alice_writes_to_bob(&hub_a, &state_a, &bob, &[&dead, &hub_b]).await;
+    assert_eq!(status, reqwest::StatusCode::CREATED);
+    common::eventually("the delivery to the hub that is up", || async {
+        let rows = outbox(&state_a).await;
+        rows.len() == 1 && rows[0].0 == dead && rows[0].2
+    })
+    .await;
+
+    // Long after a delivery would have given up, the copy is still owed.
+    first_attempts_made(&state_a).await;
+    let mut events = state_a.dm_tx.subscribe();
+    for _ in 0..5 {
+        sqlx::query("UPDATE dm_outbox SET next_attempt_at = 0")
+            .execute(&state_a.db)
+            .await
+            .unwrap();
+        wavvon_hub::dm_worker::tick(&state_a).await.unwrap();
+    }
+    let rows = outbox(&state_a).await;
+    assert_eq!((rows[0].2, rows[0].3), (true, false), "{rows:?}");
+    assert!(events.try_recv().is_err(), "nobody is told it failed");
+    assert_eq!(
+        first_message(&hub_a, &token, &conv).await["delivery_failed"],
+        false
+    );
+}
+
+/// No home hub answers: every one is tried again four times, then the sender is
+/// told, once.
+#[tokio::test]
+async fn the_sender_is_told_when_no_home_hub_takes_the_dm() {
+    let (hub_a, state_a, _a) = start_real_hub("hub-a").await;
+    let (one, two) = (dead_hub(), dead_hub());
+    let bob = Identity::generate();
+    let (conv, token, status, body) =
+        alice_writes_to_bob(&hub_a, &state_a, &bob, &[&one, &two]).await;
+    assert_eq!(status, reqwest::StatusCode::CREATED);
+    let sent: serde_json::Value = serde_json::from_str(&body).unwrap();
+    first_attempts_made(&state_a).await;
+
+    let mut events = state_a.dm_tx.subscribe();
+    let mut waits = Vec::new();
+    for _ in 0..3 {
+        sqlx::query("UPDATE dm_outbox SET next_attempt_at = 0")
+            .execute(&state_a.db)
+            .await
+            .unwrap();
+        let now = wavvon_hub::auth::handlers::unix_timestamp();
+        wavvon_hub::dm_worker::tick(&state_a).await.unwrap();
+        let next: i64 = sqlx::query_scalar("SELECT MIN(next_attempt_at) FROM dm_outbox")
+            .fetch_one(&state_a.db)
+            .await
+            .unwrap();
+        waits.push(next - now);
+        assert!(outbox(&state_a).await.iter().all(|r| !r.3));
+    }
+    for (got, want) in waits.iter().zip([60, 300, 1800]) {
+        assert!((want..want + 5).contains(got), "{waits:?}");
+    }
+    assert!(events.try_recv().is_err(), "it may still arrive");
+    assert_eq!(
+        first_message(&hub_a, &token, &conv).await["delivery_failed"],
+        false
+    );
+
+    sqlx::query("UPDATE dm_outbox SET next_attempt_at = 0")
+        .execute(&state_a.db)
+        .await
+        .unwrap();
+    wavvon_hub::dm_worker::tick(&state_a).await.unwrap();
+    match events.try_recv().expect("the sender is told") {
+        wavvon_hub::state::DmEvent::DeliveryFailed { message_id, .. } => {
+            assert_eq!(message_id, sent["id"].as_str().unwrap())
+        }
+        other => panic!("not a failure: {other:?}"),
+    }
+    assert!(events.try_recv().is_err(), "once");
+    assert_eq!(
+        first_message(&hub_a, &token, &conv).await["delivery_failed"],
+        true
+    );
+}
+
+/// Bob is not on Alice's hub: they met on one of his two home hubs. With that
+/// one down the message still goes to the other, also after a restart.
+#[tokio::test]
+async fn the_other_home_hub_is_tried_when_the_one_where_they_met_is_down() {
+    let (hub_a, state_a, _a) = start_real_hub("hub-a").await;
+    let (hub_c, _state_c, _c) = start_real_hub("hub-c").await;
+    let (hub_b, _state_b, _b) = start_real_hub("hub-b").await;
+    *state_a.canonical_url.write().await = Some(hub_a.clone());
+    let client = reqwest::Client::new();
+
+    use crate::device_keys_flow::{http_device_token, join_and_designate, Owner};
+    let alice = Identity::generate();
+    let token = authenticate_http(&hub_a, &alice).await;
+    let bob = Owner::new();
+    let homes = [hub_b.clone(), hub_c.clone()];
+    for hub in &homes {
+        join_and_designate(hub, &bob, &homes).await;
+    }
+    let conv: ConversationResponse = client
+        .post(format!("{hub_a}/conversations"))
+        .bearer_auth(&token)
+        .json(&json!({ "members": [bob.id], "member_hubs": { bob.id.clone(): hub_b } }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let send = |content: &'static str| {
+        client
+            .post(format!("{hub_a}/conversations/{}/messages", conv.id))
+            .bearer_auth(&token)
+            .json(&common::signed_dm_body(
+                &alice,
+                &conv.id,
+                &conv.conv_type,
+                content,
+                &conv.members,
+            ))
+            .send()
+    };
+    assert_eq!(
+        send("one").await.unwrap().status(),
+        reqwest::StatusCode::CREATED
+    );
+    let bob_token = http_device_token(
+        &hub_c,
+        &bob.master_device,
+        &bob.master_cert(),
+        &bob.records(),
+    )
+    .await;
+    wait_for_federated_dms(&client, &state_a, &hub_c, &bob_token, &conv.id, 1).await;
+
+    // The hub where they met stops answering, and Alice's hub starts again.
+    let gone = dead_hub();
+    sqlx::query("UPDATE conversation_members SET hub_url = $1 WHERE public_key = $2")
+        .bind(&gone)
+        .bind(&bob.id)
+        .execute(&state_a.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE met_home_hubs SET hubs_json = $1")
+        .bind(json!([gone, hub_c]).to_string())
+        .execute(&state_a.db)
+        .await
+        .unwrap();
+    state_a.remote_device_keys.write().await.clear();
+    // A loopback address is only asked when it is a hub A already talks to.
+    sqlx::query("INSERT INTO peers (public_key, name, url, added_at) VALUES ('c', 'c', $1, 0)")
+        .bind(&hub_c)
+        .execute(&state_a.db)
+        .await
+        .unwrap();
+
+    let devices = client
+        .get(format!("{hub_a}/identity/{}/device-keys", bob.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(devices.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        send("two").await.unwrap().status(),
+        reqwest::StatusCode::CREATED
+    );
+    wait_for_federated_dms(&client, &state_a, &hub_c, &bob_token, &conv.id, 2).await;
 }

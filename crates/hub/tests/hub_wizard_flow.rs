@@ -11,6 +11,7 @@ fn public_inputs(out_dir: &str) -> SetupInputs {
         template: Some("gaming".to_string()),
         mode: Some("public".to_string()),
         domain: Some("hub.example.com".to_string()),
+        web_client: None,
         out_dir: Some(out_dir.to_string()),
         start: false,
         non_interactive: true,
@@ -23,6 +24,7 @@ fn lan_inputs(out_dir: &str) -> SetupInputs {
         template: Some("minimal".to_string()),
         mode: Some("lan".to_string()),
         domain: None,
+        web_client: None,
         out_dir: Some(out_dir.to_string()),
         start: false,
         non_interactive: true,
@@ -167,4 +169,36 @@ fn lan_mode_with_domain_is_rejected() {
 
     let err = validate(inputs).unwrap_err();
     assert!(err.contains("lan"));
+}
+
+// ── The hosted web client ────────────────────────────────────────────────────
+
+#[test]
+fn a_web_client_value_lands_in_the_env_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut inputs = public_inputs(tmp.path().to_str().unwrap());
+    inputs.web_client = Some("https://example.com/web-dist-hub.tar.gz".to_string());
+    let files = generate_files(&validate(inputs).unwrap()).unwrap();
+    assert!(read(&files.env_path)
+        .lines()
+        .any(|l| l == "WAVVON_WEB_CLIENT=https://example.com/web-dist-hub.tar.gz"));
+}
+
+#[test]
+fn no_web_client_leaves_the_variable_unset() {
+    let tmp = tempfile::tempdir().unwrap();
+    let files =
+        generate_files(&validate(public_inputs(tmp.path().to_str().unwrap())).unwrap()).unwrap();
+    assert!(!read(&files.env_path)
+        .lines()
+        .any(|l| l.starts_with("WAVVON_WEB_CLIENT=")));
+}
+
+#[test]
+fn a_web_client_with_an_unsupported_scheme_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut inputs = public_inputs(tmp.path().to_str().unwrap());
+    inputs.web_client = Some("ftp://nas/web.tar.gz".to_string());
+    let err = validate(inputs).unwrap_err();
+    assert!(err.contains("ftp://"), "{err}");
 }

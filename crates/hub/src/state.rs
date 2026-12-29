@@ -14,10 +14,21 @@ use crate::routes::chat_models::{ChatEvent, WsServerMessage};
 pub enum DmEvent {
     Message {
         conversation_id: String,
+        message_id: String,
         sender: String,
         sender_name: Option<String>,
         content: String,
         timestamp: i64,
+        /// The session it was sent from (`session_tag`), the only one of the
+        /// sender's that is not told. `None` for a copy from another hub.
+        #[serde(skip)]
+        from_session: Option<String>,
+    },
+    /// No home hub of the recipient took the message. For its sender only.
+    DeliveryFailed {
+        conversation_id: String,
+        message_id: String,
+        sender: String,
     },
     Typing {
         conversation_id: String,
@@ -31,6 +42,13 @@ pub enum DmEvent {
         added: Vec<String>,
         removed: Vec<String>,
     },
+    /// A master's device set changed (device-keys routes, the idle worker).
+    /// Not tied to a conversation: `audience` names the local roster pubkeys
+    /// that share one with the master, plus the master's own devices.
+    DevicesChanged {
+        master: String,
+        audience: Vec<String>,
+    },
 }
 
 impl DmEvent {
@@ -39,25 +57,47 @@ impl DmEvent {
             DmEvent::Message {
                 conversation_id, ..
             }
+            | DmEvent::DeliveryFailed {
+                conversation_id, ..
+            }
             | DmEvent::Typing {
                 conversation_id, ..
             }
             | DmEvent::MemberChanged {
                 conversation_id, ..
             } => conversation_id,
+            DmEvent::DevicesChanged { .. } => "",
         }
     }
     pub fn sender(&self) -> &str {
         match self {
-            DmEvent::Message { sender, .. } | DmEvent::Typing { sender, .. } => sender,
+            DmEvent::Message { sender, .. }
+            | DmEvent::DeliveryFailed { sender, .. }
+            | DmEvent::Typing { sender, .. } => sender,
             DmEvent::MemberChanged { actor, .. } => actor,
+            DmEvent::DevicesChanged { master, .. } => master,
         }
     }
-    /// Whether this event should be suppressed for its own sender (anti-echo).
-    /// MemberChanged is delivered to everyone including the actor.
-    pub fn suppress_echo(&self) -> bool {
-        matches!(self, DmEvent::Message { .. } | DmEvent::Typing { .. })
+    /// Whether a connection must not get this event. A message goes to the
+    /// sender's other devices too, never back to the session that sent it.
+    pub fn hidden_from(&self, public_key: &str, session: &str) -> bool {
+        match self {
+            DmEvent::Message {
+                sender,
+                from_session,
+                ..
+            } => sender == public_key && from_session.as_deref() == Some(session),
+            DmEvent::Typing { sender, .. } => sender == public_key,
+            DmEvent::DeliveryFailed { sender, .. } => sender != public_key,
+            DmEvent::MemberChanged { .. } | DmEvent::DevicesChanged { .. } => false,
+        }
     }
+}
+
+/// Names a session without carrying its token.
+pub fn session_tag(token: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(token.as_bytes()))
 }
 
 /// Metadata for a single active screen-share stream.
@@ -173,19 +213,11 @@ pub struct RateLimiters {
     /// Per-hub-pubkey rate limiter for /federation/badge-offer (20 offers/3600 s).
     /// Keyed by the sender's hub public key hex.
     pub badge_offer: Mutex<HashMap<String, (u32, Instant)>>,
-    /// Per-origin-hub rate limiter for federated forum writes
-    /// (`/federation/forum/...`, forum.md §9 "Threat-model deltas": "Add a
-    /// per-origin-hub rate limiter on federated forum writes"). Keyed by the
-    /// calling hub's public key hex. 30 writes/60 s -- mirrors `badge_offer`'s
-    /// shape (fixed window, same eviction policy) at a cadence sized for
-    /// chat-like content rather than the much rarer badge handshake.
-    pub forum_federated_write: Mutex<HashMap<String, (u32, Instant)>>,
+    /// What each allied hub's members write here, counted per hub: the hub
+    /// names the authors, so a limit per author stops nothing it wants to send.
+    pub allied_write: Mutex<HashMap<String, (u32, Instant)>>,
     /// Web pushes per recipient identity (push.rs, 30/60 s).
     pub push: Mutex<HashMap<String, (u32, Instant)>>,
-    /// Per-caller limiter for `GET /alliances/{id}/people` (60 requests/60 s).
-    /// Keyed by the asking member on the hub that proxies, and by the asking hub
-    /// on the hub that answers -- the same route, one key space.
-    pub alliance_people: Mutex<HashMap<String, (u32, Instant)>>,
     /// Slash-command cooldowns: (app pubkey, command, invoker) -> when the
     /// invoker last ran it. Per user, so one person's use never blocks another.
     pub app_cooldowns: Mutex<HashMap<(String, String, String), Instant>>,
@@ -239,16 +271,15 @@ impl Default for RateLimiters {
             slowmode: Mutex::new(HashMap::new()),
             preview: Mutex::new(HashMap::new()),
             badge_offer: Mutex::new(HashMap::new()),
-            forum_federated_write: Mutex::new(HashMap::new()),
+            allied_write: Mutex::new(HashMap::new()),
             push: Mutex::new(HashMap::new()),
-            alliance_people: Mutex::new(HashMap::new()),
             app_cooldowns: Mutex::new(HashMap::new()),
             program_badge_calls: Mutex::new(HashMap::new()),
         }
     }
 }
 
-/// `(issuer_pubkey, master_pubkey)` → `(fetched_at, portfolio)`.
+/// `(issuer_pubkey, identity_id)` → `(fetched_at, portfolio)`.
 pub type CertPortfolioCache =
     HashMap<(String, String), (i64, Vec<crate::routes::certs::Certification>)>;
 
@@ -264,7 +295,7 @@ pub struct AppState {
     /// `POST /ws/ticket` tickets: ticket -> (session token, expiry). Taken,
     /// never read twice, by the WebSocket handshake.
     pub ws_tickets: Mutex<HashMap<String, (String, Instant)>>,
-    /// `(issuer_pubkey, master_pubkey)` → `(fetched_at, portfolio)` for certs
+    /// `(issuer_pubkey, identity_id)` → `(fetched_at, portfolio)` for certs
     /// this hub pulled from a trusted issuer during admission
     /// (hub-certifications.md §11). Short-lived on purpose: a sibling that
     /// revokes is honoured within one TTL, and within a farm the fetch it
@@ -273,9 +304,16 @@ pub struct AppState {
     pub chat_tx: broadcast::Sender<(ChatEvent, Arc<str>)>,
     pub federation_client: FederationClient,
     pub peer_tokens: RwLock<HashMap<String, String>>,
+    /// Held per hub URL while logging in there, see `federation::peer_token`.
+    pub peer_logins: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Plain HTTP client for outbound requests that don't go through the
     /// federation protocol (e.g. sending push invites to foreign hubs).
     pub http_client: reqwest::Client,
+    /// Opens the links to allied hubs. HTTP/1.1 only: a WebSocket upgrade does
+    /// not exist in HTTP/2, and no overall timeout, since a link stays open.
+    pub link_client: reqwest::Client,
+    /// Channels shared with allied hubs, both ways.
+    pub allied: crate::allied::Allied,
     // Voice (voice-transport-v3.md): channel_id → {public_key → transport
     // session}. `None` means the pubkey has joined voice over WS but hasn't
     // (yet, or no longer) bound a live transport session.
@@ -307,12 +345,17 @@ pub struct AppState {
     /// Multiple concurrent sharers per channel are allowed (multi-stream overlay).
     /// In-memory only — cleared on process restart.
     pub screen_shares: RwLock<HashMap<(String, String), ActiveShare>>,
-    /// Sender pubkey to master, as proven by a remote hub's device registry
-    /// (`dms::messages::resolve_master_binding`). Kept apart from
-    /// `users.master_pubkey` on purpose: sign-in maps a master-signed cert to
-    /// the row holding that column, so a binding a federation peer could
-    /// supply must never land there.
-    pub federated_masters: RwLock<HashMap<String, String>>,
+    /// Device records fetched from a remote master's home hubs, reused for ten
+    /// minutes (`routes::device_keys::REMOTE_CACHE_TTL`).
+    pub remote_device_keys: RwLock<
+        HashMap<
+            String,
+            (
+                std::time::Instant,
+                crate::routes::device_keys::DeviceKeysResponse,
+            ),
+        >,
+    >,
     /// Active bot WS sessions: app_pubkey → { session_id → mpsc sender }.
     ///
     /// A bot pubkey can have multiple concurrent WS sessions (e.g. reconnect
@@ -382,6 +425,13 @@ pub struct AppState {
     /// `routes/ws/voice.rs`) so an opted-out pubkey is filtered out of every
     /// target set. Opting out only affects receiving -- an opted-out user can
     /// still start a whisper of their own.
+    /// The device record each voice participant joined with, by roster pubkey
+    /// (a pubkey is in at most one room). Verified at join; removed in
+    /// `leave_voice`.
+    pub voice_device_records: RwLock<HashMap<String, wavvon_identity::DeviceKeyRecord>>,
+    /// The control chain a joiner presented beside its record, for peers that
+    /// cannot fetch it (an alliance visitor's identity lives on another hub).
+    pub voice_device_chains: RwLock<HashMap<String, Vec<wavvon_identity::ControlRecord>>>,
     pub whisper_optouts: RwLock<HashSet<String>>,
 
     /// Pubkeys that currently own a live voice relay slot.
@@ -472,6 +522,8 @@ pub struct AppState {
     /// Grouped rate limiters (auth per-IP, messages per-user).
     pub rate_limiters: RateLimiters,
 
+    pub sends: crate::idempotent::Sends,
+
     /// In-memory link preview cache: url → (result, inserted_at).
     /// Entries expire after 30 minutes.
     pub preview_cache: crate::routes::preview::PreviewCache,
@@ -520,6 +572,23 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// The hub's own public address, without a trailing slash: its public URL,
+    /// else the `hub_url` setting. Empty when it knows neither, so callers
+    /// emit a relative path or an empty field rather than a made-up host.
+    pub async fn public_url(&self) -> String {
+        let canonical = self.canonical_url.read().await.clone();
+        if let Some(url) = canonical.filter(|u| !u.is_empty()) {
+            return url.trim_end_matches('/').to_string();
+        }
+        sqlx::query_scalar::<_, String>("SELECT value FROM hub_settings WHERE key = 'hub_url'")
+            .fetch_optional(&self.db)
+            .await
+            .ok()
+            .flatten()
+            .map(|u| u.trim_end_matches('/').to_string())
+            .unwrap_or_default()
+    }
+
     /// Close every WebSocket a pubkey has open, voice included.
     ///
     /// A socket is authenticated once, at the handshake, so deleting the
@@ -576,12 +645,16 @@ impl AppState {
     /// revocation lists a hub learns from home hubs; without this the revoked
     /// device keeps signing in there. Best effort: the farm verifies the
     /// signature itself, and the next revocation sync forwards it again.
-    pub fn forward_revocation_to_farm(&self, entry: &wavvon_identity::RevocationEntry) {
+    pub fn forward_revocation_to_farm(
+        &self,
+        entry: &wavvon_identity::RevocationEntry,
+        control: &[wavvon_identity::ControlRecord],
+    ) {
         let Some(farm_url) = self.farm_url.clone() else {
             return;
         };
         let client = self.http_client.clone();
-        let body = serde_json::to_value(entry).unwrap_or_default();
+        let body = serde_json::json!({ "entry": entry, "control": control });
         tokio::spawn(async move {
             if let Err(e) = client
                 .post(format!(
@@ -604,7 +677,7 @@ impl AppState {
     /// owner's other devices drop too and reconnect on their own.
     pub async fn close_sessions_of_revoked(&self, master: &str, subkey: &str) {
         match sqlx::query_scalar::<_, String>(
-            "SELECT public_key FROM users WHERE master_pubkey = $1 OR public_key = $2",
+            "SELECT public_key FROM users WHERE identity_id = $1 OR public_key = $2",
         )
         .bind(master)
         .bind(subkey)
@@ -657,4 +730,13 @@ pub struct PendingChallenge {
     pub public_key: String,
     pub challenge_bytes: Vec<u8>,
     pub expires_at: Instant,
+}
+
+/// See [`AppState::link_client`].
+pub fn link_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .http1_only()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap_or_default()
 }

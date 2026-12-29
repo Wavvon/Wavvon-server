@@ -243,7 +243,7 @@ pub(crate) struct ResponseRow {
 #[derive(sqlx::FromRow)]
 struct AnswerRow {
     question_id: String,
-    prompt: String,
+    prompt: Option<String>,
     kind: Option<String>,
     choice_label: Option<String>,
     text_answer: Option<String>,
@@ -897,7 +897,16 @@ pub(crate) async fn admin_put_form(
         .bind(q.max_choices)
         .execute(&mut *tx)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| {
+            if crate::routes::input::is_unique_violation(&e) {
+                (
+                    StatusCode::CONFLICT,
+                    format!("Question id '{}' is already used", q.id),
+                )
+            } else {
+                db_err(e)
+            }
+        })?;
 
         for c in q.choices.iter().flatten() {
             sqlx::query(
@@ -909,7 +918,16 @@ pub(crate) async fn admin_put_form(
             .bind(c.display_order)
             .execute(&mut *tx)
             .await
-            .map_err(db_err)?;
+            .map_err(|e| {
+                if crate::routes::input::is_unique_violation(&e) {
+                    (
+                        StatusCode::CONFLICT,
+                        format!("Choice id '{}' is already used", c.id),
+                    )
+                } else {
+                    db_err(e)
+                }
+            })?;
             for role_id in &c.role_ids {
                 sqlx::query(
                     "INSERT INTO survey_choice_roles (choice_id, role_id) VALUES ($1, $2)
@@ -1067,7 +1085,7 @@ async fn load_response_answers(
             let consent = r.kind.as_deref() == Some("consent");
             SurveyAnswerView {
                 question_id: r.question_id,
-                prompt: r.prompt,
+                prompt: r.prompt.unwrap_or_default(),
                 choice_label: r.choice_label,
                 checked: consent.then(|| r.text_answer.as_deref() == Some("checked")),
                 text_answer: if consent { None } else { r.text_answer },

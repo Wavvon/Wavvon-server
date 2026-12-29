@@ -41,6 +41,7 @@ pub async fn create_role_category(
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(ROLES_MANAGE)?;
 
+    let name = crate::routes::input::clean_name(&req.name, "Category name")?;
     validate_appearance(req.color.as_deref(), req.icon.as_deref())?;
 
     let id = Uuid::new_v4().to_string();
@@ -52,7 +53,7 @@ pub async fn create_role_category(
          VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(&id)
-    .bind(&req.name)
+    .bind(&name)
     .bind(&req.color)
     .bind(&req.icon)
     .bind(position)
@@ -63,7 +64,7 @@ pub async fn create_role_category(
 
     let resp = RoleCategoryResponse {
         id: id.clone(),
-        name: req.name,
+        name,
         color: req.color,
         icon: req.icon,
         position,
@@ -104,8 +105,13 @@ pub async fn update_role_category(
         req.color.as_ref().and_then(|c| c.as_deref()),
         req.icon.as_ref().and_then(|i| i.as_deref()),
     )?;
+    let new_name = req
+        .name
+        .as_deref()
+        .map(|n| crate::routes::input::clean_name(n, "Category name"))
+        .transpose()?;
 
-    if let Some(ref name) = req.name {
+    if let Some(ref name) = new_name {
         sqlx::query("UPDATE role_categories SET name = $1 WHERE id = $2")
             .bind(name)
             .bind(&category_id)

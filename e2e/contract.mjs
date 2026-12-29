@@ -53,6 +53,7 @@ function validate(spec, schema, value, at, errs) {
   }
   const alternatives = schema.oneOf ?? schema.anyOf;
   if (alternatives) {
+    if (value === null && schema.nullable) return;
     const ok = alternatives.some((s) => {
       const e = [];
       validate(spec, s, value, at, e);

@@ -178,6 +178,10 @@ pub struct ReplyView {
 /// Create a new post.
 #[derive(Deserialize)]
 pub struct CreatePostRequest {
+    /// The id the client made for this one, a UUID the hub adopts: the same
+    /// request sent again answers with what is stored.
+    #[serde(default)]
+    pub id: Option<String>,
     pub title: String,
     pub body: String,
     /// Ids from `POST /channels/{id}/upload`. Outside URLs are no longer taken.
@@ -209,6 +213,10 @@ pub struct EditPostRequest {
 /// Create a reply in a post's thread.
 #[derive(Deserialize)]
 pub struct CreateReplyRequest {
+    /// The id the client made for this one, a UUID the hub adopts: the same
+    /// request sent again answers with what is stored.
+    #[serde(default)]
+    pub id: Option<String>,
     pub body: String,
     #[serde(default)]
     pub reply_to_id: Option<String>,
@@ -267,55 +275,6 @@ pub struct SearchParams {
     pub cursor: Option<String>,
     #[serde(default)]
     pub limit: Option<i64>,
-}
-
-// ── Federation: proxied writes (forum.md §9 phase 2) ────────────────────────
-//
-// Hit by an allied hub's `/federation/forum/...` call, not by an end user
-// directly. `author_pubkey` is the asserted (not cryptographically proven)
-// identity of the remote member who performed the action -- accepted within
-// alliance trust, same model as the existing federated-DM sender field.
-// `author_hub` is NOT part of the request body: the owning hub derives it
-// from the authenticated caller (`PeerHub::public_key`), so a peer cannot
-// assert a different hub's identity as the origin.
-
-/// Proxied post creation, carrying the asserted author.
-#[derive(Deserialize)]
-pub struct FederatedCreatePostRequest {
-    pub author_pubkey: String,
-    pub title: String,
-    pub body: String,
-}
-
-/// Proxied reply creation, carrying the asserted author.
-#[derive(Deserialize)]
-pub struct FederatedCreateReplyRequest {
-    pub author_pubkey: String,
-    pub body: String,
-    #[serde(default)]
-    pub reply_to_id: Option<String>,
-}
-
-/// Proxied reaction, carrying the asserted author.
-#[derive(Deserialize)]
-pub struct FederatedReactionRequest {
-    pub author_pubkey: String,
-    pub emoji: String,
-}
-
-// ── Federation: origin-hub retraction (forum.md §9 phase 3) ────────────────
-//
-// A `DELETE /federation/forum/...` call, gated by `PeerHub` like the phase-2
-// write endpoints above. `author_pubkey` is the asserted local user doing
-// the retracting; the owning hub only honors the delete when BOTH the
-// target row's `author_hub` matches the calling peer AND its
-// `author_pubkey` matches this assertion -- a hub can retract only its own
-// users' content, never anyone else's.
-
-/// Proxied retraction (post or reply delete), carrying the asserted author.
-#[derive(Deserialize)]
-pub struct FederatedRetractRequest {
-    pub author_pubkey: String,
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────

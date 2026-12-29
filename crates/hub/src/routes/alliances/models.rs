@@ -25,26 +25,14 @@ pub(super) struct MemberRow {
 /// expanding `include_descendants` shares into their subtrees. See
 /// `effective_shared_channels` in `channels.rs`.
 #[derive(sqlx::FromRow, Clone)]
-pub(super) struct EffectiveChannelRow {
+pub(crate) struct EffectiveChannelRow {
     pub id: String,
     pub name: String,
     pub channel_type: String,
     pub is_category: bool,
     pub parent_id: Option<String>,
-}
-
-#[derive(sqlx::FromRow)]
-pub(super) struct LocalMessageRow {
-    pub id: String,
-    pub channel_id: String,
-    pub sender: String,
-    pub sender_name: Option<String>,
-    pub content: String,
-    pub created_at: i64,
-    pub edited_at: Option<i64>,
-    pub embeds: Option<String>,
-    pub game: Option<String>,
-    pub masquerade: Option<String>,
+    #[sqlx(flatten)]
+    pub look: crate::routes::alliance_models::ChannelLook,
 }
 
 #[derive(sqlx::FromRow)]
@@ -76,7 +64,7 @@ pub(super) struct PendingInviteRow {
 /// `GET /alliances` handed a stranger the id and name of every alliance this
 /// hub is in, and the routes below then served their shared channels and their
 /// messages.
-pub(super) async fn require_alliance_visibility(
+pub(crate) async fn require_alliance_visibility(
     state: &std::sync::Arc<AppState>,
     caller: &str,
     alliance_id: &str,

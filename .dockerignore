@@ -31,8 +31,3 @@ pgdata/
 .env
 .env.*
 docker-compose.dev.yml
-
-# The web client source CI checks out at this path is the one exception: the
-# web-builder stage copies `web-client-src*` on purpose, so it must NOT be
-# ignored. Listed here so nobody adds it by reflex.
-!web-client-src/

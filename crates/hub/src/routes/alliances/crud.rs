@@ -19,13 +19,14 @@ pub async fn create_alliance(
 ) -> Result<(StatusCode, Json<AllianceResponse>), (StatusCode, String)> {
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(ALLIANCES_MANAGE)?;
+    let name = crate::routes::input::clean_name(&req.name, "Alliance name")?;
 
     let id = Uuid::new_v4().to_string();
     let now = crate::auth::handlers::unix_timestamp();
 
     sqlx::query("INSERT INTO alliances (id, name, created_by, created_at) VALUES ($1, $2, $3, $4)")
         .bind(&id)
-        .bind(&req.name)
+        .bind(&name)
         .bind(&user.public_key)
         .bind(now)
         .execute(&state.db)
@@ -47,13 +48,13 @@ pub async fn create_alliance(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    tracing::info!("Created alliance '{}'", req.name);
+    tracing::info!("Created alliance '{name}'");
 
     Ok((
         StatusCode::CREATED,
         Json(AllianceResponse {
             id,
-            name: req.name,
+            name,
             created_by: user.public_key,
             created_at: now,
             member_hub_names: Vec::new(),
@@ -152,13 +153,6 @@ pub async fn get_alliance(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
     .ok_or((StatusCode::NOT_FOUND, "Alliance not found".to_string()))?;
 
-    let people_visible: bool =
-        sqlx::query_scalar("SELECT people_visible FROM alliances WHERE id = $1")
-            .bind(&alliance_id)
-            .fetch_one(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
     let members = sqlx::query_as::<_, MemberRow>(
         "SELECT hub_public_key, hub_name, hub_url, joined_at FROM alliance_members WHERE alliance_id = $1",
     )
@@ -181,7 +175,6 @@ pub async fn get_alliance(
                 joined_at: m.joined_at,
             })
             .collect(),
-        people_visible,
     }))
 }
 
@@ -197,6 +190,10 @@ pub async fn leave_alliance(
 
     // Tell the partners first: afterwards the rows that name them are gone.
     super::membership::announce_departure(&state, &alliance_id).await;
+
+    let shared = super::effective_shared_channels(&state.db, &alliance_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     // Remove shared channels
     sqlx::query(
@@ -238,6 +235,7 @@ pub async fn leave_alliance(
         .execute(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    crate::allied::members::members_changed(&state, shared.into_iter().map(|c| c.id));
 
     Ok(StatusCode::NO_CONTENT)
 }

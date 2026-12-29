@@ -30,6 +30,11 @@ pub struct VerifyRequest {
     /// master to find the canonical user row across devices.
     #[serde(default)]
     pub subkey_cert: Option<SubkeyCert>,
+    /// The control chain the cert was issued under (identity-control.md). The
+    /// hub verifies it, and judges the cert against the higher of it and the
+    /// chain it already holds.
+    #[serde(default)]
+    pub control_chain: Option<Vec<wavvon_identity::ControlRecord>>,
     /// Admission challenge token (required when challenge_mode != 'off').
     #[serde(default)]
     pub challenge_token: Option<String>,

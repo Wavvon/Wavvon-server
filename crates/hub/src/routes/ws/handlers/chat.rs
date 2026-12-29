@@ -30,6 +30,11 @@ pub(in crate::routes::ws) async fn handle_typing(
         return DispatchResult::Continue;
     }
 
+    if cs.allied.readable.contains(&channel_id) {
+        crate::allied::typing(state, &cs.public_key, &channel_id, typing).await;
+        return DispatchResult::Continue;
+    }
+
     let display_name: Option<String> =
         sqlx::query_scalar("SELECT display_name FROM users WHERE public_key = $1")
             .bind(&cs.public_key)
@@ -126,56 +131,7 @@ pub(in crate::routes::ws) async fn handle_set_status(
     // the user from (or restore them to) other members' voice participant
     // lists, which are otherwise only updated by join/leave broadcasts.
     if is_invisible_now != was_invisible {
-        let voice_channel: Option<String> = {
-            let vc = state.voice_channels.read().await;
-            vc.iter()
-                .find(|(_, members)| members.contains_key(&cs.public_key))
-                .map(|(ch, _)| ch.clone())
-        };
-        if let Some(ch) = voice_channel {
-            if is_invisible_now {
-                let _ = state.voice_event_tx.send((
-                    ch.clone(),
-                    WsServerMessage::VoiceParticipantLeft {
-                        channel_id: ch.clone(),
-                        public_key: cs.public_key.clone(),
-                    },
-                ));
-            } else {
-                let (display_name, visiting_from) =
-                    crate::routes::ws::voice_identity(state, &cs.public_key).await;
-                let _ = state.voice_event_tx.send((
-                    ch.clone(),
-                    WsServerMessage::VoiceParticipantJoined {
-                        channel_id: ch.clone(),
-                        participant: crate::routes::chat_models::VoiceParticipantInfo {
-                            public_key: cs.public_key.clone(),
-                            display_name,
-                            sender_id: state
-                                .voice_sender_ids
-                                .read()
-                                .await
-                                .get(&ch)
-                                .and_then(|m| m.get(&cs.public_key))
-                                .copied(),
-                            visiting_from,
-                            muted: false,
-                            deafened: false,
-                        },
-                    },
-                ));
-            }
-            // Refresh the sender_id roster too — it is filtered by the same
-            // gate (get_voice_roster), and the DB status is already updated.
-            let roster = crate::routes::ws::voice::get_voice_roster(state, &ch).await;
-            let _ = state.voice_event_tx.send((
-                ch.clone(),
-                WsServerMessage::VoiceRosterUpdate {
-                    channel_id: ch,
-                    participants: roster,
-                },
-            ));
-        }
+        crate::routes::ws::hide_from_room(state, &cs.public_key, is_invisible_now).await;
     }
 
     if is_invisible_now {
@@ -187,6 +143,7 @@ pub(in crate::routes::ws) async fn handle_set_status(
         };
         let ws_msg = WsServerMessage::MemberOffline {
             public_key: cs.public_key.clone(),
+            left: false,
         };
         let json: std::sync::Arc<str> =
             std::sync::Arc::from(serde_json::to_string(&ws_msg).unwrap().as_str());

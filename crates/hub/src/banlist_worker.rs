@@ -145,7 +145,7 @@ pub async fn sync_one_source(state: &AppState, source_url: &str) {
                         let mut upserted = 0usize;
                         for entry in entries {
                             let pubkey = entry
-                                .get("master_pubkey")
+                                .get("identity_id")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
                             let reason = entry.get("reason").and_then(|v| v.as_str());

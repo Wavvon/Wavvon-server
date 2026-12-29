@@ -49,6 +49,25 @@ pub const STAFF_EVENT_TYPES: &[&str] = &[
     "voice.kicked",
 ];
 
+/// Event types a hub publishes that are not staff actions. With
+/// [`STAFF_EVENT_TYPES`] this is every type a webhook can usefully subscribe to.
+const MEMBER_EVENT_TYPES: &[&str] = &[
+    "member.joined",
+    "member.left",
+    "message.created",
+    "message.mention",
+    "raid.suspected",
+    "soundboard.clip_deleted",
+    "soundboard.clip_updated",
+    "soundboard.clip_uploaded",
+    "voice.joined",
+    "voice.left",
+];
+
+pub fn is_known_event_type(event: &str) -> bool {
+    STAFF_EVENT_TYPES.contains(&event) || MEMBER_EVENT_TYPES.contains(&event)
+}
+
 /// The hub-wide permission a subscriber needs to be handed `event_type`, for
 /// events whose payload is itself something only that permission may read.
 /// An invite code admits whoever holds it, so it goes to programs and webhooks
@@ -164,7 +183,7 @@ pub async fn publish_hub_event_from(
     // for hub events (see module doc above), so we call directly rather than
     // subscribing to one. Delivery tasks are spawned internally and never
     // block this function.
-    let hub_url = crate::apps::dispatch::hub_url_public(state).await;
+    let hub_url = state.public_url().await;
     let mut envelope = HubEvent::new(seq, event_type, hub_url.as_str(), now, payload);
     envelope.actor_pubkey = actor_pubkey.map(str::to_string);
     envelope.target_pubkey = target_pubkey.map(str::to_string);
@@ -340,7 +359,7 @@ pub async fn events_for_app(
     .await
     .unwrap_or_default();
 
-    let hub_url = crate::apps::dispatch::hub_url_public(state).await;
+    let hub_url = state.public_url().await;
     let mut events = Vec::new();
 
     for row in rows {

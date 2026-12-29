@@ -20,6 +20,8 @@ async fn attach_request_id(req: Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
     if resp.status() == axum::http::StatusCode::INTERNAL_SERVER_ERROR {
         resp = scrub_internal_error(resp, &id).await;
+    } else if resp.status().is_client_error() || resp.status().is_server_error() {
+        resp = attach_refusal_code(resp).await;
     }
     if let Ok(v) = id.parse::<axum::http::HeaderValue>() {
         resp.headers_mut().insert("x-request-id", v);
@@ -50,11 +52,57 @@ async fn scrub_internal_error(resp: Response, id: &str) -> Response {
     resp
 }
 
+/// Names a refusal by its fixed code (`refusal_codes`), leaving the body as
+/// it was. Only small text and JSON bodies are read; a longer one (the device
+/// lists of a `devices_changed`) goes through untouched.
+async fn attach_refusal_code(resp: Response) -> Response {
+    let readable = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|ct| ct.starts_with("text/plain") || ct.starts_with("application/json"));
+    if !readable {
+        return resp;
+    }
+    const MAX: usize = 16 * 1024;
+    let size = axum::body::HttpBody::size_hint(resp.body()).upper();
+    if size.is_none_or(|n| n > MAX as u64) {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, MAX).await else {
+        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+        return Response::from_parts(parts, axum::body::Body::empty());
+    };
+    if let Some((code, args)) = crate::refusal_codes::classify(&String::from_utf8_lossy(&bytes)) {
+        if let Ok(v) = code.parse::<axum::http::HeaderValue>() {
+            parts.headers.insert(crate::refusal_codes::CODE_HEADER, v);
+        }
+        if !args.is_empty() {
+            if let Ok(v) =
+                crate::refusal_codes::args_header(&args).parse::<axum::http::HeaderValue>()
+            {
+                parts.headers.insert(crate::refusal_codes::ARGS_HEADER, v);
+            }
+        }
+    }
+    Response::from_parts(parts, axum::body::Body::from(bytes))
+}
+
 /// Build the CORS layer from the `cors_origins` setting string.
 ///
 /// `"*"` → permissive any-origin.
 /// Anything else is treated as a comma-separated list of exact origin strings
 /// (e.g. `"https://app.example.com,https://other.io"`).
+/// What a browser client may read off a response: the refusal code and its
+/// values, so it can translate a refusal.
+fn exposed() -> [axum::http::HeaderName; 2] {
+    [
+        axum::http::HeaderName::from_static(crate::refusal_codes::CODE_HEADER),
+        axum::http::HeaderName::from_static(crate::refusal_codes::ARGS_HEADER),
+    ]
+}
+
 pub fn build_cors_layer(cors_origins: &str) -> CorsLayer {
     let allow_methods = AllowMethods::list([
         axum::http::Method::GET,
@@ -74,6 +122,7 @@ pub fn build_cors_layer(cors_origins: &str) -> CorsLayer {
             .allow_origin(AllowOrigin::any())
             .allow_methods(allow_methods)
             .allow_headers(allow_headers)
+            .expose_headers(exposed())
             .max_age(std::time::Duration::from_secs(86400))
     } else {
         let mut origins: Vec<axum::http::HeaderValue> = Vec::new();
@@ -97,6 +146,7 @@ pub fn build_cors_layer(cors_origins: &str) -> CorsLayer {
             .allow_origin(AllowOrigin::list(origins))
             .allow_methods(allow_methods)
             .allow_headers(allow_headers)
+            .expose_headers(exposed())
             .max_age(std::time::Duration::from_secs(86400))
     };
     cors
@@ -119,6 +169,13 @@ pub fn create_router_full(
 ) -> Router {
     let auth_limiter = RateLimiter::new(Config::auth(), trusted_proxy);
     let write_limiter = RateLimiter::new(Config::WRITE, trusted_proxy);
+    let relay_state = state.clone();
+    // Anyone may open a recovery request, and each one is a row and a notice
+    // to the owner's devices: it costs what a sign-in costs.
+    let recovery_open_limiter = RateLimiter::new(Config::auth(), trusted_proxy);
+    // A running hub forwards every request opened there; its outbox retries
+    // a 429, so a burst only delays it.
+    let recovery_forward_limiter = RateLimiter::new(Config::INBOX, trusted_proxy);
 
     // `GET /join/{code}` answers a browser with the web client and a program
     // with JSON, so it needs the index bytes. Cloned out before the builder
@@ -130,16 +187,23 @@ pub fn create_router_full(
     // can choose a short code, so a guess costs what a sign-in costs (#471).
     let auth_routes = Router::new()
         .route("/auth/challenge", post(auth::handlers::challenge))
+        // Anyone may start a passkey lookup, and each one is a row.
+        .route(
+            "/recovery/passkey/lookups",
+            post(routes::recovery_passkey::post_lookup_start),
+        )
         .route("/auth/verify", post(auth::handlers::verify))
         .route(
             "/join/{code}",
             get(
                 move |state: axum::extract::State<Arc<AppState>>,
                       path: axum::extract::Path<String>,
+                      query: axum::extract::Query<std::collections::HashMap<String, String>>,
                       headers: axum::http::HeaderMap| {
                     let index = join_index_html.clone();
                     async move {
-                        routes::invites::get_join_page_or_info(state, path, headers, index).await
+                        routes::invites::get_join_page_or_info(state, path, query, headers, index)
+                            .await
                     }
                 },
             )
@@ -164,9 +228,17 @@ pub fn create_router_full(
             post(routes::dms::send_dm)
                 .layer(DefaultBodyLimit::max(routes::hub::MESSAGE_BODY_LIMIT)),
         )
-        .layer(from_fn(move |req, next| {
+        .layer(from_fn(move |req: Request, next: Next| {
             let l = write_limiter.clone();
-            async move { rate_limit::enforce(l, req, next).await }
+            let state = relay_state.clone();
+            async move {
+                if crate::allied::forward::is_relayed(&state, req.headers()).await {
+                    return next.run(req).await;
+                }
+                rate_limit::enforce(l, req, next)
+                    .await
+                    .unwrap_or_else(axum::response::IntoResponse::into_response)
+            }
         }));
 
     let inbox_limiter = RateLimiter::new(Config::INBOX, trusted_proxy);
@@ -178,10 +250,6 @@ pub fn create_router_full(
         .route(
             "/federation/badge-offer",
             post(federation::handlers::receive_badge_offer),
-        )
-        .route(
-            "/recovery/rotate-key",
-            post(routes::recovery::post_rotate_key),
         )
         .layer(from_fn(move |req, next| {
             let l = inbox_limiter.clone();
@@ -210,6 +278,7 @@ pub fn create_router_full(
     let api_router = Router::new()
         .route("/health", get(routes::health::get_health))
         .route("/info", get(routes::health::info))
+        .route("/invite-clients", get(routes::invite_clients::list_public))
         .route("/metrics", get(routes::metrics::metrics))
         .route("/hub", axum::routing::patch(routes::hub::update_hub))
         .route("/hub/members", get(routes::hub::list_members))
@@ -366,6 +435,11 @@ pub fn create_router_full(
                 .delete(routes::channel_permissions::delete_channel_permissions),
         )
         .route(
+            "/channels/{channel_id}/members",
+            get(crate::allied::members::list_channel_members),
+        )
+        .route("/federation/link", get(crate::allied::owner::link))
+        .route(
             "/channels/{channel_id}/my-permissions",
             get(routes::channel_permissions::get_my_channel_permissions),
         )
@@ -375,7 +449,8 @@ pub fn create_router_full(
         )
         .route(
             "/channels/{channel_id}/messages/{message_id}",
-            axum::routing::patch(routes::messages::edit_message)
+            get(routes::messages::get_message)
+                .patch(routes::messages::edit_message)
                 .delete(routes::messages::delete_message),
         )
         .route(
@@ -466,6 +541,10 @@ pub fn create_router_full(
             get(routes::users::get_user_profile),
         )
         .route(
+            "/federation/members/{pubkey}/profile",
+            get(routes::users::get_member_profile_for_ally),
+        )
+        .route(
             "/voice/participants",
             get(routes::channels::voice_channel_participants),
         )
@@ -481,6 +560,10 @@ pub fn create_router_full(
             get(routes::dms::list_dm_messages),
         )
         .route("/federation/dm", post(routes::dms::receive_federated_dm))
+        .route(
+            "/federation/friends",
+            post(routes::friends::receive_friend_op),
+        )
         .route(
             "/federation/badge-revocations",
             get(routes::badges::federation_badge_revocations),
@@ -544,6 +627,19 @@ pub fn create_router_full(
         .route(
             "/users/{pubkey}/roles/{role_id}",
             put(routes::roles::assign_role).delete(routes::roles::remove_role),
+        )
+        .route(
+            "/admin/invite-clients",
+            get(routes::invite_clients::list_admin).post(routes::invite_clients::create),
+        )
+        .route(
+            "/admin/invite-clients/order",
+            axum::routing::put(routes::invite_clients::reorder),
+        )
+        .route(
+            "/admin/invite-clients/{id}",
+            axum::routing::patch(routes::invite_clients::update)
+                .delete(routes::invite_clients::remove),
         )
         .route(
             "/invites",
@@ -709,14 +805,6 @@ pub fn create_router_full(
             get(routes::alliances::list_shared_channels).post(routes::alliances::share_channel),
         )
         .route(
-            "/alliances/{alliance_id}/people",
-            get(routes::alliances::get_alliance_people),
-        )
-        .route(
-            "/alliances/{alliance_id}/people-visibility",
-            axum::routing::put(routes::alliances::set_people_visibility),
-        )
-        .route(
             "/alliances/{alliance_id}/voice-grant",
             post(routes::alliances::mint_voice_grant),
         )
@@ -749,84 +837,140 @@ pub fn create_router_full(
             axum::routing::delete(routes::alliances::unshare_channel),
         )
         .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/messages",
-            get(routes::alliances::get_alliance_channel_messages)
-                .post(routes::alliances::post_alliance_channel_message),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/messages/{message_id}",
-            axum::routing::delete(routes::alliances::delete_alliance_message),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/posts",
-            get(routes::alliances::get_alliance_forum_posts)
-                .post(routes::alliances::post_alliance_forum_post),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}",
-            get(routes::alliances::get_alliance_forum_post)
-                .delete(routes::alliances::delete_alliance_forum_post),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/replies",
-            post(routes::alliances::post_alliance_forum_reply),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/replies/{reply_id}",
-            delete(routes::alliances::delete_alliance_forum_reply),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/reactions",
-            post(routes::alliances::react_alliance_forum),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/reactions/{emoji}",
-            delete(routes::alliances::unreact_alliance_forum),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/replies/{reply_id}/reactions",
-            post(routes::alliances::react_alliance_forum_reply),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/replies/{reply_id}/reactions/{emoji}",
-            delete(routes::alliances::unreact_alliance_forum_reply),
-        )
-        .route(
-            "/federation/forum/channels/{channel_id}/posts",
-            post(routes::posts::federated_create_post),
-        )
-        .route(
-            "/federation/forum/channels/{channel_id}/posts/{post_id}",
-            delete(routes::posts::federated_delete_post),
-        )
-        .route(
-            "/federation/forum/channels/{channel_id}/posts/{post_id}/replies",
-            post(routes::posts::federated_create_reply),
-        )
-        .route(
-            "/federation/forum/channels/{channel_id}/posts/{post_id}/replies/{reply_id}",
-            delete(routes::posts::federated_delete_reply),
-        )
-        .route(
-            "/federation/forum/channels/{channel_id}/posts/{post_id}/reactions",
-            post(routes::posts::federated_add_post_reaction),
-        )
-        .route(
-            "/federation/forum/channels/{channel_id}/posts/{post_id}/reactions/{emoji}",
-            delete(routes::posts::federated_remove_post_reaction),
-        )
-        .route(
-            "/federation/forum/channels/{channel_id}/posts/{post_id}/replies/{reply_id}/reactions",
-            post(routes::posts::federated_add_reply_reaction),
-        )
-        .route(
-            "/federation/forum/channels/{channel_id}/posts/{post_id}/replies/{reply_id}/reactions/{emoji}",
-            delete(routes::posts::federated_remove_reply_reaction),
-        )
-        .route(
             "/federation/alliance-member",
             post(routes::alliances::receive_alliance_member)
                 .delete(routes::alliances::receive_alliance_member_left),
+        )
+        .route(
+            "/identity/{pubkey}/control",
+            get(routes::identity::get_control).post(routes::identity::post_control),
+        )
+        .route(
+            "/identity/recovery-lookup",
+            get(routes::recovery_policy::lookup),
+        )
+        .route(
+            "/identity/{pubkey}/recovery-policy",
+            get(routes::recovery_policy::get_policy).put(routes::recovery_policy::put_policy),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/earlier",
+            get(routes::recovery_requests::list_earlier),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/requests",
+            get(routes::recovery_requests::list_requests).merge(
+                post(routes::recovery_requests::post_open).layer(from_fn(move |req, next| {
+                    let l = recovery_open_limiter.clone();
+                    async move { rate_limit::enforce(l, req, next).await }
+                })),
+            ),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/requests/{request_id}",
+            get(routes::recovery_requests::get_request),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/requests/{request_id}/proofs",
+            post(routes::recovery_requests::post_proof),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/cancel",
+            post(routes::recovery_requests::post_cancel),
+        )
+        .route(
+            "/federation/recovery/{pubkey}/request",
+            // Anyone can post here too, naming another home hub as the running
+            // hub: the same cost per IP as opening one directly.
+            post(routes::recovery_requests::post_federated_request).layer(from_fn(
+                move |req, next| {
+                    let l = recovery_forward_limiter.clone();
+                    async move { rate_limit::enforce(l, req, next).await }
+                },
+            )),
+        )
+        .route(
+            "/federation/recovery/{pubkey}/request/{request_id}/proof",
+            post(routes::recovery_requests::post_federated_proof),
+        )
+        .route(
+            "/federation/recovery/{pubkey}/cancel",
+            post(routes::recovery_requests::post_federated_cancel),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/guardians",
+            get(routes::recovery_guardians::get_guardians),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/friends",
+            get(routes::recovery_guardians::get_friends)
+                .put(routes::recovery_guardians::put_friends),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/totp",
+            post(routes::recovery_totp::post_enrol),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/totp/{factor_id}/confirm",
+            post(routes::recovery_totp::post_confirm),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/totp/{factor_id}/replicate",
+            post(routes::recovery_totp::post_replicate),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/requests/{request_id}/totp",
+            post(routes::recovery_totp::post_code),
+        )
+        .route(
+            "/federation/recovery-totp/{pubkey}",
+            post(routes::recovery_totp::post_federated_copy),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/passkeys",
+            get(routes::recovery_passkey::list_passkeys),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/passkeys/registrations",
+            post(routes::recovery_passkey::post_start),
+        )
+        .route(
+            "/identity/{pubkey}/recovery/requests/{request_id}/passkey-options",
+            get(routes::recovery_passkey::get_prove_options),
+        )
+        .route("/recovery/passkey", get(routes::recovery_passkey::get_page))
+        .route(
+            "/recovery/passkey.js",
+            get(routes::recovery_passkey::get_script),
+        )
+        .route(
+            "/recovery/passkey/lookups/{token}",
+            get(routes::recovery_passkey::get_lookup).post(routes::recovery_passkey::post_lookup),
+        )
+        .route(
+            "/recovery/passkey/registrations/{token}",
+            get(routes::recovery_passkey::get_registration)
+                .post(routes::recovery_passkey::post_registration),
+        )
+        .route(
+            "/admin/identity-recovery",
+            get(routes::recovery_guardians::admin_queue),
+        )
+        .route(
+            "/admin/identity-recovery/{request_hash}/decision",
+            post(routes::recovery_guardians::admin_decide),
+        )
+        .route(
+            "/federation/recovery-approval-request",
+            post(routes::recovery_guardians::post_approval_request),
+        )
+        .route(
+            "/identity/{pubkey}/controller-candidates",
+            get(routes::identity::list_candidates).post(routes::identity::post_candidate),
+        )
+        .route(
+            "/federation/identity-control/{pubkey}",
+            post(routes::identity::post_federated_control),
         )
         .route(
             "/identity/{pubkey}/designation",
@@ -845,11 +989,37 @@ pub fn create_router_full(
             get(routes::identity::get_prefs).put(routes::identity::put_prefs),
         )
         .route(
-            "/identity/{pubkey}/dh-key",
-            get(routes::dh_keys::get_dh_key).put(routes::dh_keys::put_dh_key),
+            "/identity/{pubkey}/device-keys",
+            get(routes::device_keys::get_device_keys).put(routes::device_keys::put_device_key),
+        )
+        .route(
+            "/identity/{pubkey}/device-keys/{device_id}/retire",
+            post(routes::device_keys::post_retire),
+        )
+        .route(
+            "/identity/{pubkey}/device-keys/{device_id}/idle-policy",
+            put(routes::device_keys::put_idle_policy),
+        )
+        .route(
+            "/identity/{pubkey}/device-keys/{device_id}/seen",
+            post(routes::device_keys::post_seen),
+        )
+        .route(
+            "/federation/device-seen/{master}",
+            get(routes::device_keys::get_device_seen),
+        )
+        .route(
+            "/identity/pairing/history/{token}",
+            post(routes::pairing::post_history)
+                .get(routes::pairing::get_history)
+                .layer(DefaultBodyLimit::max(routes::pairing::HISTORY_BODY_LIMIT)),
         )
         .route("/identity/pairing/offer", post(routes::pairing::post_offer))
         .route("/identity/pairing/claim", post(routes::pairing::post_claim))
+        .route(
+            "/identity/pairing/refuse",
+            post(routes::pairing::post_refuse),
+        )
         .route(
             "/identity/pairing/complete",
             post(routes::pairing::post_complete),
@@ -1061,40 +1231,6 @@ pub fn create_router_full(
             "/tags/{tag_id}",
             patch(routes::posts::edit_tag).delete(routes::posts::delete_tag),
         )
-        // ---- Recovery contacts (Task #24) ----
-        .route(
-            "/recovery/contacts",
-            put(routes::recovery::put_contacts).get(routes::recovery::get_contacts),
-        )
-        .route(
-            "/recovery/contacts/{pubkey}",
-            delete(routes::recovery::delete_contact),
-        )
-        .route("/recovery/requests", get(routes::recovery::get_my_requests))
-        .route(
-            "/recovery/requests/to-attest",
-            get(routes::recovery::get_requests_to_attest),
-        )
-        .route(
-            "/recovery/rotation-request/{id}",
-            get(routes::recovery::get_rotation_request),
-        )
-        .route(
-            "/recovery/rotation-request/{id}/attest",
-            post(routes::recovery::post_attest),
-        )
-        .route(
-            "/admin/recovery/pending",
-            get(routes::recovery::admin_list_pending),
-        )
-        .route(
-            "/admin/recovery/{id}/approve",
-            post(routes::recovery::admin_approve),
-        )
-        .route(
-            "/admin/recovery/{id}/deny",
-            post(routes::recovery::admin_deny),
-        )
         // ---- DM block set (Task #25) ----
         .route(
             "/identity/dm-blocks",
@@ -1158,6 +1294,18 @@ pub fn create_router_full(
             "/alliances/{alliance_id}/uploads/{id}",
             get(routes::alliances::get_alliance_upload),
         )
+        .route(
+            "/alliances/{alliance_id}/stickers/{sha256}",
+            get(routes::alliances::get_alliance_sticker),
+        )
+        .route(
+            "/alliances/{alliance_id}/emojis",
+            get(routes::emojis::list_alliance_emojis),
+        )
+        .route(
+            "/alliances/{alliance_id}/emojis/{id}/image",
+            get(routes::alliances::get_alliance_emoji),
+        )
         // ---- Soundboard (soundboard.md §1) ----
         .route(
             "/soundboard",
@@ -1203,6 +1351,7 @@ pub fn create_router_full(
                 .delete(routes::stickers::remove_pack_sticker),
         )
         .route("/stickers/limits", get(routes::stickers::limits))
+        .route("/stickers/hold", post(routes::stickers::hold_sticker))
         .route("/stickers/{sha256}", get(routes::stickers::serve_sticker))
         .route(
             "/channels/{channel_id}/stickers",
@@ -1247,6 +1396,10 @@ pub fn create_router_full(
             "/preview/image/{id}",
             get(routes::preview::get_preview_image),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::allied::forward::layer,
+        ))
         .layer(build_cors_layer(cors_origins))
         .layer(TraceLayer::new_for_http())
         .layer(from_fn(attach_request_id))

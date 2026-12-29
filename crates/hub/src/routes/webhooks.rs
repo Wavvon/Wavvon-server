@@ -66,16 +66,6 @@ pub struct WebhookInfoResponse {
     pub created_at: i64,
 }
 
-/// Read `hub_url` from settings, mirroring create_webhook / dispatch.rs.
-async fn hub_base_url(db: &sqlx::PgPool) -> String {
-    sqlx::query_scalar::<_, String>("SELECT value FROM hub_settings WHERE key = 'hub_url'")
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "https://unknown-hub".to_string())
-}
-
 fn new_secret_token() -> String {
     let mut bytes = vec![0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
@@ -84,6 +74,9 @@ fn new_secret_token() -> String {
 
 #[derive(Deserialize)]
 pub struct WebhookPostRequest {
+    /// A UUID made by the caller: the same post sent again is stored once.
+    #[serde(default)]
+    pub id: Option<String>,
     pub content: String,
     #[serde(default)]
     pub username: Option<String>,
@@ -170,15 +163,7 @@ pub async fn create_webhook(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    // Build the public-facing webhook URL. We read hub_url from settings, or
-    // use the same placeholder as dispatch.rs.
-    let hub_base: String =
-        sqlx::query_scalar::<_, String>("SELECT value FROM hub_settings WHERE key = 'hub_url'")
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "https://unknown-hub".to_string());
+    let hub_base = state.public_url().await;
 
     let webhook_url = format!("{hub_base}/webhooks/{id}/{secret_token}");
 
@@ -224,7 +209,7 @@ pub async fn list_webhooks(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    let hub_base = hub_base_url(&state.db).await;
+    let hub_base = state.public_url().await;
     Ok(Json(
         rows.into_iter()
             .map(|r| WebhookInfoResponse {
@@ -266,7 +251,7 @@ pub async fn regenerate_webhook(
     let display_name =
         display_name.ok_or((StatusCode::NOT_FOUND, "Webhook not found".to_string()))?;
 
-    let hub_base = hub_base_url(&state.db).await;
+    let hub_base = state.public_url().await;
     let webhook_url = format!("{hub_base}/webhooks/{webhook_id}/{secret_token}");
 
     Ok(Json(CreateWebhookResponse {
@@ -309,6 +294,18 @@ pub async fn post_webhook_message(
     State(state): State<Arc<AppState>>,
     Path((webhook_id, token)): Path<(String, String)>,
     Json(req): Json<WebhookPostRequest>,
+) -> Result<Json<WebhookPostResponse>, (StatusCode, String)> {
+    let id = crate::idempotent::id_or_new(req.id.as_deref())?;
+    let store = store_webhook_message(state.clone(), webhook_id, token, req, id.clone());
+    crate::idempotent::once(&state.sends, &id, store).await
+}
+
+async fn store_webhook_message(
+    state: Arc<AppState>,
+    webhook_id: String,
+    token: String,
+    req: WebhookPostRequest,
+    msg_id: String,
 ) -> Result<Json<WebhookPostResponse>, (StatusCode, String)> {
     // Look up webhook.
     #[derive(sqlx::FromRow)]
@@ -365,12 +362,20 @@ pub async fn post_webhook_message(
         ));
     }
 
+    let stored = sqlx::query_as("SELECT sender, channel_id FROM messages WHERE id = $1")
+        .bind(&msg_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if crate::idempotent::is_repeat(stored, &webhook_id, &webhook.channel_id)? {
+        return Ok(Json(WebhookPostResponse { id: msg_id }));
+    }
+
     let content = req.content.trim();
     if content.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "content is required".to_string()));
     }
 
-    let msg_id = Uuid::new_v4().to_string();
     let now = crate::auth::handlers::unix_timestamp_ms();
 
     // The sender identity is the webhook id (which has a users row). A
@@ -436,6 +441,7 @@ pub async fn post_webhook_message(
         components: None,
         masquerade,
         sticker: None,
+        poll_id: None,
     };
 
     {

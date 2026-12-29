@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::auth::channel_caller::ChannelCaller;
 use crate::auth::middleware::AuthUser;
 use crate::permissions::{self, STICKERS_EXTERNAL, STICKERS_PACKS_MANAGE};
 use crate::routes::hub::{read_setting, upsert_setting};
@@ -584,7 +585,7 @@ pub async fn federation_sticker(
 
 // ── POST /channels/{id}/stickers: make this hub hold a sticker ──────────
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct EnsureRequest {
     pub sha256: String,
     pub origin_hub_url: String,
@@ -611,11 +612,38 @@ fn normalize_origin(raw: &str) -> Result<String, ApiErr> {
 
 pub async fn ensure_sticker(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(channel_id): Path<String>,
     Json(req): Json<EnsureRequest>,
 ) -> Result<(StatusCode, Json<StickerRef>), ApiErr> {
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
+    ensure_sticker_with(&state, &user.public_key, &perms, req).await
+}
+
+/// POST /stickers/hold -- has this hub hold another hub's sticker for a
+/// member who saved it to their collection. A client reads a saved sticker's
+/// image from the active hub unless its user joined the origin, so it never
+/// contacts a hub its user did not choose; without a copy here that image is
+/// missing (Wavvon-clients#1092). The same fetch and rules as a channel send,
+/// on the member's hub-wide permissions. Nothing pins the copy, so it ages out
+/// like any orphan, and the client asks again when the image is missing.
+pub async fn hold_sticker(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Json(req): Json<EnsureRequest>,
+) -> Result<(StatusCode, Json<StickerRef>), ApiErr> {
+    let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
+    ensure_sticker_with(&state, &user.public_key, &perms, req).await
+}
+
+/// [`ensure_sticker`] for a caller whose effective permissions in the channel
+/// are `perms`: a member's own, or a visitor's through an alliance share.
+pub async fn ensure_sticker_with(
+    state: &Arc<AppState>,
+    caller: &str,
+    perms: &permissions::UserPermissions,
+    req: EnsureRequest,
+) -> Result<(StatusCode, Json<StickerRef>), ApiErr> {
     perms.require(permissions::MESSAGES_SEND)?;
     if !valid_sha256(&req.sha256) {
         return Err(err(StatusCode::BAD_REQUEST, "invalid sha256"));
@@ -654,7 +682,7 @@ pub async fn ensure_sticker(
     }
 
     let origin = normalize_origin(&req.origin_hub_url)?;
-    crate::routes::preview::check_fetch_rate(&state, &user.public_key)?;
+    crate::routes::preview::check_fetch_rate(state, caller)?;
     let max = read_settings(db).await.stickers_max_file_bytes as usize;
     let unavailable = |m: &str| err(StatusCode::BAD_GATEWAY, m);
 
@@ -670,14 +698,14 @@ pub async fn ensure_sticker(
         return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "origin_file_too_large"));
     }
 
-    let origin_name = fetch_hub_name(&state, &origin).await;
+    let origin_name = fetch_hub_name(state, &origin).await;
     let name = req.name.as_deref().unwrap_or("sticker");
     let (row, created) = ingest(
-        &state,
+        state,
         bytes,
         Target {
             name,
-            uploader: &user.public_key,
+            uploader: caller,
             pack_id: None,
             origin: Some(Origin {
                 url: origin,

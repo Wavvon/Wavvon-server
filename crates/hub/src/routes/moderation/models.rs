@@ -46,6 +46,20 @@ pub(super) struct VoiceMuteRow {
 // Shared helper
 // ---------------------------------------------------------------------------
 
+/// Checks the caller's own permission before anything is looked up about the
+/// target, so a member who may not moderate learns nothing about which keys
+/// the hub knows.
+pub(super) async fn require_moderator(
+    state: &AppState,
+    actor_key: &str,
+    permission: &str,
+) -> Result<(), (StatusCode, String)> {
+    permissions::user_permissions(&state.db, actor_key)
+        .await?
+        .require(permission)?;
+    Ok(())
+}
+
 pub(super) async fn require_can_moderate(
     state: &AppState,
     actor_key: &str,
@@ -76,15 +90,12 @@ pub(super) async fn acting_visitor(
     if user.scope != "alliance_voice" {
         return Ok(None);
     }
-    let ctx = crate::routes::alliances::visitor_context(&state.db, &user.public_key)
+    let ctx = crate::routes::alliances::visitor_context(&state.db, &user.public_key, channel_id)
         .await
-        .ok_or((StatusCode::FORBIDDEN, "no live visit".to_string()))?;
-    if ctx.channel_id != channel_id {
-        return Err((
+        .ok_or((
             StatusCode::FORBIDDEN,
             "This visit is scoped to one channel.".to_string(),
-        ));
-    }
+        ))?;
     Ok(Some(ctx))
 }
 

@@ -24,9 +24,6 @@ pub struct AllianceDetailResponse {
     pub created_by: String,
     pub created_at: i64,
     pub members: Vec<AllianceMemberInfo>,
-    /// Whether this hub lists its opted-in members to the alliance's partners.
-    #[serde(default)]
-    pub people_visible: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -48,7 +45,30 @@ pub struct ShareChannelRequest {
     pub include_descendants: bool,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+/// How a channel looks, wherever it is listed.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, sqlx::FromRow)]
+#[serde(default)]
+pub struct ChannelLook {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_icon_svg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub banner_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub banner_file_id: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub forum_require_tag: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub nsfw: bool,
+    pub slowmode_secs: i32,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SharedChannelResponse {
     pub channel_id: String,
     pub channel_name: String,
@@ -66,6 +86,25 @@ pub struct SharedChannelResponse {
     /// Whether this entry is a container (category) rather than a leaf.
     #[serde(default)]
     pub is_category: bool,
+    #[serde(flatten)]
+    pub look: ChannelLook,
+    /// The owning hub did not answer: this entry is the last list it gave,
+    /// so the channel stays visible but cannot be used (Wavvon-server#729).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreachable: bool,
+    /// Whether the caller may enter it: read it, or join it for a voice room.
+    #[serde(default = "yes")]
+    pub accessible: bool,
+    /// The owning hub has banned the caller, which is why it is not accessible.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub banned: bool,
+    /// Whether the caller shows it in their channel list.
+    #[serde(default = "yes")]
+    pub shown: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_channel_type() -> String {
@@ -190,7 +229,7 @@ pub struct PendingAllianceInviteRow {
 #[derive(Serialize, Deserialize, Debug, sqlx::FromRow)]
 pub struct AlliancePerson {
     pub public_key: String,
-    pub master_pubkey: String,
+    pub identity_id: String,
     pub display_name: Option<String>,
     pub avatar: Option<String>,
 }

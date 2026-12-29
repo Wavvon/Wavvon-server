@@ -51,17 +51,11 @@ pub const CAPABILITIES: &[&str] = &[
     // filed no application: the reason is read at `GET /application/status`.
     // Older hubs answer 404, so a client offers the button only here.
     "admission.rejectany",
-    // In a forum an alliance shares, a member of an allied hub can take a
-    // post reaction back and add or remove one on a reply, not only add one
-    // to a post. Gated so a client does not offer controls an older hub
-    // answers 404/405 to.
-    "alliance.forumreactions",
-    // `GET /alliances/{id}/people` lists the members of one allied hub who
-    // opted in (`PATCH /me` `findable_by_allies`) under an alliance whose
-    // manager allowed it (`PUT /alliances/{id}/people-visibility`). Gated so a
-    // client does not offer a People tab, or the member switch, on a hub that
-    // would answer 404, which reads as "nobody is there".
-    "alliance.people",
+    // An ally's channel is used through the ordinary routes of the member's own
+    // hub, live over the link between the two (alliance-channels.md); members
+    // are at `GET /channels/{id}/members`. Replaces the per-feature
+    // `/alliances/{id}/channels/{ch}/...` routes and their capabilities.
+    "alliance.channels",
     // Alliance management is delegable: `alliances.manage` carries the
     // hub-scoped acts, and `alliance_managers` — a per-alliance grant list over
     // local roles — carries the ones that belong to one relationship (inviting
@@ -145,6 +139,14 @@ pub const CAPABILITIES: &[&str] = &[
     // pack managers. Gated so a client offers the edit only where re-creating,
     // which would change the id, is not the hub's only answer.
     "content.edit",
+    // Every linked device reads and writes every DM (multi-device-dms.md):
+    // device DM keys under `/identity/{pubkey}/device-keys`, the v3 envelope
+    // (one body, one wrap of its key per device) on send and on federation,
+    // 409 `devices_changed` with the current lists, the sender's own home
+    // hubs mirrored, `dm_devices_changed` over the socket and the history
+    // bundle route at pairing. A client sends v3 only where this is advertised
+    // and the peer has at least one device record; v1 and v2 are gone.
+    "dms.devices",
     // A plaintext DM may carry `plaintext_signer_cert`, so a paired device can
     // sign it with its subkey. Gated because an older hub verifies the
     // signature against the canonical key alone and refuses the send.
@@ -156,11 +158,20 @@ pub const CAPABILITIES: &[&str] = &[
     // Adding and deleting custom emoji takes `emojis.manage`, no longer
     // `hub.appearance`; a role editor offers the permission only with this.
     "emojis.manage",
+    // A refusal carries its fixed code in `x-wavvon-error-code` and the
+    // values of its template in `x-wavvon-error-args` (refusal-codes.json),
+    // so a client translates it.
+    "errors.codes",
     // Hub events `member.joined` / `member.left` mean joining and leaving the
     // hub itself; the voice-channel pair is `voice.joined` / `voice.left`. On
     // an older hub `member.joined` still means a voice join, so an app must
     // not treat it as a greeting trigger without this string.
     "events.member.joined",
+    // Friend requests, accepts and removals travel to both people's home
+    // hubs (Wavvon-server#733). An older hub records a request carrying a
+    // `hub_url` as accepted on the sender's side alone, so a client sends
+    // one only with this.
+    "friends.federated",
     // `/info` carries `created_at` (unix seconds): when the hub was created,
     // for the hub card. Omitted when unknown, so a client shows the date only
     // where the field can be present.
@@ -221,6 +232,14 @@ pub const CAPABILITIES: &[&str] = &[
     // `note`, and no longer `lang`: the field set changed, and the input
     // refuses unknown fields, so a client sends the new ones only here.
     "hub.widgets.layout",
+    // The identity is a stable id under a control chain held by one master
+    // device (identity-control.md): `GET`/`POST /identity/{id}/control`,
+    // controller candidates, and `control_chain` on `/auth/verify`.
+    "identity.control",
+    // `GET /invite-clients` (public) lists the clients an invite offers, and
+    // `/admin/invite-clients` lets `hub.settings` list, add, edit, reorder and
+    // remove them. A client shows the editor only where this is present.
+    "invite.clients",
     // `POST /invites` accepts `bound_pubkey`: the invite admits that identity
     // and nobody else, and redeeming it also satisfies the admission
     // challenge. A client that cannot see this string must not offer the
@@ -303,11 +322,6 @@ pub const CAPABILITIES: &[&str] = &[
     // Each `GET /permissions` entry carries `category`, the section a roles
     // screen shows it under. Without it a client shows one flat section.
     "permissions.categories",
-    // `GET /recovery/requests/to-attest` lists the open rotation requests
-    // that name the caller as a recovery contact, and a
-    // `recovery_attestation_requested` WebSocket event says when one opens.
-    // A client that does not see this string has only the request id the
-    // person recovering sends by other means, so it must keep that field.
     // Web Push for a closed web client (push.rs): `GET /push/vapid-key`,
     // `PUT`/`DELETE /push/subscriptions` with the client's notify modes. A
     // mention, a reply or a DM to a member with no socket open is pushed with
@@ -318,7 +332,34 @@ pub const CAPABILITIES: &[&str] = &[
     // mode counts as unset. An older hub ignores them and keeps a timed mute
     // silent until the client next re-sends its modes.
     "push.web.muteuntil",
-    "recovery.attest.requests",
+    // The hub's admin can be a recovery guardian: the permission
+    // `identity.recovery.approve` decides at `/admin/identity-recovery`, and
+    // the hub signs an attestation for the approval.
+    "recovery.admin.guardian",
+    // The admins' own text on how they decide as a guardian: `recovery_admin_text`
+    // in `PATCH /hub` and `GET /hub/settings`, `admin_guardian_text` in
+    // `GET /identity/{id}/recovery/guardians`.
+    "recovery.admin.guardiantext",
+    // A recovery policy counts only when the head of the control chain carries
+    // it: `PUT /identity/{id}/recovery-policy` refuses any other. For 30 days
+    // after a change, `GET /identity/{id}/recovery/earlier` names the policies a
+    // recovery may still start from, with every guardian proven.
+    "recovery.anchored",
+    // Recovery by guardians (identity-recovery-guardians.md): the signed
+    // policy at `/identity/{id}/recovery-policy`, recovery requests opened at
+    // any home hub and forwarded between them, factor proofs, the master's
+    // cancel (refused once every guardian is proven), the vouch the running
+    // hub signs when the wait ends, and the phrase lookup.
+    "recovery.guardians",
+    // A passkey guardian is registered at this hub on the page it serves at
+    // `/recovery/passkey`, and proved there for a request.
+    "recovery.passkey",
+    // `POST /recovery/passkey/lookups` and the page's `?lookup=` mode: the
+    // recover screen finds an identity by a discoverable passkey.
+    "recovery.passkey.lookup",
+    // An authenticator-app guardian: enrolled here, the secret copied to every
+    // home hub, checked at the hub running the recovery.
+    "recovery.totp",
     // `PUT /roles/order` reorders every role below the caller in one call.
     // Without it a client renumbers roles with one PATCH each, which can
     // half-apply, so it offers drag reordering only where this is present.
@@ -326,6 +367,10 @@ pub const CAPABILITIES: &[&str] = &[
     // `PUT /roles/order` takes `builtin-everyone` too, so a role can rank
     // below it.
     "roles.order.everyone",
+    // A role carries `talk_power` (0 to 1,000,000), read on every role and
+    // set on `POST /roles` and `PATCH /roles/{id}`. Without it a hub can have
+    // a channel `min_talk_power` that no role can meet.
+    "roles.talkpower",
     // `screen_share_start` takes `audience: "room"`: the stream is listed,
     // announced and relayed only to the sharer's voice room.
     "screenshare.audience",
@@ -335,7 +380,7 @@ pub const CAPABILITIES: &[&str] = &[
     // no caps to show and ignores the declared values.
     "screenshare.limits",
     // `GET /hub/settings` carries `lobby_enabled` and `challenge_difficulty`,
-    // and each `GET /admin/recovery/pending` entry its `threshold`. Gated so a
+    // Gated so a
     // settings page shows the stored value only where the hub serves it; on an
     // older hub an absent field would read as the default, not as unknown.
     "settings.readback",
@@ -349,6 +394,10 @@ pub const CAPABILITIES: &[&str] = &[
     // `sticker_id` on a message (stickers.md). Gated so a client offers the
     // picker only where `POST /channels/{id}/stickers` exists.
     "stickers",
+    // `POST /stickers/hold` has this hub hold another hub's sticker for a
+    // member's saved collection, so its image reads from here
+    // (Wavvon-clients#1092).
+    "stickers.hold",
     // Screen-share streams over WebRTC through the hub (screen-share-sfu.md):
     // after `screen_share_start`, the sharer sends `stream_publish_offer` and
     // a viewer `stream_view_offer`, answered with SDP. A client carries
@@ -364,6 +413,14 @@ pub const CAPABILITIES: &[&str] = &[
     // Gated because a client that cannot see this string must not offer a
     // voice affordance on an alliance channel it would then fail to join.
     "voice.alliance",
+    // `video_request` asks someone with the camera on for their video, so a
+    // camera is opened by whoever wants to watch it, their own on or not.
+    "voice.camera.request",
+    // Voice keys are wrapped to device DM keys (multi-device-dms-plan.md
+    // section 3): `voice_join` carries a `device_record`, the roster hands it
+    // to the room's peers, and the key messages carry device ids. The
+    // `dh-key` routes are gone. A client uses device-keyed voice only here.
+    "voice.devicekeys",
     // `voice_hands` (who has a hand up, to everyone in the room) and
     // `voice_talk_granted` over the WebSocket. Without them a moderator only
     // learns of a raised hand by polling, and the member granted the floor

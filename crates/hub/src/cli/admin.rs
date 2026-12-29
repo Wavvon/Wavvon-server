@@ -3,9 +3,43 @@ use sqlx::postgres::PgPoolOptions;
 
 use super::db::{backup, backup_out_path, cli_database_url, restore, restore_args};
 
+const USAGE: &str = "Usage: wavvon-hub admin [stats|users|channels|tokens|backup|restore]";
+const USERS_USAGE: &str = "Usage: wavvon-hub admin users [list|ban|unban|set-owner] [pubkey]";
+const CHANNELS_USAGE: &str = "Usage: wavvon-hub admin channels [list]";
+
+fn asks_help(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-h" || a == "--help")
+}
+
+/// The usage line to print when `args` asks for help or names no command.
+fn usage(args: &[String]) -> Option<&'static str> {
+    let help = asks_help(args);
+    let action = args.get(1).map(String::as_str).unwrap_or_default();
+    match args.first().map(String::as_str).unwrap_or_default() {
+        "stats" | "tokens" | "backup" | "restore" => help.then_some(USAGE),
+        "users" => {
+            let known = matches!(action, "list" | "ban" | "unban" | "set-owner");
+            (help || !known).then_some(USERS_USAGE)
+        }
+        "channels" => (help || action != "list").then_some(CHANNELS_USAGE),
+        _ => Some(USAGE),
+    }
+}
+
 /// `wavvon-hub admin <stats|users|channels|tokens|backup|restore>`.
 pub async fn run() -> Result<()> {
-    let admin_cmd = std::env::args().nth(2).unwrap_or_default();
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    // Before the database: opening it can start the bundled PostgreSQL in the
+    // current directory (#754).
+    if let Some(usage) = usage(&args) {
+        if args.is_empty() || asks_help(&args) {
+            println!("{usage}");
+            return Ok(());
+        }
+        eprintln!("{usage}");
+        std::process::exit(2);
+    }
+    let admin_cmd = args.first().cloned().unwrap_or_default();
     let (db_url, _started) = cli_database_url().await;
     let db = PgPoolOptions::new()
         .max_connections(1)
@@ -15,7 +49,7 @@ pub async fn run() -> Result<()> {
 
     match admin_cmd.as_str() {
         "stats" => {
-            let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_member")
                 .fetch_one(&db)
                 .await
                 .unwrap_or(0);
@@ -48,7 +82,7 @@ pub async fn run() -> Result<()> {
             match action.as_str() {
                 "list" => {
                     let rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
-                            "SELECT public_key, display_name, first_seen_at FROM users ORDER BY first_seen_at DESC LIMIT 50",
+                            "SELECT public_key, display_name, first_seen_at FROM users WHERE is_member ORDER BY first_seen_at DESC LIMIT 50",
                         )
                         .fetch_all(&db)
                         .await
@@ -84,7 +118,7 @@ pub async fn run() -> Result<()> {
                     // The same cleanup as a ban from the hub, minus what only
                     // a running hub holds (open sockets, group DM seats).
                     let master: Option<String> =
-                        sqlx::query_scalar("SELECT master_pubkey FROM users WHERE public_key = $1")
+                        sqlx::query_scalar("SELECT identity_id FROM users WHERE public_key = $1")
                             .bind(&pubkey)
                             .fetch_optional(&db)
                             .await?
@@ -114,47 +148,17 @@ pub async fn run() -> Result<()> {
                     let pubkey = std::env::args()
                         .nth(4)
                         .context("Usage: admin users set-owner <pubkey>")?;
-                    let pubkey = pubkey.to_lowercase();
-                    if pubkey.len() != 64 || !pubkey.chars().all(|c| c.is_ascii_hexdigit()) {
-                        anyhow::bail!("Invalid pubkey: expected 64 hex characters");
-                    }
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs() as i64;
-                    // Revoke any existing owner first
-                    let prev: Option<String> = sqlx::query_scalar(
-                            "SELECT user_public_key FROM user_roles WHERE role_id = 'builtin-owner' LIMIT 1",
-                        )
-                        .fetch_optional(&db)
-                        .await
-                        .unwrap_or(None);
-                    sqlx::query("DELETE FROM user_roles WHERE role_id = 'builtin-owner'")
-                        .execute(&db)
-                        .await?;
-                    if let Some(p) = prev {
+                    let configured = wavvon_hub::settings::load()
+                        .ok()
+                        .and_then(|s| s.owner_pubkey);
+                    let previous =
+                        wavvon_hub::owner::set_by_hand(&db, &pubkey, configured.as_deref()).await?;
+                    if let Some(p) = previous {
                         println!("Revoked owner from {}…", &p[..16.min(p.len())]);
                     }
-                    // Ensure a minimal user record exists
-                    sqlx::query(
-                            "INSERT INTO users (public_key, first_seen_at, is_member) VALUES ($1, $2, TRUE)
-                         ON CONFLICT (public_key) DO UPDATE SET is_member = TRUE",
-                        )
-                        .bind(&pubkey)
-                        .bind(now)
-                        .execute(&db)
-                        .await?;
-                    sqlx::query(
-                            "INSERT INTO user_roles (user_public_key, role_id, assigned_at) VALUES ($1, 'builtin-owner', $2)
-                             ON CONFLICT (user_public_key, role_id) DO UPDATE SET assigned_at = excluded.assigned_at",
-                        )
-                        .bind(&pubkey)
-                        .bind(now)
-                        .execute(&db)
-                        .await?;
-                    println!("Owner set to {pubkey}");
+                    println!("Owner set to {}", pubkey.to_lowercase());
                 }
-                _ => println!("Usage: wavvon-hub admin users [list|ban|unban|set-owner] [pubkey]"),
+                _ => println!("{USERS_USAGE}"),
             }
         }
         "channels" => {
@@ -178,7 +182,7 @@ pub async fn run() -> Result<()> {
                         .unwrap()
                     );
                 }
-                _ => println!("Usage: wavvon-hub admin channels [list]"),
+                _ => println!("{CHANNELS_USAGE}"),
             }
         }
         "tokens" => {
@@ -211,8 +215,41 @@ pub async fn run() -> Result<()> {
             println!("Restore complete. Restart the hub.");
         }
         _ => {
-            println!("Usage: wavvon-hub admin [stats|users|channels|tokens|backup|restore]");
+            println!("{USAGE}");
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn of(args: &[&str]) -> Option<&'static str> {
+        usage(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn help_and_unknown_commands_never_reach_the_database() {
+        assert_eq!(of(&[]), Some(USAGE));
+        assert_eq!(of(&["--help"]), Some(USAGE));
+        assert_eq!(of(&["foo"]), Some(USAGE));
+        assert_eq!(of(&["backup", "--help"]), Some(USAGE));
+        assert_eq!(of(&["users"]), Some(USERS_USAGE));
+        assert_eq!(of(&["users", "ban", "-h"]), Some(USERS_USAGE));
+        assert_eq!(of(&["channels", "nope"]), Some(CHANNELS_USAGE));
+    }
+
+    #[test]
+    fn real_commands_run() {
+        for args in [
+            &["stats"][..],
+            &["users", "list"],
+            &["users", "set-owner", "ab"],
+            &["channels", "list"],
+            &["backup", "out.tar.gz"],
+        ] {
+            assert_eq!(of(args), None, "{args:?}");
+        }
+    }
 }

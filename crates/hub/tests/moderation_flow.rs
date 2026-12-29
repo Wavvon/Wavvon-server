@@ -370,7 +370,9 @@ async fn ws_voice_join_inner(
     assert_eq!(hello["type"], "hello", "first frame should be hello");
 
     tx.send(WsMessage::Text(
-        json!({ "type": "voice_join", "channel_id": channel_id, "udp_port": 12345 }).to_string(),
+        json!({ "type": "voice_join", "channel_id": channel_id, "udp_port": 12345 })
+            .to_string()
+            .into(),
     ))
     .await
     .unwrap();
@@ -1519,4 +1521,93 @@ async fn voice_pins_are_the_rooms_and_last_one_session() {
             .status();
         assert_eq!(status, 404, "{path} answered for a hidden room");
     }
+}
+
+#[tokio::test]
+async fn ban_and_mute_check_the_caller_before_looking_up_the_target() {
+    let server = common::setup().await;
+    let _owner_token = common::authenticate(&server, &Identity::generate()).await;
+    let member = Identity::generate();
+    let member_token = common::authenticate(&server, &member).await;
+    let unknown = Identity::generate().public_key_hex();
+
+    for path in ["/moderation/bans", "/moderation/mutes"] {
+        let resp = server
+            .post(path)
+            .authorization_bearer(&member_token)
+            .json(&json!({ "target_public_key": unknown }))
+            .await;
+        resp.assert_status(axum::http::StatusCode::FORBIDDEN);
+    }
+}
+
+#[tokio::test]
+async fn ban_and_mute_accept_uppercase_keys_and_store_lowercase() {
+    let server = common::setup().await;
+    let owner_token = common::authenticate(&server, &Identity::generate()).await;
+    let victim = Identity::generate();
+    let _victim_token = common::authenticate(&server, &victim).await;
+    let upper = victim.public_key_hex().to_ascii_uppercase();
+
+    let resp = server
+        .post("/moderation/mutes")
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "target_public_key": upper }))
+        .await;
+    resp.assert_status(axum::http::StatusCode::CREATED);
+    let body: serde_json::Value = resp.json();
+    assert_eq!(body["target_public_key"], victim.public_key_hex());
+
+    let resp = server
+        .post("/moderation/bans")
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "target_public_key": upper }))
+        .await;
+    resp.assert_status(axum::http::StatusCode::CREATED);
+    let bans: Vec<BanResponse> = server
+        .get("/moderation/bans")
+        .authorization_bearer(&owner_token)
+        .await
+        .json();
+    assert_eq!(bans.len(), 1);
+    assert_eq!(bans[0].target_public_key, victim.public_key_hex());
+}
+
+#[tokio::test]
+async fn timeout_and_kick_accept_uppercase_keys_like_ban_and_mute() {
+    let server = common::setup().await;
+    let owner_token = common::authenticate(&server, &Identity::generate()).await;
+    let victim = Identity::generate();
+    let _victim_token = common::authenticate(&server, &victim).await;
+    let upper = victim.public_key_hex().to_ascii_uppercase();
+
+    let resp = server
+        .post("/moderation/timeout")
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "target_public_key": upper, "duration_seconds": 600 }))
+        .await;
+    resp.assert_status(axum::http::StatusCode::CREATED);
+    let body: serde_json::Value = resp.json();
+    assert_eq!(body["target_public_key"], victim.public_key_hex());
+
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mutes WHERE target_public_key = $1")
+        .bind(victim.public_key_hex())
+        .fetch_one(&server.state().db)
+        .await
+        .unwrap();
+    assert_eq!(stored, 1, "the timeout is stored under the lowercase key");
+
+    server
+        .post("/moderation/kick")
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "target_public_key": upper }))
+        .await
+        .assert_status_success();
+    let still_member: bool =
+        sqlx::query_scalar("SELECT is_member FROM users WHERE public_key = $1")
+            .bind(victim.public_key_hex())
+            .fetch_one(&server.state().db)
+            .await
+            .unwrap();
+    assert!(!still_member, "an uppercase key kicks the same member");
 }

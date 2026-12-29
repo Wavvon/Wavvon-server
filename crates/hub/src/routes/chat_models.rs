@@ -105,8 +105,9 @@ fn shown_by_default() -> bool {
 pub struct UpdateChannelRequest {
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
+    /// Tri-state: absent = keep, `null` or an empty string = clear.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub description: Option<Option<String>>,
     /// Tri-state: absent = don't touch, `Some(Some(id))` = set parent,
     /// `Some(None)` = move to top level.
     #[serde(default, deserialize_with = "deserialize_some")]
@@ -177,6 +178,10 @@ pub struct Attachment {
 
 #[derive(Serialize, Deserialize)]
 pub struct SendMessageRequest {
+    /// The id the client made for this one, a UUID the hub adopts: the same
+    /// request sent again answers with what is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub content: String,
     /// Ids from `POST /channels/{id}/upload`, shown in this order.
     #[serde(default)]
@@ -312,6 +317,10 @@ pub struct MessageResponse {
     /// The sticker sent with this message, persisted as `messages.sticker_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticker: Option<crate::routes::stickers::StickerRef>,
+    /// The poll this message is the card of. Two polls can share a question
+    /// and a second, so the card has to name its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -416,6 +425,15 @@ pub enum ChatEvent {
     /// Returns "" from channel_id() so the subscription filter never matches; the WS
     /// dispatch loop handles it as a special broadcast-to-all case.
     ChannelsUpdated,
+    /// Something in an ally's channel, already in the form clients receive.
+    /// `actor` is who caused it, where they must not hear it back.
+    Allied {
+        channel_id: String,
+        actor: Option<String>,
+        kind: AlliedKind,
+    },
+    /// Who can read a shared channel changed, or how they look.
+    ChannelMembers { channel_id: String },
     /// Hub-wide notification that hub branding/settings changed (PATCH /hub).
     /// Payload-free — clients just refetch /info. Same broadcast-to-all handling
     /// as `ChannelsUpdated`.
@@ -464,6 +482,8 @@ impl ChatEvent {
             | ChatEvent::MessageUnpinned { channel_id }
             | ChatEvent::WhisperSignal { channel_id, .. }
             | ChatEvent::AppModal { channel_id }
+            | ChatEvent::Allied { channel_id, .. }
+            | ChatEvent::ChannelMembers { channel_id }
             | ChatEvent::Soundboard { channel_id } => channel_id,
             // ChannelsUpdated, HubUpdated, MemberOnline, MemberOffline,
             // WebhookDisabled are hub-wide; "" is never in any subscription
@@ -513,7 +533,20 @@ pub enum WsClientMessage {
     #[serde(rename = "unsubscribe")]
     Unsubscribe { channel_id: String },
     #[serde(rename = "voice_join")]
-    VoiceJoin { channel_id: String },
+    VoiceJoin {
+        channel_id: String,
+        /// The joining device's DM/voice key record (multi-device-dms-plan.md
+        /// section 3). The hub checks its chain and that it belongs to this
+        /// session, then hands it to the room's peers with the roster, so no
+        /// peer needs a device-list lookup. Without one the join is keyless:
+        /// peers wrap nothing for it.
+        #[serde(default)]
+        device_record: Option<wavvon_identity::DeviceKeyRecord>,
+        /// The control chain the record verifies under, for a joiner this hub
+        /// holds no chain for (an alliance visitor). Relayed to peers.
+        #[serde(default)]
+        device_chain: Option<Vec<wavvon_identity::ControlRecord>>,
+    },
     #[serde(rename = "voice_watch")]
     VoiceWatch { channel_id: String },
     #[serde(rename = "voice_unwatch")]
@@ -608,6 +641,15 @@ pub enum WsClientMessage {
 
     #[serde(rename = "video_disable")]
     VideoDisable { channel_id: String },
+
+    /// Asks someone with the camera on for their video, or says it is no
+    /// longer watched. They answer with a `video_offer`.
+    #[serde(rename = "video_request")]
+    VideoRequest {
+        channel_id: String,
+        to_pubkey: String,
+        watch: bool,
+    },
 
     #[serde(rename = "video_offer")]
     VideoOffer {
@@ -826,6 +868,7 @@ pub enum WsServerMessage {
         public_key: String,
         muted: bool,
         deafened: bool,
+        camera: bool,
     },
     /// Echo of a client `ping`. Carries the nonce back untouched — the hub
     /// still does no timing of its own.
@@ -889,10 +932,16 @@ pub enum WsServerMessage {
     #[serde(rename = "dm")]
     DirectMessage {
         conversation_id: String,
+        message_id: String,
         sender: String,
         sender_name: Option<String>,
         content: String,
         timestamp: i64,
+    },
+    #[serde(rename = "dm_delivery_failed")]
+    DmDeliveryFailed {
+        conversation_id: String,
+        message_id: String,
     },
     #[serde(rename = "dm_typing")]
     DmTyping {
@@ -907,6 +956,8 @@ pub enum WsServerMessage {
         added: Vec<String>,
         removed: Vec<String>,
     },
+    #[serde(rename = "dm_devices_changed")]
+    DmDevicesChanged { master: String },
     #[serde(rename = "screen_share_started")]
     ScreenShareStarted {
         channel_id: String,
@@ -938,6 +989,15 @@ pub enum WsServerMessage {
     VideoParticipants {
         channel_id: String,
         pubkeys: Vec<String>,
+    },
+
+    /// `from_pubkey` opened (or closed) the target's camera.
+    #[serde(rename = "video_request_in")]
+    VideoRequestIn {
+        channel_id: String,
+        from_pubkey: String,
+        to_pubkey: String,
+        watch: bool,
     },
 
     /// SDP offer forwarded to the target peer (from_pubkey = offerer).
@@ -1025,6 +1085,8 @@ pub enum WsServerMessage {
     },
 
     /// Live vote-tally update broadcast after every vote upsert.
+    #[serde(rename = "poll_deleted")]
+    PollDeleted { channel_id: String, poll_id: String },
     #[serde(rename = "poll_vote_updated")]
     PollVoteUpdated {
         channel_id: String,
@@ -1070,10 +1132,56 @@ pub enum WsServerMessage {
     #[serde(rename = "roles_updated")]
     RolesUpdated,
 
-    /// To a recovery contact: a rotation request naming them as a contact
-    /// just opened. Clients refetch `GET /recovery/requests/to-attest`.
-    #[serde(rename = "recovery_attestation_requested")]
-    RecoveryAttestationRequested { request_id: String },
+    /// The identity's control chain moved (a transfer, a recovery or a new
+    /// controller). Sent to every open session of the identity.
+    #[serde(rename = "identity_control_changed")]
+    IdentityControlChanged { identity_id: String, sequence: u64 },
+
+    /// A member was named as a recovery guardian and a request needs their
+    /// approval (identity-recovery-flow.md §3). Sent to every open session of
+    /// the friend; a hint only, the app fetches the request from the running
+    /// hub before it shows anything.
+    #[serde(rename = "recovery_approval_requested")]
+    RecoveryApprovalRequested {
+        friend_id: String,
+        identity_id: String,
+        request_id: String,
+        request_hash: String,
+        factor_id: String,
+        salt: String,
+        running_hub_url: String,
+        device_label: String,
+        opened_at: u64,
+    },
+
+    /// A recovery request names this hub's admin as a guardian and waits for
+    /// a decision (identity-recovery-guardians.md, "Admin"). Sent to every
+    /// open session of each member holding `identity.recovery.approve`; a
+    /// hint only, the decision is made at `/admin/identity-recovery`.
+    #[serde(rename = "recovery_admin_decision_needed")]
+    RecoveryAdminDecisionNeeded {
+        identity_id: String,
+        request_id: String,
+        request_hash: String,
+        factor_id: String,
+        device_label: String,
+        opened_at: u64,
+    },
+
+    /// A recovery request exists for this identity (identity-recovery-flow.md
+    /// §1, step 3). Sent to every open session of the identity at every home
+    /// hub that holds the request; the master shows Cancel, a slave shows the
+    /// request and who can cancel it.
+    #[serde(rename = "identity_recovery_requested")]
+    IdentityRecoveryRequested {
+        identity_id: String,
+        request_id: String,
+        request_hash: String,
+        running_hub: String,
+        device_label: String,
+        opened_at: u64,
+        wait_ends_at: Option<u64>,
+    },
 
     /// Soundboard clip-played attribution (soundboard.md §1). Purely
     /// informational -- the server does not verify the clip was actually
@@ -1089,6 +1197,13 @@ pub enum WsServerMessage {
         public_key: String,
     },
 
+    /// `GET /channels/{id}/members` has a different answer now.
+    #[serde(rename = "channel_members_changed")]
+    ChannelMembersChanged { channel_id: String },
+    /// Events of this channel were missed: read it again.
+    #[serde(rename = "channel_resync")]
+    ChannelResync { channel_id: String },
+
     /// Sent when the hub dropped messages destined for this connection because
     /// it was consuming the broadcast channel too slowly. The client should
     /// re-fetch recent messages for any subscribed channels it cares about.
@@ -1102,7 +1217,12 @@ pub enum WsServerMessage {
     MemberOnline { public_key: String },
     /// A user just went offline (their last WS session disconnected).
     #[serde(rename = "member_offline")]
-    MemberOffline { public_key: String },
+    MemberOffline {
+        public_key: String,
+        /// They are no longer a member: they left, or were kicked or banned.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        left: bool,
+    },
     /// A user changed their display name and/or avatar. Carries the fresh
     /// values so clients update in place without re-fetching /users.
     /// `name_color` is the server-resolved nickname color (member name
@@ -1114,6 +1234,9 @@ pub enum WsServerMessage {
         avatar: Option<String>,
         #[serde(default)]
         name_color: Option<String>,
+        /// The crest worn now, null when none: always sent, so a client can
+        /// tell "took it off" from an older hub that never sends it.
+        crest: Option<crate::routes::crest::WornCrest>,
     },
     /// A user changed their presence status. `status` is None for plain
     /// online (away/dnd otherwise); `custom` is optional short status text.
@@ -1133,6 +1256,12 @@ pub enum WsServerMessage {
         channel_id: String,
         from_sender_id: u16,
         from_pubkey: String,
+        /// The sending device, filled by the hub from the record it joined
+        /// with; the recipient picks the right pairwise key with it.
+        sender_device_id: String,
+        /// The device the key was wrapped to, so a client with several
+        /// sockets in one account knows which of its devices this is for.
+        recipient_device_id: String,
         /// AES key ciphertext (hex), encrypted with X25519 ECDH.
         ciphertext_hex: String,
         nonce_hex: String,
@@ -1145,6 +1274,9 @@ pub enum WsServerMessage {
         channel_id: String,
         new_sender_id: u16,
         new_pubkey: String,
+        /// The joining device, whose record came with the roster.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_device_id: Option<String>,
     },
 
     // ---- Bot mini-apps: hub → client ----
@@ -1199,7 +1331,7 @@ pub enum WsServerMessage {
     },
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
 pub struct VoiceParticipantInfo {
     pub public_key: String,
     pub display_name: Option<String>,
@@ -1221,6 +1353,16 @@ pub struct VoiceParticipantInfo {
     pub muted: bool,
     #[serde(default)]
     pub deafened: bool,
+    /// Whether their camera is on, for whoever looks from outside the room.
+    #[serde(default)]
+    pub camera: bool,
+    /// The device record this participant joined with: what a peer wraps the
+    /// voice key to. Absent for a keyless join.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_record: Option<wavvon_identity::DeviceKeyRecord>,
+    /// The chain the joiner presented with the record, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_chain: Option<Vec<wavvon_identity::ControlRecord>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -1229,6 +1371,10 @@ pub struct VoiceRosterEntry {
     pub public_key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_record: Option<wavvon_identity::DeviceKeyRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_chain: Option<Vec<wavvon_identity::ControlRecord>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1283,13 +1429,16 @@ pub struct VoiceZoneSnapshot {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct VoiceKeyBundle {
     pub recipient_pubkey: String,
+    /// The device the key is wrapped to. The hub drops the bundle when the
+    /// recipient joined with another device, since the wrap would be unusable.
+    pub recipient_device_id: String,
     /// AES key ciphertext (hex), encrypted with X25519 ECDH.
     pub ciphertext_hex: String,
     pub nonce_hex: String,
 }
 
 /// One active stream entry returned by `HubStreams`.
-#[derive(Serialize, Clone)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
 pub struct HubStreamInfo {
     pub channel_id: String,
     pub stream_id: String,
@@ -1297,4 +1446,28 @@ pub struct HubStreamInfo {
     pub kind: String,
     pub mime: String,
     pub has_audio: bool,
+}
+
+impl HubStreamInfo {
+    pub fn started(&self) -> WsServerMessage {
+        WsServerMessage::ScreenShareStarted {
+            channel_id: self.channel_id.clone(),
+            stream_id: self.stream_id.clone(),
+            sharer_pubkey: self.sharer_pubkey.clone(),
+            kind: self.kind.clone(),
+            mime: self.mime.clone(),
+            has_audio: self.has_audio,
+        }
+    }
+}
+
+/// Who an ally's event is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AlliedKind {
+    /// The channel's readers.
+    Channel,
+    /// Whoever sees the voice room listed.
+    Room,
+    /// Whoever has the voice room open.
+    Speaking,
 }

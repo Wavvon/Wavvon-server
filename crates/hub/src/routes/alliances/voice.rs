@@ -34,9 +34,8 @@ use crate::state::AppState;
 /// short enough that a leaked grant is worthless before anyone can use it.
 pub const GRANT_TTL_SECS: i64 = 300;
 
-/// How long an admitted visitor's row lives. Bounded independently of the
-/// grant, because the grant is spent at admission and this is what limits how
-/// long the visit itself can last.
+/// How long an admitted visitor's row outlives its connection, which renews it
+/// (`keep_visit`): what is left of a visit nobody closed ends by itself.
 pub const VISIT_TTL_SECS: i64 = 60 * 60 * 4;
 
 /// The signed assertion, minted by the origin hub and presented to the owner.
@@ -160,105 +159,76 @@ pub async fn mint_voice_grant(
         return Err((StatusCode::CONFLICT, "channel_is_local".to_string()));
     }
 
-    // Ask each peer whether it owns this channel, exactly as the alliance
-    // message read does. `local_only` on the peer means "your own effective
-    // set", so `include_descendants` and the depth-32 guard are already
-    // applied by the owner — this hub does not re-implement either.
-    let members = sqlx::query_as::<_, super::models::MemberRow>(
-        "SELECT hub_public_key, hub_name, hub_url, joined_at
-         FROM alliance_members WHERE alliance_id = $1 AND hub_public_key != $2",
-    )
-    .bind(&alliance_id)
-    .bind(&our_pubkey)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB: {e}")))?;
-
-    for member in members {
-        let token = match crate::federation::peer_token(&state, &member.hub_url).await {
-            Some(t) => t,
-            None => continue,
-        };
-        let shared = match state
-            .federation_client
-            .get_alliance_shared_channels(&member.hub_url, &token, &alliance_id)
-            .await
-        {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let Some(entry) = shared.iter().find(|s| s.channel_id == req.channel_id) else {
-            continue;
-        };
-
-        // Only a voice channel is a room (decisions.md, "Voice lives in voice
-        // channels").
-        if entry.is_category || entry.channel_type != "voice" {
-            return Err((StatusCode::BAD_REQUEST, "not_a_voice_space".to_string()));
-        }
-
-        let display_name: Option<String> =
-            sqlx::query_scalar("SELECT display_name FROM users WHERE public_key = $1")
-                .bind(&user.public_key)
-                .fetch_optional(&state.db)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB: {e}")))?
-                .flatten();
-
-        let our_url = load_hub_url(&state).await;
-        let payload = AllianceVoiceGrantPayload {
-            alliance_id: alliance_id.clone(),
-            owner_hub_pubkey: member.hub_public_key.clone(),
-            channel_id: req.channel_id.clone(),
-            // The canonical identity, not the device subkey: the owner
-            // re-authenticates the *master* through its own challenge, and a
-            // grant naming a subkey would not match on a paired device.
-            subject_pubkey: user
-                .master_pubkey
-                .clone()
-                .unwrap_or_else(|| user.public_key.clone()),
-            origin_hub_pubkey: our_pubkey.clone(),
-            origin_hub_url: our_url,
-            display_name,
-            alliance_role_ids: super::vouch_roles(&state.db, &alliance_id, &user.public_key)
-                .await?,
-            issued_at: now,
-            expires_at: now + GRANT_TTL_SECS,
-        };
-        let payload_json = serde_json::to_string(&payload).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Serialise error: {e}"),
-            )
-        })?;
-        let signature = hex::encode(
-            state
-                .hub_identity
-                .sign(&wavvon_identity::voice_grant_signing_bytes(
-                    payload_json.as_bytes(),
-                ))
-                .to_bytes(),
-        );
-
-        tracing::info!(
-            alliance = %alliance_id,
-            channel = %req.channel_id,
-            owner = %member.hub_public_key,
-            "Minted alliance voice grant"
-        );
-
-        return Ok(Json(MintGrantResponse {
-            grant: AllianceVoiceGrant { payload, signature },
-            owner_hub_url: member.hub_url,
-            owner_hub_pubkey: member.hub_public_key,
-            channel_name: entry.channel_name.clone(),
-        }));
+    let remote = state
+        .allied
+        .in_alliance(&alliance_id, &req.channel_id)
+        .await
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            "alliance_channel_not_found".to_string(),
+        ))?;
+    let entry = &remote.channel.info;
+    // Only a voice channel is a room (decisions.md, "Voice lives in voice
+    // channels").
+    if entry.is_category || entry.channel_type != "voice" {
+        return Err((StatusCode::BAD_REQUEST, "not_a_voice_space".to_string()));
     }
 
-    Err((
-        StatusCode::NOT_FOUND,
-        "alliance_channel_not_found".to_string(),
-    ))
+    let display_name: Option<String> =
+        sqlx::query_scalar("SELECT display_name FROM users WHERE public_key = $1")
+            .bind(&user.public_key)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB: {e}")))?
+            .flatten();
+
+    let our_url = load_hub_url(&state).await;
+    let payload = AllianceVoiceGrantPayload {
+        alliance_id: alliance_id.clone(),
+        owner_hub_pubkey: remote.hub_key.clone(),
+        channel_id: req.channel_id.clone(),
+        // The canonical identity, not the device subkey: the owner
+        // re-authenticates the *master* through its own challenge, and a
+        // grant naming a subkey would not match on a paired device.
+        subject_pubkey: user
+            .identity_id
+            .clone()
+            .unwrap_or_else(|| user.public_key.clone()),
+        origin_hub_pubkey: our_pubkey.clone(),
+        origin_hub_url: our_url,
+        display_name,
+        alliance_role_ids: super::vouch_roles(&state.db, &alliance_id, &user.public_key).await?,
+        issued_at: now,
+        expires_at: now + GRANT_TTL_SECS,
+    };
+    let payload_json = serde_json::to_string(&payload).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Serialise error: {e}"),
+        )
+    })?;
+    let signature = hex::encode(
+        state
+            .hub_identity
+            .sign(&wavvon_identity::voice_grant_signing_bytes(
+                payload_json.as_bytes(),
+            ))
+            .to_bytes(),
+    );
+
+    tracing::info!(
+        alliance = %alliance_id,
+        channel = %req.channel_id,
+        owner = %remote.hub_key,
+        "Minted alliance voice grant"
+    );
+
+    Ok(Json(MintGrantResponse {
+        grant: AllianceVoiceGrant { payload, signature },
+        owner_hub_url: remote.hub_url.clone(),
+        owner_hub_pubkey: remote.hub_key.clone(),
+        channel_name: entry.channel_name.clone(),
+    }))
 }
 
 /// What the owning hub concluded about a presented grant.
@@ -357,7 +327,9 @@ pub async fn verify_grant(
         &p.channel_id,
     )
     .await?;
-    if !perms.has(crate::permissions::VOICE_JOIN) {
+    // Reading is enough to come and watch a shared screen, as for a member;
+    // `voice_join` asks for the rest.
+    if !perms.has(crate::permissions::VOICE_JOIN) && !perms.has(crate::permissions::MESSAGES_READ) {
         return Err(forbid("voice_join_not_granted"));
     }
 
@@ -401,8 +373,8 @@ pub async fn verify_grant(
     })
 }
 
-/// Record the admission. Replaces any previous row for this pubkey, so a
-/// visitor moving between two shared channels holds exactly one visit.
+/// Record the admission. One visit per room: someone can talk in one and watch
+/// a screen shared in another.
 pub async fn record_visit(
     state: &AppState,
     subject_pubkey: &str,
@@ -419,12 +391,11 @@ pub async fn record_visit(
            (subject_pubkey, token, origin_hub_pubkey, origin_hub_url, display_name,
             channel_id, admitted_at, expires_at, alliance_id, alliance_role_ids)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-         ON CONFLICT (subject_pubkey) DO UPDATE SET
+         ON CONFLICT (subject_pubkey, channel_id) DO UPDATE SET
             token             = EXCLUDED.token,
             origin_hub_pubkey = EXCLUDED.origin_hub_pubkey,
             origin_hub_url    = EXCLUDED.origin_hub_url,
             display_name      = EXCLUDED.display_name,
-            channel_id        = EXCLUDED.channel_id,
             admitted_at       = EXCLUDED.admitted_at,
             expires_at        = EXCLUDED.expires_at,
             alliance_id       = EXCLUDED.alliance_id,
@@ -446,6 +417,24 @@ pub async fn record_visit(
     Ok(token)
 }
 
+/// A visit lasts as long as its connection: what it may do follows the
+/// visitor's own hub all along, so there is no old answer to run out.
+pub async fn keep_visit(db: &sqlx::PgPool, subject_pubkey: &str, channel_id: &str) {
+    let until = crate::auth::handlers::unix_timestamp() + VISIT_TTL_SECS;
+    let kept = sqlx::query(
+        "UPDATE alliance_voice_visitors SET expires_at = $3
+         WHERE subject_pubkey = $1 AND channel_id = $2 AND expires_at < $3 - 600",
+    )
+    .bind(subject_pubkey)
+    .bind(channel_id)
+    .bind(until)
+    .execute(db)
+    .await;
+    if let Err(e) = kept {
+        tracing::warn!("could not extend a voice visit: {e}");
+    }
+}
+
 /// Resolve a bearer token to a live visit. `None` for anything that is not a
 /// current visitor token, so the caller falls through to its normal paths.
 ///
@@ -463,47 +452,36 @@ pub async fn resolve_visitor_token(db: &sqlx::PgPool, token: &str) -> Option<(St
     .flatten()
 }
 
-/// The channel a visitor is admitted to, if their visit is still live.
-///
-/// `None` for anyone who is not a current visitor, which is also the answer for
-/// an ordinary member — callers use it to mean "confine this pubkey", never to
-/// mean "this pubkey may join".
-pub async fn admitted_channel(state: &AppState, subject_pubkey: &str) -> Option<String> {
-    sqlx::query_scalar::<_, String>(
-        "SELECT channel_id FROM alliance_voice_visitors
-         WHERE subject_pubkey = $1 AND expires_at > $2",
-    )
-    .bind(subject_pubkey)
-    .bind(crate::auth::handlers::unix_timestamp())
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
-}
-
 /// A live visit: where the visitor came from, the alliance it was admitted
 /// under and the roles its hub vouched for.
 pub struct VisitorContext {
+    pub subject: String,
     pub channel_id: String,
     pub alliance_id: String,
     pub alliance_role_ids: Vec<String>,
     pub origin_hub_pubkey: String,
 }
 
-pub async fn visitor_context(db: &sqlx::PgPool, subject_pubkey: &str) -> Option<VisitorContext> {
-    let (channel_id, alliance_id, roles, origin_hub_pubkey): (String, String, String, String) =
-        sqlx::query_as(
-            "SELECT channel_id, alliance_id, alliance_role_ids, origin_hub_pubkey
-             FROM alliance_voice_visitors WHERE subject_pubkey = $1 AND expires_at > $2",
-        )
-        .bind(subject_pubkey)
-        .bind(crate::auth::handlers::unix_timestamp())
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten()?;
+pub async fn visitor_context(
+    db: &sqlx::PgPool,
+    subject_pubkey: &str,
+    channel_id: &str,
+) -> Option<VisitorContext> {
+    let (alliance_id, roles, origin_hub_pubkey): (String, String, String) = sqlx::query_as(
+        "SELECT alliance_id, alliance_role_ids, origin_hub_pubkey
+             FROM alliance_voice_visitors
+             WHERE subject_pubkey = $1 AND expires_at > $2 AND channel_id = $3",
+    )
+    .bind(subject_pubkey)
+    .bind(crate::auth::handlers::unix_timestamp())
+    .bind(channel_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()?;
     Some(VisitorContext {
-        channel_id,
+        subject: subject_pubkey.to_string(),
+        channel_id: channel_id.to_string(),
         alliance_id,
         alliance_role_ids: roles
             .split(',')
@@ -520,12 +498,13 @@ impl VisitorContext {
         &self,
         db: &sqlx::PgPool,
     ) -> Result<crate::permissions::UserPermissions, (StatusCode, String)> {
-        crate::permissions::visitor_channel_permissions(
-            db,
+        crate::auth::channel_caller::ChannelCaller::visitor(
+            self.subject.clone(),
+            &self.origin_hub_pubkey,
             &self.alliance_id,
-            &self.alliance_role_ids,
-            &self.channel_id,
+            self.alliance_role_ids.clone(),
         )
+        .channel_permissions(db, &self.channel_id)
         .await
     }
 }

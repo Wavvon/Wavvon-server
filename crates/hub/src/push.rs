@@ -148,6 +148,22 @@ pub fn notify_channel_message(state: Arc<AppState>, msg: StoredMessage) {
             if pk == sender {
                 continue;
             }
+            if let Some(hub) = crate::allied::members::visiting_from(&state, &pk, &channel_id).await
+            {
+                crate::allied::members::notify_visitor(
+                    &state,
+                    hub,
+                    crate::allied::OwnerFrame::Notify {
+                        channel_id: channel_id.clone(),
+                        member: pk,
+                        message_id: message_id.clone(),
+                        sender: sender.clone(),
+                        created_at,
+                        kind: kind.to_string(),
+                    },
+                );
+                continue;
+            }
             let readable = crate::permissions::channel_permissions(&state.db, &pk, &channel_id)
                 .await
                 .map(|p| p.has(crate::permissions::MESSAGES_READ))
@@ -174,13 +190,7 @@ pub fn notify_channel_message(state: Arc<AppState>, msg: StoredMessage) {
                 created_at,
             )
             .await;
-            let payload = PushPayload {
-                hub: state.hub_identity.public_key_hex(),
-                kind,
-                channel_id: Some(channel_id.clone()),
-                conversation_id: None,
-            };
-            push_to(&state, &pk, Some(&channel_id), &payload).await;
+            push_channel(&state, &pk, &channel_id, kind).await;
         }
     });
 }
@@ -318,6 +328,22 @@ pub(crate) fn mentioned_names(content: &str, named: &[(String, String)]) -> Vec<
     found
 }
 
+/// A push about a message in `channel_id`, to one member.
+pub(crate) async fn push_channel(
+    state: &AppState,
+    member: &str,
+    channel_id: &str,
+    kind: &'static str,
+) {
+    let payload = PushPayload {
+        hub: state.hub_identity.public_key_hex(),
+        kind,
+        channel_id: Some(channel_id.to_string()),
+        conversation_id: None,
+    };
+    push_to(state, member, Some(channel_id), &payload).await;
+}
+
 /// After a DM is stored here: push to its other members who subscribed here.
 pub fn notify_dm(
     state: Arc<AppState>,
@@ -336,6 +362,35 @@ pub fn notify_dm(
                 channel_id: None,
                 conversation_id: Some(conversation_id.clone()),
             };
+            push_to(&state, &pk, None, &payload).await;
+        }
+    });
+}
+
+/// A push about the identity itself (a recovery request), to every device
+/// that subscribed here.
+pub fn notify_identity(state: Arc<AppState>, identity_id: String, kind: &'static str) {
+    tokio::spawn(async move {
+        let payload = PushPayload {
+            hub: state.hub_identity.public_key_hex(),
+            kind,
+            channel_id: None,
+            conversation_id: None,
+        };
+        push_to(&state, &identity_id, None, &payload).await;
+    });
+}
+
+/// A push to each member who decides admin recovery approvals here.
+pub fn notify_members(state: Arc<AppState>, members: Vec<String>, kind: &'static str) {
+    tokio::spawn(async move {
+        let payload = PushPayload {
+            hub: state.hub_identity.public_key_hex(),
+            kind,
+            channel_id: None,
+            conversation_id: None,
+        };
+        for pk in members {
             push_to(&state, &pk, None, &payload).await;
         }
     });

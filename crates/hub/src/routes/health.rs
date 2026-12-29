@@ -105,6 +105,7 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
 
     let birthdays_enabled = crate::routes::hub::birthdays_enabled(&state.db).await;
     let max_attachment_bytes = crate::routes::hub::read_attachment_cap(&state.db).await;
+    let max_upload_bytes = crate::routes::hub::read_upload_cap(&state.db).await;
     let stream_limits = crate::routes::hub::read_stream_limits(&state.db).await;
 
     let created_at: Option<i64> =
@@ -116,6 +117,7 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
             .and_then(|v| v.parse().ok());
 
     Json(InfoResponse {
+        now: crate::auth::handlers::unix_timestamp(),
         created_at,
         name: branding.name,
         description: branding.description,
@@ -145,6 +147,7 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
         timezone,
         birthdays_enabled,
         max_attachment_bytes,
+        max_upload_bytes,
         stream_limits,
         canonical_url: state.canonical_url.read().await.clone(),
         landing: Some(crate::routes::hub::read_landing(&state.db).await),
@@ -157,6 +160,10 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<InfoResponse> {
 
 #[derive(Serialize, Deserialize)]
 pub struct InfoResponse {
+    /// This hub's clock, unix seconds. A client signs with it wherever the hub
+    /// compares the signed time with its own: a device's clock may be off.
+    #[serde(default)]
+    pub now: i64,
     /// When the hub was created, unix seconds; absent when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
@@ -242,6 +249,12 @@ pub struct InfoResponse {
     /// uploading it — a client with its own hardcoded copy silently ignores
     /// an operator who raised or lowered the limit.
     pub max_attachment_bytes: u64,
+    /// The most one upload to a channel may carry (banners excepted), for
+    /// the same reason: a file past it is refused while still uploading,
+    /// which a browser reports as an aborted connection and not as the
+    /// hub's answer (Wavvon-clients#1089). Absent from older hubs.
+    #[serde(default)]
+    pub max_upload_bytes: u64,
     /// The most a screen share or camera may declare (#278), public so the
     /// share dialog can disable choices above it before anyone tries one.
     /// An absent field is no cap.

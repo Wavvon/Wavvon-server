@@ -48,14 +48,24 @@ HUB_URL=https://demo.wavvon.app cargo run -p demo-seed
 
 The seeder writes `demo-credentials.json` (path controlled by `CREDS_OUT`) with:
 - `hub_url` — the hub that was seeded
-- `admin` — Nova's public key, session token, and 24-word recovery phrase
+- `admin` — Nova's identity (see below) and session token
 - `members[]` — same for each of the 7 member identities
+
+Each identity is a real one (identity-control.md), created with
+`create_identity`: its id is a one-time genesis key, dropped after record 0.
+An entry carries `public_key` / `identity_id` (the same value, the key the hub
+knows the member by), `controller_secret_hex` and `device_secret_hex` (32-byte
+Ed25519 secrets, the master device's), `device_label`, the public
+`control_chain` (genesis record) and the device's `subkey_cert`. There is no
+recovery phrase: a phrase is a guardian factor set up later by the master
+device.
 
 **This file contains live session tokens. Do not commit it.** It is gitignored
 in the workspace root `.gitignore`.
 
-Recovery phrases are 24-word BIP39 mnemonics. You can load any identity in the
-Wavvon desktop client using "Restore from recovery phrase".
+To sign an identity in elsewhere, give a client the two secrets, the chain and
+the cert; it authenticates as the device with `subkey_cert` and
+`control_chain`, exactly as the seeder does.
 
 ## Admin / owner bootstrap
 

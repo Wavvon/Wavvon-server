@@ -26,3 +26,40 @@ async fn a_500_carries_the_request_id_and_no_database_text() {
         format!("Internal server error (request {})", id.to_str().unwrap())
     );
 }
+
+// A refusal keeps its English text and names its fixed code and the values
+// of its template, which a browser may read (Wavvon-server#633).
+#[tokio::test]
+async fn a_refusal_carries_its_code_and_values() {
+    let (server, token) = common::setup_with_owner().await;
+    let create = || {
+        server
+            .post("/channels")
+            .authorization_bearer(&token)
+            .json(&serde_json::json!({ "name": "città" }))
+    };
+    create()
+        .await
+        .assert_status(axum::http::StatusCode::CREATED);
+    let resp = create().await;
+    resp.assert_status(axum::http::StatusCode::CONFLICT);
+    assert_eq!(resp.text(), "Channel 'città' already exists");
+    assert_eq!(
+        resp.header("x-wavvon-error-code").to_str().unwrap(),
+        "channel_already_exists"
+    );
+    assert_eq!(
+        resp.header("x-wavvon-error-args").to_str().unwrap(),
+        r#"["citt\u00e0"]"#
+    );
+    let preflight = server
+        .get("/health")
+        .add_header("origin", "https://client.example")
+        .await;
+    let exposed = preflight
+        .headers()
+        .get("access-control-expose-headers")
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default();
+    assert!(exposed.contains("x-wavvon-error-code"), "{exposed}");
+}

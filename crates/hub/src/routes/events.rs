@@ -6,6 +6,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::auth::channel_caller::ChannelCaller;
 use crate::auth::handlers::civil_from_unix;
 use crate::auth::middleware::AuthUser;
 use crate::permissions;
@@ -17,8 +18,14 @@ use crate::state::AppState;
 // Request / response types
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct CreateEventRequest {
+    /// The id the client made for this one, a UUID the hub adopts: the same
+    /// request sent again answers with what is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The anchor channel. Taken from the path on an alliance route.
+    #[serde(default)]
     pub channel_id: String,
     pub title: String,
     #[serde(default)]
@@ -86,7 +93,7 @@ where
     serde::Deserialize::deserialize(deserializer).map(Some)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct RsvpRequest {
     pub status: String,
     /// Slot claim (events.md §2). Only meaningful when `status == "going"`;
@@ -95,7 +102,7 @@ pub struct RsvpRequest {
     pub slot_id: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct CreateSlotRequest {
     pub name: String,
     #[serde(default)]
@@ -112,7 +119,7 @@ pub struct UpdateSlotRequest {
     pub capacity: Option<Option<i64>>,
 }
 
-#[derive(Serialize, Clone, sqlx::FromRow)]
+#[derive(Serialize, Deserialize, Clone, sqlx::FromRow)]
 pub struct EventResponse {
     pub id: String,
     pub channel_id: String,
@@ -133,7 +140,7 @@ pub struct EventResponse {
     pub propagate_to_children: bool,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct EventWithRsvps {
     #[serde(flatten)]
     pub event: EventResponse,
@@ -141,11 +148,11 @@ pub struct EventWithRsvps {
     pub slots: Vec<SlotResponse>,
     /// The caller's own RSVP status, absent when they have none. Without it a
     /// client could not show "you are going" after a reload.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub my_rsvp: Option<String>,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct SlotResponse {
     pub id: String,
     pub name: String,
@@ -155,7 +162,7 @@ pub struct SlotResponse {
     pub claimants: Vec<String>,
 }
 
-#[derive(Serialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct RsvpCounts {
     pub going: i64,
     pub maybe: i64,
@@ -269,20 +276,22 @@ async fn load_rsvp_counts(
 async fn post_card_message(
     state: &AppState,
     channel_id: &str,
-    sender: &str,
+    event: &EventResponse,
     content: String,
 ) -> Result<(), (StatusCode, String)> {
     let msg_id = Uuid::new_v4().to_string();
     let now = crate::auth::handlers::unix_timestamp_ms();
 
     sqlx::query(
-        "INSERT INTO messages (id, channel_id, sender, content, created_at) VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO messages (id, channel_id, sender, content, created_at, author_hub)
+         VALUES ($1, $2, $3, $4, $5, (SELECT author_hub FROM hub_events WHERE id = $6))",
     )
     .bind(&msg_id)
     .bind(channel_id)
-    .bind(sender)
+    .bind(&event.creator_pubkey)
     .bind(&content)
     .bind(now)
+    .bind(&event.id)
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -290,7 +299,7 @@ async fn post_card_message(
     let message = MessageResponse {
         id: msg_id,
         channel_id: channel_id.to_string(),
-        sender: sender.to_string(),
+        sender: event.creator_pubkey.clone(),
         sender_name: None,
         content,
         created_at: now,
@@ -305,6 +314,7 @@ async fn post_card_message(
         masquerade: None,
         sticker: None,
         components: None,
+        poll_id: None,
     };
 
     let ws_msg = WsServerMessage::ChatMessage {
@@ -348,11 +358,11 @@ async fn post_event_card(
     // Format starts_at as a simple UTC string for the card content.
     // We avoid pulling in chrono — a direct conversion is fine for display.
     let dt = format_unix_utc(event.starts_at);
-    let content = format!("**{}** — {}", event.title, dt);
     let targets =
         propagation_targets(&state.db, &event.channel_id, event.propagate_to_children).await?;
+    let content = format!("**{}** — {}", event.title, dt);
     for channel_id in targets {
-        post_card_message(state, &channel_id, &event.creator_pubkey, content.clone()).await?;
+        post_card_message(state, &channel_id, event, content.clone()).await?;
     }
     Ok(())
 }
@@ -366,14 +376,14 @@ pub(crate) async fn post_event_reminder_card(
     event: &EventResponse,
     reminder_minutes: i64,
 ) -> Result<(), (StatusCode, String)> {
+    let targets =
+        propagation_targets(&state.db, &event.channel_id, event.propagate_to_children).await?;
     let content = format!(
         "**{}** — starts in {} minutes",
         event.title, reminder_minutes
     );
-    let targets =
-        propagation_targets(&state.db, &event.channel_id, event.propagate_to_children).await?;
     for channel_id in targets {
-        post_card_message(state, &channel_id, &event.creator_pubkey, content.clone()).await?;
+        post_card_message(state, &channel_id, event, content.clone()).await?;
     }
     Ok(())
 }
@@ -479,22 +489,22 @@ async fn slot_claimants(
 /// `update_event`/`delete_event` use today. Returns the event's channel id.
 async fn require_slot_management_access(
     state: &AppState,
-    user: &AuthUser,
+    user: &ChannelCaller,
     event_id: &str,
 ) -> Result<String, (StatusCode, String)> {
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT creator_pubkey, channel_id FROM hub_events WHERE id = $1")
-            .bind(event_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT creator_pubkey, channel_id, author_hub FROM hub_events WHERE id = $1",
+    )
+    .bind(event_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    let (creator, channel_id) =
+    let (creator, channel_id, author_hub) =
         row.ok_or((StatusCode::NOT_FOUND, "Event not found".to_string()))?;
 
-    if creator != user.public_key {
-        let perms =
-            permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
+    if !user.wrote(&creator, author_hub.as_deref()) {
         perms.require(permissions::EVENTS_CREATE)?;
     }
 
@@ -508,7 +518,7 @@ async fn require_slot_management_access(
 /// POST /events
 pub async fn create_event(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Json(req): Json<CreateEventRequest>,
 ) -> Result<(StatusCode, Json<EventResponse>), (StatusCode, String)> {
     // Verify channel exists.
@@ -525,8 +535,7 @@ pub async fn create_event(
     // ancestor-chain overwrite cascade for the target channel, not the
     // hub-wide baseline -- otherwise a user denied on this channel could
     // still create events targeting it.
-    let perms =
-        permissions::channel_permissions(&state.db, &user.public_key, &req.channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &req.channel_id).await?;
     perms.require(permissions::EVENTS_CREATE)?;
 
     // events.md §5: a hub-wide event additionally requires hub-level
@@ -534,8 +543,47 @@ pub async fn create_event(
     // only holds EVENTS_CREATE via a channel overwrite in one sub-tree must
     // not be able to post an announcement visible to the whole hub.
     if req.hub_wide {
-        let hub_perms = permissions::user_permissions(&state.db, &user.public_key).await?;
+        let hub_perms = user.hub_permissions(&state.db).await?;
         hub_perms.require(permissions::EVENTS_CREATE)?;
+    }
+
+    let event = insert_event(&state, req, &user).await?;
+    Ok((StatusCode::CREATED, Json(event)))
+}
+
+/// Stores an event by `creator` (whose permission the caller checked) and
+/// posts its card.
+async fn insert_event(
+    state: &Arc<AppState>,
+    req: CreateEventRequest,
+    creator: &ChannelCaller,
+) -> Result<EventResponse, (StatusCode, String)> {
+    let id = crate::idempotent::id_or_new(req.id.as_deref())?;
+    let store = {
+        let (state, id, creator) = (state.clone(), id.clone(), creator.clone());
+        async move { store_event(&state, id, req, &creator).await }
+    };
+    crate::idempotent::once(&state.sends, &id, store).await
+}
+
+async fn store_event(
+    state: &AppState,
+    id: String,
+    req: CreateEventRequest,
+    creator: &ChannelCaller,
+) -> Result<EventResponse, (StatusCode, String)> {
+    let stored: Option<EventResponse> = sqlx::query_as(
+        "SELECT id, channel_id, creator_pubkey, title, description, starts_at, ends_at, location, created_at, reminder_minutes, reminder_sent_at, hub_wide, propagate_to_children
+         FROM hub_events WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if let Some(event) = stored {
+        let row = Some((event.creator_pubkey.clone(), event.channel_id.clone()));
+        crate::idempotent::is_repeat(row, &creator.public_key, &req.channel_id)?;
+        return Ok(event);
     }
 
     if req.title.trim().is_empty() {
@@ -548,17 +596,16 @@ pub async fn create_event(
         }
     }
 
-    let id = Uuid::new_v4().to_string();
     let now = crate::auth::handlers::unix_timestamp();
     let description = req.description.unwrap_or_default();
 
     sqlx::query(
-        "INSERT INTO hub_events (id, channel_id, creator_pubkey, title, description, starts_at, ends_at, location, created_at, reminder_minutes, hub_wide, propagate_to_children)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        "INSERT INTO hub_events (id, channel_id, creator_pubkey, title, description, starts_at, ends_at, location, created_at, reminder_minutes, hub_wide, propagate_to_children, author_hub)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(&id)
     .bind(&req.channel_id)
-    .bind(&user.public_key)
+    .bind(&creator.public_key)
     .bind(&req.title)
     .bind(&description)
     .bind(req.starts_at)
@@ -568,6 +615,7 @@ pub async fn create_event(
     .bind(req.reminder_minutes)
     .bind(req.hub_wide)
     .bind(req.propagate_to_children)
+    .bind(creator.origin_hub())
     .execute(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -591,7 +639,7 @@ pub async fn create_event(
     let event = EventResponse {
         id,
         channel_id: req.channel_id,
-        creator_pubkey: user.public_key,
+        creator_pubkey: creator.public_key.clone(),
         title: req.title,
         description,
         starts_at: req.starts_at,
@@ -604,38 +652,79 @@ pub async fn create_event(
         propagate_to_children: req.propagate_to_children,
     };
 
-    post_event_card(&state, &event).await?;
-
-    Ok((StatusCode::CREATED, Json(event)))
+    post_event_card(state, &event).await?;
+    Ok(event)
 }
 
 /// GET /events
 pub async fn list_events(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Query(params): Query<ListEventsParams>,
 ) -> Result<Json<Vec<EventWithRsvps>>, (StatusCode, String)> {
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
     let upcoming = params.upcoming.unwrap_or(false);
-    let now = crate::auth::handlers::unix_timestamp();
-
-    // The ancestors whose propagating events reach `channel_id`; the channel
-    // itself is matched on its own, propagating or not.
-    let channel_filter = match &params.channel_id {
-        Some(cid) => {
-            // Every event in a channel's tab is one its announcement card is
-            // posted into, so reading the channel is the whole gate -- the
-            // anchor may be a parent the caller cannot see.
-            permissions::channel_permissions(&state.db, &user.public_key, cid)
-                .await?
-                .require(permissions::MESSAGES_READ)?;
-            let mut chain = permissions::ancestor_chain(&state.db, cid).await?;
-            chain.pop();
-            Some((cid.clone(), chain))
+    if let Some(cid) = &params.channel_id {
+        // Every event in a channel's tab is one its announcement card is
+        // posted into, so reading the channel is the whole gate -- the
+        // anchor may be a parent the caller cannot see.
+        user.channel_permissions(&state.db, cid)
+            .await?
+            .require(permissions::MESSAGES_READ)?;
+        return channel_events(&state, cid, &user, upcoming, limit, user.visitor.is_none())
+            .await
+            .map(Json);
+    }
+    let mut events = events_page(&state, &user, upcoming, limit, None, true).await?;
+    if user.visitor.is_none() {
+        let path = format!("/events?upcoming={upcoming}&limit={limit}");
+        for theirs in crate::allied::ask_all(&state, &user.public_key, &path).await {
+            events
+                .extend(serde_json::from_value::<Vec<EventWithRsvps>>(theirs).unwrap_or_default());
         }
-        None => None,
-    };
+        let mut seen = std::collections::HashSet::new();
+        events.retain(|e| seen.insert(e.event.id.clone()));
+        events.sort_by_key(|e| e.event.starts_at);
+        events.truncate(limit as usize);
+    }
+    Ok(Json(events))
+}
 
+/// The events of one channel's Events tab as `viewer` sees them, their own
+/// RSVP marked; the caller checked that `viewer` may read the channel. An
+/// alliance's view leaves out `hub_wide` events, which are this hub's own.
+pub(crate) async fn channel_events(
+    state: &AppState,
+    cid: &str,
+    viewer: &ChannelCaller,
+    upcoming: bool,
+    limit: i64,
+    with_hub_wide: bool,
+) -> Result<Vec<EventWithRsvps>, (StatusCode, String)> {
+    // The ancestors whose propagating events reach `cid`; the channel itself
+    // is matched on its own, propagating or not.
+    let mut chain = permissions::ancestor_chain(&state.db, cid).await?;
+    chain.pop();
+    events_page(
+        state,
+        viewer,
+        upcoming,
+        limit,
+        Some((cid.to_string(), chain)),
+        with_hub_wide,
+    )
+    .await
+}
+
+async fn events_page(
+    state: &AppState,
+    viewer: &ChannelCaller,
+    upcoming: bool,
+    limit: i64,
+    channel_filter: Option<(String, Vec<String>)>,
+    with_hub_wide: bool,
+) -> Result<Vec<EventWithRsvps>, (StatusCode, String)> {
+    let now = crate::auth::handlers::unix_timestamp();
     let mut qb = sqlx::QueryBuilder::new(
         "SELECT id, channel_id, creator_pubkey, title, description, starts_at, ends_at, location, created_at, reminder_minutes, reminder_sent_at, hub_wide, propagate_to_children
          FROM hub_events WHERE TRUE",
@@ -644,11 +733,15 @@ pub async fn list_events(
         qb.push(" AND starts_at >= ").push_bind(now);
     }
     if let Some((cid, ancestors)) = &channel_filter {
-        qb.push(" AND (hub_wide OR channel_id = ")
-            .push_bind(cid.clone())
-            .push(" OR (propagate_to_children AND channel_id = ANY(")
-            .push_bind(ancestors.clone())
-            .push(")))");
+        qb.push(if with_hub_wide {
+            " AND (hub_wide OR channel_id = "
+        } else {
+            " AND (channel_id = "
+        })
+        .push_bind(cid.clone())
+        .push(" OR (propagate_to_children AND channel_id = ANY(")
+        .push_bind(ancestors.clone())
+        .push(")))");
     }
     qb.push(" ORDER BY starts_at ASC LIMIT ").push_bind(limit);
     let rows: Vec<EventResponse> = qb
@@ -657,27 +750,27 @@ pub async fn list_events(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    // Read-gating (§3.5): drop any event whose channel the caller lacks
-    // effective MESSAGES_READ on, so title/description/location/channel_id
-    // for hidden channels never reach the client (matches `channels.rs`
-    // list_channels' batch-filter approach). events.md §5: a `hub_wide`
-    // event skips this filter entirely -- every member sees it regardless
-    // of anchor-channel access.
-    let readable = permissions::channels_with_permission(
-        &state.db,
-        &user.public_key,
-        permissions::MESSAGES_READ,
-    )
-    .await?;
+    // Read-gating (§3.5): with no channel named, drop any event whose channel
+    // the caller lacks effective MESSAGES_READ on, so title/description/
+    // location/channel_id for hidden channels never reach the client (matches
+    // `channels.rs` list_channels' batch-filter approach). events.md §5: a
+    // `hub_wide` event skips this filter entirely -- every member sees it
+    // regardless of anchor-channel access.
+    let readable = if channel_filter.is_none() {
+        viewer.readable_channels(&state.db).await?
+    } else {
+        Default::default()
+    };
 
     let mut result = Vec::with_capacity(rows.len());
     for event in rows {
-        if channel_filter.is_none() && !event.hub_wide && !readable.contains(&event.channel_id) {
+        let for_all = event.hub_wide && viewer.visitor.is_none();
+        if channel_filter.is_none() && !for_all && !readable.contains(&event.channel_id) {
             continue;
         }
         let rsvp_counts = load_rsvp_counts(&state.db, &event.id).await?;
         let slots = load_slots(&state.db, &event.id).await?;
-        let my_rsvp = load_my_rsvp(&state.db, &event.id, &user.public_key).await?;
+        let my_rsvp = load_my_rsvp(&state.db, &event.id, &viewer.public_key).await?;
         result.push(EventWithRsvps {
             event,
             rsvp_counts,
@@ -685,16 +778,16 @@ pub async fn list_events(
             my_rsvp,
         });
     }
-    Ok(Json(result))
+    Ok(result)
 }
 
 /// GET /events/:id
 pub async fn get_event(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(event_id): Path<String>,
 ) -> Result<Json<EventWithRsvps>, (StatusCode, String)> {
-    let event = require_visible_event(&state, &user.public_key, &event_id).await?;
+    let event = require_visible_event(&state, &user, &event_id).await?;
 
     let rsvp_counts = load_rsvp_counts(&state.db, &event_id).await?;
     let slots = load_slots(&state.db, &event_id).await?;
@@ -715,7 +808,7 @@ pub async fn get_event(
 /// takes an event id from the caller; the RSVP routes used to skip it.
 async fn require_visible_event(
     state: &AppState,
-    public_key: &str,
+    user: &ChannelCaller,
     event_id: &str,
 ) -> Result<EventResponse, (StatusCode, String)> {
     let event: Option<EventResponse> = sqlx::query_as(
@@ -727,9 +820,11 @@ async fn require_visible_event(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     let event = event.ok_or((StatusCode::NOT_FOUND, "Event not found".to_string()))?;
-    if !event.hub_wide {
-        let perms =
-            permissions::channel_permissions(&state.db, public_key, &event.channel_id).await?;
+    // Public to this hub's members, not to an allied hub's.
+    if !event.hub_wide || user.visitor.is_some() {
+        let perms = user
+            .channel_permissions(&state.db, &event.channel_id)
+            .await?;
         if !perms.has(permissions::MESSAGES_READ) {
             return Err((StatusCode::NOT_FOUND, "Event not found".to_string()));
         }
@@ -740,21 +835,23 @@ async fn require_visible_event(
 /// PUT /events/:id
 pub async fn update_event(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(event_id): Path<String>,
     Json(req): Json<UpdateEventRequest>,
 ) -> Result<Json<EventResponse>, (StatusCode, String)> {
-    let row: Option<(String, bool)> =
-        sqlx::query_as("SELECT creator_pubkey, hub_wide FROM hub_events WHERE id = $1")
+    require_visible_event(&state, &user, &event_id).await?;
+    let row: Option<(String, bool, Option<String>)> =
+        sqlx::query_as("SELECT creator_pubkey, hub_wide, author_hub FROM hub_events WHERE id = $1")
             .bind(&event_id)
             .fetch_optional(&state.db)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    let (creator, hub_wide) = row.ok_or((StatusCode::NOT_FOUND, "Event not found".to_string()))?;
+    let (creator, hub_wide, author_hub) =
+        row.ok_or((StatusCode::NOT_FOUND, "Event not found".to_string()))?;
 
-    if creator != user.public_key {
-        let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
+    if !user.wrote(&creator, author_hub.as_deref()) {
+        let perms = user.hub_permissions(&state.db).await?;
         perms.require(permissions::EVENTS_MANAGE)?;
     }
 
@@ -840,20 +937,22 @@ pub async fn update_event(
 /// DELETE /events/:id
 pub async fn delete_event(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(event_id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT creator_pubkey FROM hub_events WHERE id = $1")
+    require_visible_event(&state, &user, &event_id).await?;
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT creator_pubkey, author_hub FROM hub_events WHERE id = $1")
             .bind(&event_id)
             .fetch_optional(&state.db)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    let (creator,) = row.ok_or((StatusCode::NOT_FOUND, "Event not found".to_string()))?;
+    let (creator, author_hub) =
+        row.ok_or((StatusCode::NOT_FOUND, "Event not found".to_string()))?;
 
-    if creator != user.public_key {
-        let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
+    if !user.wrote(&creator, author_hub.as_deref()) {
+        let perms = user.hub_permissions(&state.db).await?;
         perms.require(permissions::EVENTS_MANAGE)?;
     }
 
@@ -926,7 +1025,7 @@ async fn delete_event_squad_rooms(
 /// POST /events/:id/rsvp
 pub async fn rsvp_event(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(event_id): Path<String>,
     Json(req): Json<RsvpRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
@@ -941,8 +1040,26 @@ pub async fn rsvp_event(
         }
     }
 
-    require_visible_event(&state, &user.public_key, &event_id).await?;
+    require_visible_event(&state, &user, &event_id).await?;
+    record_rsvp(&state, &event_id, &user.public_key, req).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
 
+/// Records `voter`'s RSVP (replacing an earlier one), claiming a slot when
+/// going. The caller checked the status and that `voter` may see the event.
+pub(crate) async fn record_rsvp(
+    state: &AppState,
+    event_id: &str,
+    voter: &str,
+    req: RsvpRequest,
+) -> Result<(), (StatusCode, String)> {
+    if !matches!(req.status.as_str(), "going" | "maybe" | "not_going") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "status must be going, maybe, or not_going".to_string(),
+        ));
+    }
+    let event_id = event_id.to_string();
     // events.md §2: a slot claim only exists alongside status == "going".
     // Any other status (or an RSVP with no slot_id) clears the claim.
     let slot_id = if req.status == "going" {
@@ -987,7 +1104,7 @@ pub async fn rsvp_event(
                  WHERE slot_id = $1 AND status = 'going' AND user_pubkey <> $2",
             )
             .bind(slot_id)
-            .bind(&user.public_key)
+            .bind(voter)
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -1008,7 +1125,7 @@ pub async fn rsvp_event(
          ON CONFLICT(event_id, user_pubkey) DO UPDATE SET status = excluded.status, slot_id = excluded.slot_id",
     )
     .bind(&event_id)
-    .bind(&user.public_key)
+    .bind(voter)
     .bind(&req.status)
     .bind(&slot_id)
     .execute(&mut *tx)
@@ -1019,16 +1136,16 @@ pub async fn rsvp_event(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 /// GET /events/:id/rsvps
 pub async fn list_rsvps(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(event_id): Path<String>,
 ) -> Result<Json<Vec<RsvpEntry>>, (StatusCode, String)> {
-    require_visible_event(&state, &user.public_key, &event_id).await?;
+    require_visible_event(&state, &user, &event_id).await?;
 
     let entries: Vec<RsvpEntry> =
         sqlx::query_as("SELECT user_pubkey, status FROM event_rsvps WHERE event_id = $1")
@@ -1080,7 +1197,12 @@ pub async fn list_event_assignments(
     // same helper slot management uses. Re-derives the channel id, which we
     // already have, but keeps this endpoint's authorization identical to
     // slot management's rather than hand-rolling a second copy.
-    require_slot_management_access(&state, &user, &event_id).await?;
+    require_slot_management_access(
+        &state,
+        &ChannelCaller::member(user.public_key.as_str()),
+        &event_id,
+    )
+    .await?;
     // Mover gate: channel-scoped VOICE_MOVE_MEMBERS against the anchor channel.
     perms.require(permissions::VOICE_MOVE_MEMBERS)?;
 
@@ -1135,7 +1257,12 @@ pub async fn create_squad_rooms(
     Path(event_id): Path<String>,
     Json(req): Json<CreateSquadRoomsRequest>,
 ) -> Result<(StatusCode, Json<Vec<ChannelResponse>>), (StatusCode, String)> {
-    let channel_id = require_slot_management_access(&state, &user, &event_id).await?;
+    let channel_id = require_slot_management_access(
+        &state,
+        &ChannelCaller::member(user.public_key.as_str()),
+        &event_id,
+    )
+    .await?;
     let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
     perms.require(permissions::VOICE_MOVE_MEMBERS)?;
 
@@ -1279,7 +1406,7 @@ pub async fn create_squad_rooms(
 /// POST /events/:id/slots
 pub async fn create_slot(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(event_id): Path<String>,
     Json(req): Json<CreateSlotRequest>,
 ) -> Result<(StatusCode, Json<SlotResponse>), (StatusCode, String)> {
@@ -1330,7 +1457,7 @@ pub async fn create_slot(
 /// PATCH /events/:id/slots/:slot_id
 pub async fn update_slot(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((event_id, slot_id)): Path<(String, String)>,
     Json(req): Json<UpdateSlotRequest>,
 ) -> Result<Json<SlotResponse>, (StatusCode, String)> {
@@ -1391,7 +1518,7 @@ pub async fn update_slot(
 /// DELETE /events/:id/slots/:slot_id
 pub async fn delete_slot(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((event_id, slot_id)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     require_slot_management_access(&state, &user, &event_id).await?;

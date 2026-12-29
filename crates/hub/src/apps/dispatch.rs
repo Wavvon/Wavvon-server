@@ -10,23 +10,6 @@ use crate::routes::app_models::{
 use crate::routes::chat_models::{ChatEvent, MessageResponse, WsServerMessage};
 use crate::state::AppState;
 
-/// Hub URL placeholder — in production this comes from hub config. We read it
-/// from a hub_settings key 'hub_url' if present, else fall back to a placeholder.
-/// This is a design note: a proper hub_url config key should be set by the
-/// operator; for v1 we read it from settings gracefully.
-pub async fn hub_url_public(state: &AppState) -> String {
-    hub_url(state).await
-}
-
-async fn hub_url(state: &AppState) -> String {
-    sqlx::query_scalar::<_, String>("SELECT value FROM hub_settings WHERE key = 'hub_url'")
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "https://unknown-hub".to_string())
-}
-
 /// Detect a slash command in the message content and, if a registered app
 /// handles it, dispatch the invocation to the app's webhook.
 ///
@@ -157,7 +140,7 @@ pub async fn dispatch_slash(
             .ok()
             .flatten();
 
-    let hub_url = hub_url(state).await;
+    let hub_url = state.public_url().await;
 
     let args_tokens: Vec<String> = if args_raw.is_empty() {
         Vec::new()
@@ -340,6 +323,7 @@ pub async fn dispatch_slash(
             masquerade: None,
             sticker: None,
             components: reply.components.filter(|rows| !rows.is_empty()),
+            poll_id: None,
         };
 
         {
@@ -411,6 +395,7 @@ pub async fn insert_ephemeral_error(
         masquerade: None,
         sticker: None,
         components: None,
+        poll_id: None,
     };
 
     {
@@ -516,7 +501,7 @@ pub async fn dispatch_component(
             .ok()
             .flatten();
 
-    let hub_url = hub_url(state).await;
+    let hub_url = state.public_url().await;
 
     let payload = ComponentInteraction {
         kind: "component_interaction".to_string(),
@@ -697,6 +682,7 @@ async fn apply_component_response(
             masquerade: None,
             sticker: None,
             components: None,
+            poll_id: None,
         };
 
         {
@@ -759,6 +745,7 @@ async fn load_updated_message(
         components: crate::routes::messages::parse_json(row.8),
         masquerade: crate::routes::messages::parse_json(row.9),
         sticker: None,
+        poll_id: None,
     })
 }
 

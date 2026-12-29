@@ -53,6 +53,9 @@ pub async fn create_webhook(
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
     perms.require(permissions::WEBHOOKS_OUTGOING_MANAGE)?;
 
+    if let Some(name) = &req.display_name {
+        crate::routes::input::check_len(name, crate::routes::input::MAX_NAME_LEN, "display_name")?;
+    }
     crate::webhook_url::validate_webhook_url(&req.url, state.allow_private_webhooks).await?;
 
     let id = new_webhook_id();
@@ -162,6 +165,9 @@ pub async fn update_webhook(
         return Err((StatusCode::NOT_FOUND, "Webhook not found".to_string()));
     }
 
+    if let Some(name) = &req.display_name {
+        crate::routes::input::check_len(name, crate::routes::input::MAX_NAME_LEN, "display_name")?;
+    }
     if let Some(url) = &req.url {
         crate::webhook_url::validate_webhook_url(url, state.allow_private_webhooks).await?;
         sqlx::query("UPDATE outgoing_webhooks SET url = $1 WHERE id = $2")
@@ -310,6 +316,12 @@ pub async fn replace_subscriptions(
     // Same privacy gate as app subscriptions (doc §2): message.* events
     // require an explicit channels list.
     for sub in &req.subscriptions {
+        if !crate::apps::events::is_known_event_type(&sub.event) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Unknown event type '{}'", sub.event),
+            ));
+        }
         let is_message_event = sub.event.starts_with("message.") && sub.event != "message.mention";
         if is_message_event && sub.channels.as_ref().is_none_or(|v| v.is_empty()) {
             return Err((

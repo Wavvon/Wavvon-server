@@ -138,6 +138,19 @@ pub fn vouched_member(headers: &HeaderMap) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+/// The member's name, percent-encoded since a header is ASCII.
+pub const VOUCH_NAME_HEADER: &str = "x-wavvon-alliance-name";
+
+pub fn vouched_name(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(VOUCH_NAME_HEADER)?.to_str().ok()?;
+    let name = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .ok()?;
+    let name: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 pub fn vouched_alliance(headers: &HeaderMap) -> Option<String> {
     headers
         .get(VOUCH_ALLIANCE_HEADER)
@@ -316,6 +329,8 @@ async fn member_hubs(state: &AppState, alliance_id: &str) -> Vec<MemberRow> {
 /// like the rest of alliance replication: a hub that is down catches up on its
 /// next `pull_roles`.
 async fn push_entries(state: &AppState, alliance_id: &str, entries: Vec<AllianceRoleEntry>) {
+    // Names, colors and grants in the shared channels follow the roles.
+    crate::allied::guest::channels_changed(state);
     let body = AllianceRolesPush {
         alliance_id: alliance_id.to_string(),
         roles: entries,
@@ -711,7 +726,7 @@ pub async fn add_role_holder(
             "That person is not a member of this hub".to_string(),
         ));
     }
-    sqlx::query(
+    let added = sqlx::query(
         "INSERT INTO alliance_role_holders (role_id, user_public_key, assigned_by, assigned_at)
          VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
     )
@@ -722,6 +737,10 @@ pub async fn add_role_holder(
     .execute(&state.db)
     .await
     .map_err(db_err)?;
+    if added.rows_affected() > 0 {
+        // Channels open to the role open for them now, not at the next login.
+        crate::allied::guest::channels_changed(&state);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -741,12 +760,17 @@ pub async fn remove_role_holder(
         .require(ROLES_MANAGE)?;
     live_role(&state.db, &alliance_id, &role_id).await?;
 
-    sqlx::query("DELETE FROM alliance_role_holders WHERE role_id = $1 AND user_public_key = $2")
-        .bind(&role_id)
-        .bind(&pubkey)
-        .execute(&state.db)
-        .await
-        .map_err(db_err)?;
+    let removed = sqlx::query(
+        "DELETE FROM alliance_role_holders WHERE role_id = $1 AND user_public_key = $2",
+    )
+    .bind(&role_id)
+    .bind(&pubkey)
+    .execute(&state.db)
+    .await
+    .map_err(db_err)?;
+    if removed.rows_affected() > 0 {
+        crate::allied::guest::channels_changed(&state);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -782,6 +806,7 @@ pub async fn receive_alliance_roles(
 ) -> Result<StatusCode, (StatusCode, String)> {
     require_peer_in_alliance(&state, &peer, &req.alliance_id).await?;
     merge_entries(&state.db, &req.alliance_id, &req.roles).await?;
+    crate::allied::guest::channels_changed(&state);
     Ok(StatusCode::OK)
 }
 

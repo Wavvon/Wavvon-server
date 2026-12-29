@@ -1,6 +1,6 @@
 [package]
 name = "wavvon-hub"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2021"
 autotests = false
 
@@ -13,6 +13,7 @@ name = "wavvon_hub"
 path = "src/lib.rs"
 
 [dependencies]
+regex = "1"
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -34,7 +35,7 @@ sha2 = "0.10"
 base64 = { workspace = true }
 wavvon-identity = { path = "../identity" }
 wavvon-hub-env = { path = "../hub-env" }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "multipart"] }
 sqlx = { workspace = true }
 futures-util = "0.3"
 uuid = { workspace = true, features = ["v5"] }
@@ -65,7 +66,10 @@ url = "2"
 # ES256 signature, which push.rs signs with p256 directly.
 web-push-native = { version = "0.5", default-features = false }
 p256 = { version = "0.13", features = ["ecdsa"] }
+totp-rs = { version = "5", features = ["otpauth"] } # recovery TOTP guardian (the farm uses the same crate)
 percent-encoding = "2"
+# The link to an allied hub; the handshake goes through reqwest.
+tokio-tungstenite = { version = "0.29", default-features = false }
 mdns-sd = "0.20" # LAN mode: `_wavvon._tcp.local` mDNS/DNS-SD advertisement
 rcgen = "0.14" # LAN mode: self-signed TLS cert generation for the fingerprint-pinning trust tier
 rustls-pemfile = "2" # LAN mode: re-derive a persisted self-signed cert's fingerprint on reload
@@ -78,7 +82,7 @@ wavvon-test-server = { path = "../test-server" }
 hkdf = "0.12"
 tokio = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
-tokio-tungstenite = "0.24"
+tokio-tungstenite = "0.29"
 futures-util = "0.3"
 
 [[test]]

@@ -186,12 +186,22 @@ async fn a_worn_crest_shows_with_the_member_as_policy_allows() {
         .json(&json!({ "enabled": true, "levels": [editor(0, "ORB9")] }))
         .await
         .assert_status_ok();
+    // Every member's list learns of the change from the socket, not a reload.
+    let mut events = server.state().chat_tx.subscribe();
+    let mut member_updated = move || loop {
+        let (_, json) = events.try_recv().expect("a member_updated frame");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        if v["type"] == "member_updated" {
+            return v;
+        }
+    };
     server
         .patch("/me")
         .authorization_bearer(&token)
         .json(&json!({ "crest_hub_url": HUB_URL }))
         .await
         .assert_status_ok();
+    assert_eq!(member_updated()["crest"]["text"], "ORB9");
 
     let crest_of = |list: serde_json::Value| {
         list.as_array()
@@ -217,6 +227,49 @@ async fn a_worn_crest_shows_with_the_member_as_policy_allows() {
         .await
         .json();
     assert_eq!(profile["crest"]["text"], "ORB9");
+
+    // The owner changes the look: a member already wearing it sees the new
+    // one at once, not after the next stale pass.
+    server
+        .put("/admin/crest")
+        .authorization_bearer(&owner)
+        .json(&json!({ "enabled": true, "levels": [editor(0, "NEW1")] }))
+        .await
+        .assert_status_ok();
+    let users: serde_json::Value = server
+        .get("/users")
+        .authorization_bearer(&owner)
+        .await
+        .json();
+    assert_eq!(crest_of(users)["text"], "NEW1");
+    // And open clients are told, without the member doing anything (#699).
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let redrawn = member_updated();
+    assert_eq!(redrawn["public_key"], pk);
+    assert_eq!(redrawn["crest"]["text"], "NEW1");
+
+    // With "allies", this hub's own crest still shows, with or without hub_url.
+    server
+        .put("/admin/crest/policy")
+        .authorization_bearer(&owner)
+        .json(&json!({ "policy": "allies" }))
+        .await
+        .assert_status_ok();
+    sqlx::query("DELETE FROM hub_settings WHERE key = 'hub_url'")
+        .execute(&server.state().db)
+        .await
+        .unwrap();
+    let users: serde_json::Value = server
+        .get("/users")
+        .authorization_bearer(&owner)
+        .await
+        .json();
+    assert_eq!(crest_of(users)["text"], "NEW1");
+    sqlx::query("INSERT INTO hub_settings (key, value) VALUES ('hub_url', $1)")
+        .bind(HUB_URL)
+        .execute(&server.state().db)
+        .await
+        .unwrap();
 
     for policy in [
         json!({ "policy": "none" }),
@@ -248,6 +301,9 @@ async fn a_worn_crest_shows_with_the_member_as_policy_allows() {
         .json(&json!({ "crest_hub_url": "" }))
         .await
         .assert_status_ok();
+    let cleared = member_updated();
+    assert!(cleared.as_object().unwrap().contains_key("crest"));
+    assert!(cleared["crest"].is_null());
     let users: serde_json::Value = server
         .get("/users")
         .authorization_bearer(&owner)

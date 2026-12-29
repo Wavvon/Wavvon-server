@@ -5,9 +5,7 @@
 
 use serde_json::json;
 use wavvon_hub::permissions::{user_permissions, MESSAGES_SEND};
-use wavvon_identity::{
-    recovery_attestation_signing_bytes, recovery_request_signing_bytes, Identity,
-};
+use wavvon_identity::Identity;
 
 use crate::common;
 
@@ -137,81 +135,6 @@ async fn banning_leaves_no_permissions() {
         .assert_status(axum::http::StatusCode::CREATED);
 
     assert_no_authority(&server, &member).await;
-}
-
-#[tokio::test]
-async fn recovery_moves_membership_and_leaves_the_old_key_empty() {
-    let server = common::setup().await;
-    let hub_pubkey = server.state().hub_identity.public_key_hex();
-    let owner = Identity::generate();
-    let owner_token = common::authenticate(&server, &owner).await;
-    let contact = Identity::generate();
-    common::authenticate(&server, &contact).await;
-    let old = Identity::generate();
-    let old_token = common::authenticate(&server, &old).await;
-    let new_key = Identity::generate();
-
-    server
-        .put("/recovery/contacts")
-        .authorization_bearer(&old_token)
-        .json(&json!({ "contacts": [contact.public_key_hex()], "threshold": 1 }))
-        .await
-        .assert_status_ok();
-
-    let proof = hex::encode(
-        new_key
-            .sign(&recovery_request_signing_bytes(
-                &hub_pubkey,
-                &old.public_key_hex(),
-                &new_key.public_key_hex(),
-            ))
-            .to_bytes(),
-    );
-    let resp = server
-        .post("/recovery/rotate-key")
-        .json(&json!({
-            "old_pubkey": old.public_key_hex(),
-            "new_pubkey": new_key.public_key_hex(),
-            "new_key_signature": proof,
-        }))
-        .await;
-    resp.assert_status(axum::http::StatusCode::CREATED);
-    let request_id = resp.json::<serde_json::Value>()["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let bundle = server
-        .get(&format!("/recovery/rotation-request/{request_id}"))
-        .await
-        .json::<serde_json::Value>();
-    let nonce = bundle["nonce"].as_str().unwrap().to_string();
-    let sig = hex::encode(
-        contact
-            .sign(&recovery_attestation_signing_bytes(
-                &hub_pubkey,
-                &old.public_key_hex(),
-                &new_key.public_key_hex(),
-                &nonce,
-            ))
-            .to_bytes(),
-    );
-    server
-        .post(&format!("/recovery/rotation-request/{request_id}/attest"))
-        .json(&json!({ "attester": contact.public_key_hex(), "signature": sig }))
-        .await
-        .assert_status_ok();
-    server
-        .post(&format!("/admin/recovery/{request_id}/approve"))
-        .authorization_bearer(&owner_token)
-        .await
-        .assert_status_ok();
-
-    assert_no_authority(&server, &old).await;
-    let perms = user_permissions(&server.state().db, &new_key.public_key_hex())
-        .await
-        .unwrap();
-    assert!(perms.has(MESSAGES_SEND), "the new key is the member now");
-    assert!(is_member(&server, &new_key).await);
 }
 
 async fn verify(

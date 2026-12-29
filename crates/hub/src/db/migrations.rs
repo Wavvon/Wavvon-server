@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 47;
+pub const SCHEMA_VERSION: i32 = 70;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1037,6 +1037,587 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
                 sqlx::query(sql).execute(&mut *conn).await?;
             }
         }
+        // `created_at` is whole seconds and the id is random, so DMs sent within
+        // one second had no stable order; insertion order breaks the tie.
+        48 => {
+            sqlx::query("ALTER TABLE dm_messages ADD COLUMN IF NOT EXISTS seq BIGSERIAL")
+                .execute(&mut *conn)
+                .await?;
+        }
+        // The clients an invite offers ("Open with..."), set by the hub admin.
+        // `address` is empty for an installed-app entry; `position` is the
+        // order the admin gave.
+        49 => {
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS invite_clients (
+                    id          TEXT PRIMARY KEY,
+                    name        TEXT NOT NULL,
+                    address     TEXT NOT NULL DEFAULT '',
+                    kind        TEXT NOT NULL,
+                    recommended BOOLEAN NOT NULL DEFAULT FALSE,
+                    position    BIGINT NOT NULL DEFAULT 0,
+                    created_at  BIGINT NOT NULL DEFAULT 0
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        50 => {
+            // Multi-device DMs: the canonical DH scalar is no longer handed to
+            // a paired device; pairing carries a history key instead.
+            for sql in [
+                "ALTER TABLE pairing_offers DROP COLUMN IF EXISTS wrapped_dh_seed_hex",
+                "ALTER TABLE pairing_offers ADD COLUMN IF NOT EXISTS wrapped_history_key_hex TEXT",
+                "ALTER TABLE pairing_offers ADD COLUMN IF NOT EXISTS history_sha256 TEXT",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
+        }
+        51 => {
+            // Device DM keys (multi-device-dms.md §3): one row per install, the
+            // verbatim signed record beside the columns the hub queries by.
+            // `max_idle_days` 0 is "never": a device that published no policy
+            // is never detached.
+            for sql in [
+                "CREATE TABLE IF NOT EXISTS device_keys (
+                    master_pubkey    TEXT NOT NULL,
+                    device_id        TEXT NOT NULL,
+                    signer_pubkey    TEXT NOT NULL,
+                    dh_pubkey_hex    TEXT NOT NULL,
+                    record_json      TEXT NOT NULL,
+                    issued_at        BIGINT NOT NULL,
+                    published_at     BIGINT NOT NULL,
+                    last_seen_at     BIGINT NOT NULL,
+                    detached_at      BIGINT,
+                    max_idle_days    INTEGER NOT NULL DEFAULT 0,
+                    idle_sequence    BIGINT NOT NULL DEFAULT 0,
+                    idle_policy_json TEXT,
+                    PRIMARY KEY (master_pubkey, device_id)
+                )",
+                "CREATE INDEX IF NOT EXISTS device_keys_signer ON device_keys (signer_pubkey)",
+                "CREATE TABLE IF NOT EXISTS device_retirements (
+                    master_pubkey   TEXT NOT NULL,
+                    device_id       TEXT NOT NULL,
+                    retired_at      BIGINT NOT NULL,
+                    retirement_json TEXT NOT NULL,
+                    registered_at   BIGINT NOT NULL,
+                    PRIMARY KEY (master_pubkey, device_id)
+                )",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
+        }
+        52 => {
+            // History transfer at pairing (multi-device-dms-plan.md §1): an
+            // opaque ciphertext bundle that outlives its offer by an hour and
+            // is deleted on first download.
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS pairing_history (
+                    pairing_token TEXT PRIMARY KEY,
+                    data          BYTEA NOT NULL,
+                    sha256        TEXT NOT NULL,
+                    expires_at    BIGINT NOT NULL
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        53 => {
+            // The canonical DH key is gone: DMs and voice use the device keys
+            // of `device_keys` (multi-device-dms.md). Nothing reads this table.
+            sqlx::query("DROP TABLE IF EXISTS dh_keys")
+                .execute(&mut *conn)
+                .await?;
+        }
+        54 => {
+            // Identity control (identity-control.md): the identity is a stable
+            // id, not a key derived from a phrase, and a signed control chain
+            // says who acts for it. No identity carries over (identity-control-
+            // rollout.md §1): rows written under the phrase-derived master are
+            // meaningless now, so they go, and so do the per-hub recovery
+            // contacts the guardians replace. Until 1.0 a step may be destructive.
+            // A database that already went through this step (a test rewinds
+            // `schema_version` and runs the steps again) has no old column to
+            // rename, and nothing left to clear.
+            for (table, column) in [
+                ("home_hub_designations", "master_pubkey"),
+                ("subkey_certs", "master_pubkey"),
+                ("subkey_revocations", "master_pubkey"),
+                ("prefs_blobs", "master_pubkey"),
+                ("pairing_offers", "master_pubkey"),
+                ("device_keys", "master_pubkey"),
+                ("device_retirements", "master_pubkey"),
+                ("users", "master_pubkey"),
+            ] {
+                let present: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                      WHERE table_schema = current_schema()
+                        AND table_name = $1 AND column_name = $2)",
+                )
+                .bind(table)
+                .bind(column)
+                .fetch_one(&mut *conn)
+                .await?;
+                if !present {
+                    continue;
+                }
+                if table != "users" {
+                    sqlx::query(&format!("DELETE FROM {table}"))
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} RENAME COLUMN {column} TO identity_id"
+                ))
+                .execute(&mut *conn)
+                .await?;
+            }
+            for ddl in [
+                "ALTER TABLE home_hub_designations ADD COLUMN IF NOT EXISTS control_seq BIGINT NOT NULL DEFAULT 0",
+                "ALTER TABLE subkey_certs ADD COLUMN IF NOT EXISTS control_seq BIGINT NOT NULL DEFAULT 0",
+                "ALTER TABLE subkey_revocations ADD COLUMN IF NOT EXISTS control_seq BIGINT NOT NULL DEFAULT 0",
+                "ALTER TABLE prefs_blobs ADD COLUMN IF NOT EXISTS signer_pubkey TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE prefs_blobs ADD COLUMN IF NOT EXISTS signer_cert_json TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE pairing_offers ADD COLUMN IF NOT EXISTS control_seq BIGINT NOT NULL DEFAULT 0",
+                "ALTER TABLE pairing_offers ADD COLUMN IF NOT EXISTS head_hash TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE device_retirements ADD COLUMN IF NOT EXISTS control_seq BIGINT NOT NULL DEFAULT 0",
+                "CREATE TABLE IF NOT EXISTS identity_control (
+                    identity_id TEXT NOT NULL,
+                    sequence    BIGINT NOT NULL,
+                    kind        TEXT NOT NULL,
+                    record_json TEXT NOT NULL,
+                    record_hash TEXT NOT NULL,
+                    received_at BIGINT NOT NULL,
+                    PRIMARY KEY (identity_id, sequence)
+                )",
+                "CREATE TABLE IF NOT EXISTS controller_candidates (
+                    identity_id      TEXT NOT NULL,
+                    candidate_pubkey TEXT NOT NULL,
+                    candidate_json   TEXT NOT NULL,
+                    expires_at       BIGINT NOT NULL,
+                    PRIMARY KEY (identity_id, candidate_pubkey)
+                )",
+                "DROP TABLE IF EXISTS rotation_attestations",
+                "DROP TABLE IF EXISTS key_rotation_requests",
+                "DROP TABLE IF EXISTS recovery_contacts",
+                "DROP TABLE IF EXISTS recovery_settings",
+            ] {
+                sqlx::query(ddl).execute(&mut *conn).await?;
+            }
+        }
+        55 => {
+            // Recovery by guardians (identity-recovery-flow.md §2): the signed
+            // policy, and the requests a home hub runs or hears of with their
+            // proofs, vouch and cancels. A request row is keyed by its hash;
+            // `state` is open, cancelled, void, completed or expired.
+            for ddl in [
+                "CREATE TABLE IF NOT EXISTS recovery_policies (
+                    identity_id TEXT PRIMARY KEY,
+                    sequence    BIGINT NOT NULL,
+                    control_seq BIGINT NOT NULL,
+                    policy_json TEXT NOT NULL,
+                    policy_hash TEXT NOT NULL,
+                    updated_at  BIGINT NOT NULL
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_phrase_keys (
+                    phrase_pubkey TEXT NOT NULL,
+                    identity_id   TEXT NOT NULL,
+                    PRIMARY KEY (phrase_pubkey, identity_id)
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_requests (
+                    request_hash      TEXT PRIMARY KEY,
+                    identity_id       TEXT NOT NULL,
+                    request_id        TEXT NOT NULL,
+                    request_json      TEXT NOT NULL,
+                    running_hub       TEXT NOT NULL,
+                    based_on_seq      BIGINT NOT NULL,
+                    policy_hash       TEXT NOT NULL,
+                    opened_at         BIGINT NOT NULL,
+                    wait_seconds      BIGINT NOT NULL,
+                    received_at       BIGINT NOT NULL,
+                    clock_started_at  BIGINT,
+                    announced_json    TEXT NOT NULL DEFAULT '[]',
+                    announce_attempts INTEGER NOT NULL DEFAULT 0,
+                    state             TEXT NOT NULL DEFAULT 'open',
+                    locked            BOOLEAN NOT NULL DEFAULT FALSE,
+                    UNIQUE (identity_id, request_id)
+                )",
+                "CREATE INDEX IF NOT EXISTS recovery_requests_open
+                    ON recovery_requests (identity_id, state)",
+                "CREATE TABLE IF NOT EXISTS recovery_proofs (
+                    request_hash TEXT NOT NULL,
+                    factor_id    TEXT NOT NULL,
+                    proof_json   TEXT NOT NULL,
+                    received_at  BIGINT NOT NULL,
+                    PRIMARY KEY (request_hash, factor_id)
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_vouches (
+                    request_hash TEXT PRIMARY KEY,
+                    vouch_json   TEXT NOT NULL,
+                    vouched_at   BIGINT NOT NULL
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_cancels (
+                    request_hash TEXT PRIMARY KEY,
+                    identity_id  TEXT NOT NULL,
+                    cancel_json  TEXT NOT NULL,
+                    received_at  BIGINT NOT NULL
+                )",
+            ] {
+                sqlx::query(ddl).execute(&mut *conn).await?;
+            }
+        }
+        56 => {
+            // Guardian factors (identity-recovery-guardians.md §2): the TOTP
+            // secret every home hub holds, the passkey credentials registered
+            // here, the private friend table, and an admin's decisions.
+            for ddl in [
+                "CREATE TABLE IF NOT EXISTS recovery_totp (
+                    identity_id TEXT NOT NULL,
+                    factor_id   TEXT NOT NULL,
+                    secret      TEXT NOT NULL,
+                    last_step   BIGINT NOT NULL DEFAULT 0,
+                    state       TEXT NOT NULL DEFAULT 'pending',
+                    holders_json TEXT NOT NULL DEFAULT '[]',
+                    created_at  BIGINT NOT NULL,
+                    PRIMARY KEY (identity_id, factor_id)
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_totp_attempts (
+                    request_hash TEXT NOT NULL,
+                    factor_id    TEXT NOT NULL,
+                    wrong        INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (request_hash, factor_id)
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_passkeys (
+                    identity_id       TEXT NOT NULL,
+                    credential_id_hex TEXT NOT NULL,
+                    rp_id             TEXT NOT NULL,
+                    alg               INTEGER NOT NULL,
+                    public_key_hex    TEXT NOT NULL,
+                    created_at        BIGINT NOT NULL,
+                    PRIMARY KEY (identity_id, credential_id_hex)
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_passkey_registrations (
+                    token        TEXT PRIMARY KEY,
+                    identity_id  TEXT NOT NULL,
+                    challenge_hex TEXT NOT NULL,
+                    rp_id        TEXT NOT NULL,
+                    expires_at   BIGINT NOT NULL
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_friend_guardians (
+                    identity_id      TEXT NOT NULL,
+                    commitment       TEXT NOT NULL,
+                    friend_id        TEXT NOT NULL,
+                    salt             TEXT NOT NULL,
+                    friend_hubs_json TEXT NOT NULL DEFAULT '[]',
+                    acceptance_json  TEXT NOT NULL,
+                    PRIMARY KEY (identity_id, commitment)
+                )",
+                "CREATE TABLE IF NOT EXISTS recovery_admin_decisions (
+                    request_hash TEXT NOT NULL,
+                    factor_id    TEXT NOT NULL,
+                    decision     TEXT NOT NULL,
+                    decided_by   TEXT NOT NULL,
+                    decided_at   BIGINT NOT NULL,
+                    PRIMARY KEY (request_hash, factor_id)
+                )",
+            ] {
+                sqlx::query(ddl).execute(&mut *conn).await?;
+            }
+        }
+        57 => {
+            // Finding an identity by a discoverable passkey on the recover
+            // screen (identity-recovery-flow.md §1): one row per ceremony,
+            // the identity ids it found once the page has reported.
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS recovery_passkey_lookups (
+                    token         TEXT PRIMARY KEY,
+                    challenge_hex TEXT NOT NULL,
+                    rp_id         TEXT NOT NULL,
+                    expires_at    BIGINT NOT NULL,
+                    found_json    TEXT
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        58 => {
+            // Proofs and cancels this hub owes the other home hubs, kept until
+            // each one has taken them (identity-recovery-flow.md §1).
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS recovery_outbox (
+                    id          BIGSERIAL PRIMARY KEY,
+                    target_url  TEXT NOT NULL,
+                    identity_id TEXT NOT NULL,
+                    kind        TEXT NOT NULL,
+                    request_id  TEXT,
+                    body_json   TEXT NOT NULL,
+                    attempts    INTEGER NOT NULL DEFAULT 0,
+                    next_at     BIGINT NOT NULL,
+                    created_at  BIGINT NOT NULL
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+            sqlx::query("CREATE INDEX IF NOT EXISTS recovery_outbox_next ON recovery_outbox (next_at)")
+                .execute(&mut *conn)
+                .await?;
+        }
+        59 => {
+            // Marks the cached crest that is this hub's own, so a change by
+            // the owner reaches it even when no hub_url is configured.
+            sqlx::query(
+                "ALTER TABLE crest_remote ADD COLUMN IF NOT EXISTS is_self BOOLEAN NOT NULL DEFAULT FALSE",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        60 => {
+            // A member of an allied hub votes in a shared channel's poll,
+            // creates an event there and answers one, and has no users row
+            // here, as a forum author from there has none. Such an event's
+            // cards go out under the hub that relayed it (`relayed_by`), headed
+            // by the member's name as that hub gave it (`relayed_label`).
+            // Whoever may post in a shared channel may also make an event
+            // there, as a member at home may by default.
+            for sql in [
+                "ALTER TABLE poll_votes DROP CONSTRAINT IF EXISTS poll_votes_user_pubkey_fkey",
+                "ALTER TABLE hub_events DROP CONSTRAINT IF EXISTS hub_events_creator_pubkey_fkey",
+                "ALTER TABLE event_rsvps DROP CONSTRAINT IF EXISTS event_rsvps_user_pubkey_fkey",
+                "ALTER TABLE hub_events ADD COLUMN IF NOT EXISTS relayed_by TEXT",
+                "ALTER TABLE hub_events ADD COLUMN IF NOT EXISTS relayed_label TEXT",
+                "INSERT INTO channel_alliance_overwrites
+                     (channel_id, alliance_id, role_id, permission, allow, created_at)
+                 SELECT channel_id, alliance_id, role_id, 'events.create', TRUE, created_at
+                 FROM channel_alliance_overwrites
+                 WHERE permission = 'messages.send' AND allow
+                 ON CONFLICT DO NOTHING",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
+        }
+        61 => {
+            // A member of an allied hub sends a sticker from their own hub's
+            // packs, which is external to the hub owning the channel: whoever
+            // may post in a shared channel may also do that, as @everyone may
+            // at home (Wavvon-server#719).
+            sqlx::query(
+                "INSERT INTO channel_alliance_overwrites
+                     (channel_id, alliance_id, role_id, permission, allow, created_at)
+                 SELECT channel_id, alliance_id, role_id, 'stickers.external', TRUE, created_at
+                 FROM channel_alliance_overwrites
+                 WHERE permission = 'messages.send' AND allow
+                 ON CONFLICT DO NOTHING",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        62 => {
+            // The last channel list each ally gave, so a down ally's channels
+            // stay listed as unreachable rather than vanish (Wavvon-server#729).
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS alliance_peer_channels (
+                     alliance_id TEXT NOT NULL,
+                     hub_public_key TEXT NOT NULL,
+                     channels TEXT NOT NULL,
+                     fetched_at BIGINT NOT NULL,
+                     PRIMARY KEY (alliance_id, hub_public_key)
+                 )",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        63 => {
+            // Friend operations travel between home hubs (Wavvon-server#733):
+            // the requester of a row is no longer always a local user, the
+            // recipient's side caches who asked and from where, and an outbox
+            // carries each operation until the other hub answers.
+            sqlx::query("ALTER TABLE friends DROP CONSTRAINT IF EXISTS friends_user_a_fkey")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("ALTER TABLE friends ADD COLUMN IF NOT EXISTS requester_name TEXT")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query("ALTER TABLE friends ADD COLUMN IF NOT EXISTS requester_hub_url TEXT")
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS friend_outbox (
+                     id TEXT PRIMARY KEY,
+                     recipient_hub_url TEXT NOT NULL,
+                     payload TEXT NOT NULL,
+                     attempts INTEGER NOT NULL DEFAULT 0,
+                     next_attempt_at BIGINT NOT NULL,
+                     last_error TEXT,
+                     created_at BIGINT NOT NULL
+                 )",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        64 => {
+            // The name a DM peer has on the hub that delivers for them
+            // (Wavvon-server#736). It belongs to the conversation, not to
+            // `users`: a name there says the person has a profile on this hub.
+            sqlx::query(
+                "ALTER TABLE conversation_members ADD COLUMN IF NOT EXISTS display_name TEXT",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        65 => {
+            // The way back (identity-recovery-flow.md §4): the policy, the home
+            // hub list and the friend table a recovery needed before the last
+            // change, kept for 30 days.
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS recovery_way_backs (
+                    identity_id  TEXT NOT NULL,
+                    base_hash    TEXT NOT NULL,
+                    policy_hash  TEXT NOT NULL,
+                    based_on_seq BIGINT NOT NULL,
+                    policy_json  TEXT NOT NULL,
+                    list_json    TEXT NOT NULL,
+                    friends_json TEXT NOT NULL,
+                    phrase_keys  TEXT[] NOT NULL,
+                    until        BIGINT NOT NULL,
+                    PRIMARY KEY (identity_id, base_hash, policy_hash)
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        66 => {
+            // Once a change came after a request, it stays one from before
+            // that change, whatever is saved here later.
+            sqlx::query(
+                "ALTER TABLE recovery_requests
+                    ADD COLUMN IF NOT EXISTS earlier BOOLEAN NOT NULL DEFAULT FALSE",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        67 => {
+            // The home hubs of people met on other hubs, as last verified.
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS met_home_hubs (
+                    identity_id TEXT PRIMARY KEY,
+                    hubs_json   TEXT NOT NULL,
+                    updated_at  BIGINT NOT NULL
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        68 => {
+            // Recoveries a member here is asked to approve as a friend, sent on
+            // every connection: the member may be offline when one starts.
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS recovery_approval_requests (
+                    friend_id    TEXT NOT NULL,
+                    request_hash TEXT NOT NULL,
+                    identity_id  TEXT NOT NULL,
+                    body_json    TEXT NOT NULL,
+                    received_at  BIGINT NOT NULL,
+                    PRIMARY KEY (friend_id, request_hash)
+                )",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        69 => {
+            // The poll a card message is of (#766).
+            sqlx::query("ALTER TABLE messages ADD COLUMN IF NOT EXISTS poll_id TEXT")
+                .execute(&mut *conn)
+                .await?;
+        }
+        70 => {
+            // What a visitor writes is stored as theirs, with the allied hub it
+            // came through (#775). NULL is this hub, as in posts.author_hub.
+            for table in ["messages", "polls", "hub_events"] {
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS author_hub TEXT"
+                ))
+                .execute(&mut *conn)
+                .await?;
+            }
+            // Who is in a shared channel is in its member list; there is no
+            // separate consent to be found by allies.
+            for drop in [
+                "ALTER TABLE alliances DROP COLUMN IF EXISTS people_visible",
+                "ALTER TABLE users DROP COLUMN IF EXISTS findable_by_allies",
+                "ALTER TABLE hub_events DROP COLUMN IF EXISTS relayed_by",
+                "ALTER TABLE hub_events DROP COLUMN IF EXISTS relayed_label",
+            ] {
+                sqlx::query(drop).execute(&mut *conn).await?;
+            }
+            // A visitor could not share a screen or a camera before, so no
+            // owner has decided about it: whoever may join a room may, as a
+            // member may.
+            for perm in [VOICE_SCREEN_SHARE, VOICE_CAMERA] {
+                sqlx::query(
+                    "INSERT INTO channel_alliance_overwrites
+                         (channel_id, alliance_id, role_id, permission, allow, created_at)
+                     SELECT channel_id, alliance_id, role_id, $1, TRUE, created_at
+                     FROM channel_alliance_overwrites
+                     WHERE permission = 'voice.join' AND allow
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(perm)
+                .execute(&mut *conn)
+                .await?;
+            }
+            // A visit is to one room, and someone may have two open.
+            for change in [
+                "DELETE FROM alliance_voice_visitors",
+                "ALTER TABLE alliance_voice_visitors DROP CONSTRAINT IF EXISTS alliance_voice_visitors_pkey",
+                "ALTER TABLE alliance_voice_visitors ADD PRIMARY KEY (subject_pubkey, channel_id)",
+            ] {
+                sqlx::query(change).execute(&mut *conn).await?;
+            }
+            // The list now carries the grants too; an ally sends it again.
+            sqlx::query("DELETE FROM alliance_peer_channels")
+                .execute(&mut *conn)
+                .await?;
+            // A member's choice for a channel that has no row here.
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS allied_channel_visibility (
+                     user_public_key TEXT NOT NULL,
+                     channel_id      TEXT NOT NULL,
+                     shown           BOOLEAN NOT NULL,
+                     PRIMARY KEY (user_public_key, channel_id)
+                 )",
+            )
+            .execute(&mut *conn)
+            .await?;
+            // Only that there is one: the message stays on the ally's hub. Ids
+            // come from the same sequence, so both lists page as one.
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS allied_notifications (
+                     id BIGINT PRIMARY KEY DEFAULT nextval('notifications_id_seq'),
+                     recipient TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     hub_public_key TEXT NOT NULL,
+                     channel_id TEXT NOT NULL,
+                     message_id TEXT NOT NULL,
+                     sender TEXT NOT NULL,
+                     created_at BIGINT NOT NULL,
+                     UNIQUE (recipient, message_id)
+                 )",
+            )
+            .execute(&mut *conn)
+            .await?;
+            // The allied hubs' people who may read something here: a hub that
+            // is down does not present them, and they are still its members.
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS allied_people (
+                     hub_public_key TEXT NOT NULL,
+                     public_key     TEXT NOT NULL,
+                     person         TEXT NOT NULL,
+                     PRIMARY KEY (hub_public_key, public_key)
+                 )",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
         _ => unreachable!("no schema step {version}"),
     }
     Ok(())
@@ -1219,10 +1800,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
     )
     .execute(pool)
     .await?;
-
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_users_master_pubkey ON users(master_pubkey)")
-        .execute(pool)
-        .await?;
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS sessions (
@@ -2205,17 +2782,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS dh_keys (
-            pubkey        TEXT PRIMARY KEY,
-            dh_pubkey_hex TEXT NOT NULL,
-            signature_hex TEXT NOT NULL,
-            published_at  BIGINT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-
     // =======================================================================
     // Multi-device, recovery & certifications (identity infrastructure)
     // =======================================================================
@@ -2298,8 +2864,7 @@ async fn baseline(pool: &PgPool) -> Result<()> {
             cert_json       TEXT,
             wrapped_key_hex TEXT,
             created_at      BIGINT NOT NULL,
-            updated_at      BIGINT NOT NULL,
-            wrapped_dh_seed_hex TEXT -- ECIES-wrapped canonical DH scalar (Mechanism A)
+            updated_at      BIGINT NOT NULL
         )",
     )
     .execute(pool)
@@ -2310,56 +2875,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
             pubkey       TEXT PRIMARY KEY,
             profile_json TEXT NOT NULL,
             updated_at   BIGINT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS recovery_settings (
-            owner_pubkey TEXT PRIMARY KEY,
-            threshold    BIGINT NOT NULL DEFAULT 1,
-            created_at   BIGINT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS recovery_contacts (
-            owner_pubkey   TEXT NOT NULL,
-            contact_pubkey TEXT NOT NULL,
-            created_at     BIGINT NOT NULL,
-            PRIMARY KEY (owner_pubkey, contact_pubkey)
-        )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS key_rotation_requests (
-            id         TEXT PRIMARY KEY,
-            old_pubkey TEXT NOT NULL,
-            new_pubkey TEXT NOT NULL,
-            reason     TEXT,
-            status     TEXT NOT NULL DEFAULT 'pending',
-            created_at BIGINT NOT NULL,
-            decided_at BIGINT,
-            decided_by TEXT,
-            nonce              TEXT -- binds a contact attestation to one request
-        )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS rotation_attestations (
-            id              TEXT PRIMARY KEY,
-            request_id      TEXT NOT NULL,
-            attester_pubkey TEXT NOT NULL,
-            signature       TEXT NOT NULL,
-            attested_at     BIGINT NOT NULL,
-            UNIQUE (request_id, attester_pubkey)
         )",
     )
     .execute(pool)
@@ -2866,28 +3381,6 @@ async fn baseline(pool: &PgPool) -> Result<()> {
     let _ = sqlx::query("ALTER TABLE bans ADD COLUMN expires_at BIGINT")
         .execute(pool)
         .await;
-
-    // An alliance voice visitor publishes its DH key here and has, on
-    // purpose, no `users` row — so a key tied to `users` could never be
-    // stored, nobody could wrap a voice key for a visitor, and the room was
-    // silent for them. Pre-1.0, so the constraint simply goes.
-    sqlx::query("ALTER TABLE dh_keys DROP CONSTRAINT IF EXISTS dh_keys_pubkey_fkey")
-        .execute(pool)
-        .await?;
-
-    // Alliance member discovery (alliance-member-discovery.md §2): two consent
-    // switches, both off. The alliance one is the manager's, the member one is
-    // the person's; a member is listed to allies only when both are on.
-    let _ = sqlx::query(
-        "ALTER TABLE alliances ADD COLUMN people_visible BOOLEAN NOT NULL DEFAULT FALSE",
-    )
-    .execute(pool)
-    .await;
-    let _ = sqlx::query(
-        "ALTER TABLE users ADD COLUMN findable_by_allies BOOLEAN NOT NULL DEFAULT FALSE",
-    )
-    .execute(pool)
-    .await;
 
     let _ = sqlx::query("ALTER TABLE invites ADD COLUMN grant_role_id TEXT REFERENCES roles(id)")
         .execute(pool)

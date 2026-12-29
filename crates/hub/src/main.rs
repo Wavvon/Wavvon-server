@@ -63,6 +63,18 @@ fn print_help() {
     println!("Environment variables override hub.toml values.");
 }
 
+/// The commands dispatched once the settings are loaded. Anything else would
+/// start a hub, which a mistyped command must not do.
+fn is_command(first: &str, second: Option<&str>) -> bool {
+    match first {
+        "db" => second == Some("move"),
+        _ => matches!(
+            first,
+            "migrate" | "backup" | "restore" | "rotate-key" | "update" | "admin"
+        ),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Fast-path CLI flags that don't need settings or logging.
@@ -97,6 +109,11 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+    }
+
+    if let Some(cmd) = first_arg.filter(|a| !is_command(a, args.get(2).map(String::as_str))) {
+        eprintln!("Unknown command: {cmd}\nRun `wavvon-hub --help` for the list.");
+        std::process::exit(2);
     }
 
     let settings = match wavvon_hub::settings::load() {
@@ -185,4 +202,17 @@ async fn main() -> Result<()> {
     }
 
     serve::run(settings, otlp_provider).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_command;
+
+    #[test]
+    fn a_mistyped_command_does_not_start_a_hub() {
+        assert!(is_command("admin", Some("users")));
+        assert!(is_command("db", Some("move")));
+        assert!(!is_command("db", None));
+        assert!(!is_command("set-owner", Some("ab")));
+    }
 }

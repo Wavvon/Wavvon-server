@@ -57,6 +57,11 @@ async fn poll_happy_path() {
     let poll_id = poll["id"].as_str().unwrap().to_string();
     assert_eq!(poll["question"], "Best raid night?");
     assert_eq!(poll["max_choices"], 1);
+    // One shape for the options everywhere (Wavvon-server#718).
+    assert_eq!(
+        poll["options"][1],
+        json!({ "id": "sat", "text": "Saturday" })
+    );
 
     // GET /polls/:id — no votes yet, totals should be empty / zero
     let resp = server
@@ -190,6 +195,49 @@ async fn poll_card_sender_is_creator() {
     );
     let zero = "00000000000000000000000000000000000000000000000000000000000000000000";
     assert_ne!(card["sender"].as_str().unwrap(), zero);
+}
+
+/// Two polls with the same question, made at once: only the id on the card
+/// tells which is which.
+#[tokio::test]
+async fn each_poll_card_names_its_own_poll() {
+    let server = common::setup().await;
+    let token = common::authenticate(&server, &Identity::generate()).await;
+    let channel_id = create_channel(&server, &token).await;
+
+    let mut made = Vec::new();
+    for _ in 0..2 {
+        let resp = server
+            .post(&format!("/channels/{channel_id}/polls"))
+            .add_header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "question": "Pizza?",
+                "options": [{ "id": "y", "text": "Yes" }, { "id": "n", "text": "No" }],
+            }))
+            .await;
+        resp.assert_status(axum::http::StatusCode::CREATED);
+        made.push(resp.json::<Value>()["id"].as_str().unwrap().to_string());
+    }
+
+    let cards: Value = server
+        .get(&format!("/channels/{channel_id}/messages"))
+        .add_header("Authorization", format!("Bearer {token}"))
+        .await
+        .json();
+    let mut named: Vec<String> = cards
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            m["poll_id"]
+                .as_str()
+                .expect("card names no poll")
+                .to_string()
+        })
+        .collect();
+    named.sort();
+    made.sort();
+    assert_eq!(named, made);
 }
 
 /// Non-creator without admin cannot delete a poll.

@@ -8,6 +8,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 
+use crate::auth::channel_caller::ChannelCaller;
 use crate::auth::middleware::AuthUser;
 use crate::permissions::{self, CHANNELS_PERMISSIONS};
 use crate::state::AppState;
@@ -235,6 +236,10 @@ pub struct MyChannelPermissionsResponse {
     /// `is_admin` against the wildcard; ownership is a property now
     /// (permissions.md §1.1) and the field says which.
     pub is_owner: bool,
+    /// Asked through an allied hub by a member of this one: they write here as
+    /// themselves, so what is relayed for them is only reading and voice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member_of_owner: bool,
 }
 
 /// GET /channels/:id/my-permissions
@@ -246,20 +251,27 @@ pub struct MyChannelPermissionsResponse {
 /// enforce the real checks per action.
 pub async fn get_my_channel_permissions(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(channel_id): Path<String>,
 ) -> Result<Json<MyChannelPermissionsResponse>, (StatusCode, String)> {
     require_channel_exists(&state.db, &channel_id).await?;
 
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
     let is_owner = perms.is_owner;
     let mut permissions: Vec<String> = perms.effective.into_iter().collect();
     permissions.sort();
+    let member_of_owner =
+        user.visitor.is_some() && permissions::is_member(&state.db, &user.public_key).await?;
+    if member_of_owner {
+        // Voice is not relayed: they hold a session of their own there.
+        permissions.retain(|p| p == permissions::MESSAGES_READ || p.starts_with("voice."));
+    }
 
     Ok(Json(MyChannelPermissionsResponse {
         channel_id,
         permissions,
         is_owner,
+        member_of_owner,
     }))
 }
 

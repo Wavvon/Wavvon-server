@@ -142,3 +142,35 @@ async fn any_authenticated_user_can_list_icons() {
         .json();
     assert_eq!(list.as_array().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn unsafe_svg_is_refused() {
+    let server = common::setup().await;
+    let owner = Identity::generate();
+    let token = common::authenticate(&server, &owner).await;
+
+    let bad = [
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><circle r="1"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)"><circle r="1"/></a></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div/></foreignObject></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><use href="https://evil.example/x.svg#a"/></svg>"#,
+        "<div>not an svg</div>",
+        r#"<svg><!-- --!><img src=x onerror=alert(1)> --></svg>"#,
+        r#"<svg><?x ><img src=x onerror=alert(1)> ?></svg>"#,
+        r#"<svg><rect style="fill:url(#a);stroke:url(https://evil.example/t)"/></svg>"#,
+        r#"<svg><rect style="fill:u&#114;l(https://evil.example/t)"/></svg>"#,
+        r#"<svg><rect style="fill:\75rl(https://evil.example/t)"/></svg>"#,
+        r#"<svg><!-- harmless --><circle r="1"/></svg>"#,
+        r#"<svg><![CDATA[x]]></svg>"#,
+        r#"<svg><title>a &amp; b</title></svg>"#,
+    ];
+    for svg in bad {
+        server
+            .post("/hub/icons")
+            .authorization_bearer(&token)
+            .json(&json!({ "name": "Bad", "svg_content": svg }))
+            .await
+            .assert_status(axum::http::StatusCode::BAD_REQUEST);
+    }
+}

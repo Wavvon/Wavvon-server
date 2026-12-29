@@ -1,7 +1,7 @@
 //! Optional static web-client serving.
 //!
-//! When `WAVVON_WEB_CLIENT_DIR` is set the hub serves a pre-built SPA from
-//! that directory at the root.  All named API routes take precedence; only
+//! When `WAVVON_WEB_CLIENT` names a client the hub serves that pre-built SPA
+//! from its directory at the root.  All named API routes take precedence; only
 //! requests that fall through to the axum fallback reach this handler.
 //!
 //! SPA fallback rule (critical for API 404 semantics):
@@ -42,12 +42,12 @@ impl WebClientConfig {
     pub fn load(dir: impl Into<PathBuf>) -> anyhow::Result<Self> {
         let dir = dir.into();
         if !dir.exists() {
-            anyhow::bail!("WAVVON_WEB_CLIENT_DIR '{}' does not exist", dir.display());
+            anyhow::bail!("WAVVON_WEB_CLIENT '{}' does not exist", dir.display());
         }
         let index_path = dir.join("index.html");
         let raw = std::fs::read(&index_path).map_err(|e| {
             anyhow::anyhow!(
-                "WAVVON_WEB_CLIENT_DIR: cannot read '{}': {e}",
+                "WAVVON_WEB_CLIENT: cannot read '{}': {e}",
                 index_path.display()
             )
         })?;

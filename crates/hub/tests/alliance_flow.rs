@@ -6,15 +6,25 @@ use wavvon_hub::routes::alliance_models::*;
 use wavvon_hub::routes::chat_models::{ChannelResponse, MessageResponse};
 use wavvon_hub::server;
 use wavvon_hub::state::AppState;
-use wavvon_identity::{DhKeyRecord, Identity};
+use wavvon_identity::Identity;
 
 use crate::common;
 
 async fn start_hub(name: &str) -> (String, Arc<AppState>, common::TestDbGuard) {
+    start_hub_with(name, false).await
+}
+
+/// `allow_private`: the hub may fetch from loopback, as it must to stream an
+/// allied hub's file when both run on 127.0.0.1.
+async fn start_hub_with(
+    name: &str,
+    allow_private: bool,
+) -> (String, Arc<AppState>, common::TestDbGuard) {
     let (db, guard) = self::common::create_test_db().await;
 
     let state = Arc::new(AppState {
         hub_name: name.to_string(),
+        allow_private_webhooks: allow_private,
         ..common::base_state(db)
     });
 
@@ -23,6 +33,8 @@ async fn start_hub(name: &str) -> (String, Arc<AppState>, common::TestDbGuard) {
     let port = listener.local_addr().unwrap().port();
     let url = format!("http://127.0.0.1:{port}");
 
+    wavvon_hub::allied::guest::spawn(state.clone());
+    wavvon_hub::allied::members::spawn_watch(state.clone());
     tokio::spawn(async move {
         axum::serve(
             listener,
@@ -191,6 +203,7 @@ async fn two_hubs_form_alliance() {
         .unwrap();
     assert_eq!(resp.status(), 200);
 
+    linked(&hub_a_url, &token_a, &alliance.id, &b_channel.id).await;
     // Hub A: List shared channels -- should now include both raids (local)
     // and guild-chat (federated from Hub B).
     let shared: Vec<SharedChannelResponse> = client
@@ -225,20 +238,14 @@ async fn two_hubs_form_alliance() {
     // Hub A: read alliance-channel messages via the proxy. The channel belongs
     // to Hub B; Hub A federates the read and returns Hub B's messages.
     let resp = client
-        .get(format!(
-            "{hub_a_url}/alliances/{}/channels/{}/messages",
-            alliance.id, b_channel.id
-        ))
+        .get(format!("{hub_a_url}/channels/{}/messages", b_channel.id))
         .bearer_auth(&token_a)
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
     let messages: Vec<MessageResponse> = client
-        .get(format!(
-            "{hub_a_url}/alliances/{}/channels/{}/messages",
-            alliance.id, b_channel.id
-        ))
+        .get(format!("{hub_a_url}/channels/{}/messages", b_channel.id))
         .bearer_auth(&token_a)
         .send()
         .await
@@ -250,13 +257,9 @@ async fn two_hubs_form_alliance() {
     assert_eq!(messages[0].content, "wipe at 3");
 
     // Hub A: send a message to Hub B's #guild-chat via the alliance proxy.
-    // It should land on Hub B with a [user via hub-a] prefix preserving
-    // attribution since federation auth is hub-level.
+    // It lands on Hub B as theirs.
     let resp = client
-        .post(format!(
-            "{hub_a_url}/alliances/{}/channels/{}/messages",
-            alliance.id, b_channel.id
-        ))
+        .post(format!("{hub_a_url}/channels/{}/messages", b_channel.id))
         .bearer_auth(&token_a)
         .json(&json!({ "content": "from hub A" }))
         .send()
@@ -279,11 +282,8 @@ async fn two_hubs_form_alliance() {
         .iter()
         .find(|m| m.content.contains("from hub A"))
         .expect("proxied message should land on Hub B");
-    assert!(
-        proxied.content.contains("via hub-a"),
-        "expected attribution prefix in {:?}",
-        proxied.content
-    );
+    assert_eq!(proxied.content, "from hub A");
+    assert_eq!(proxied.sender, user_a.public_key_hex());
 }
 
 // ---------------------------------------------------------------------------
@@ -544,6 +544,18 @@ async fn create_channel(
         .unwrap()
 }
 
+/// Waits until the hub at `url` hears from the ally that shares `channel_id`.
+async fn linked(url: &str, token: &str, alliance_id: &str, channel_id: &str) {
+    let client = reqwest::Client::new();
+    common::eventually("the ally's channel to be listed", || async {
+        get_shared_channels(&client, url, token, alliance_id)
+            .await
+            .iter()
+            .any(|c| c.channel_id == channel_id && !c.unreachable)
+    })
+    .await;
+}
+
 async fn get_shared_channels(
     client: &reqwest::Client,
     hub_url: &str,
@@ -694,7 +706,7 @@ async fn share_category_includes_live_descendants_and_unshare_drops_subtree() {
 #[tokio::test]
 async fn two_hubs_alliance_descendant_message_via_federation() {
     let (hub_a_url, _hub_a_state, _hub_a_guard) = start_hub("hub-a").await;
-    let (hub_b_url, _hub_b_state, _hub_b_guard) = start_hub("hub-b").await;
+    let (hub_b_url, _hub_b_state, _hub_b_guard) = start_hub_with("hub-b", true).await;
     let client = reqwest::Client::new();
 
     let user_a = Identity::generate();
@@ -771,6 +783,7 @@ async fn two_hubs_alliance_descendant_message_via_federation() {
 
     // Hub B: the merged view should include the descendant channel, even
     // though only the root category was ever explicitly shared.
+    linked(&hub_b_url, &token_b, &alliance.id, &descendant.id).await;
     let shared = get_shared_channels(&client, &hub_b_url, &token_b, &alliance.id).await;
     let descendant_entry = shared
         .iter()
@@ -779,27 +792,82 @@ async fn two_hubs_alliance_descendant_message_via_federation() {
     assert_eq!(descendant_entry.channel_type, "text");
     assert!(!descendant_entry.is_category);
 
-    // Files uploaded to Hub B cannot ride the text-only hop to Hub A: refused,
-    // not posted without them.
+    // An id Hub A never issued is refused by Hub A, not posted without it.
     let resp = client
-        .post(format!(
-            "{hub_b_url}/alliances/{}/channels/{}/messages",
-            alliance.id, descendant.id
-        ))
+        .post(format!("{hub_b_url}/channels/{}/messages", descendant.id))
         .bearer_auth(&token_b)
         .json(&json!({ "content": "with a file", "attachment_ids": ["some-upload"] }))
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 400);
+    assert!(resp.status().is_client_error(), "{}", resp.status());
+
+    // A file sent through Hub B goes on to Hub A, which keeps it; the
+    // message relayed after it carries it, and Hub B serves it to its member.
+    let form = reqwest::multipart::Form::new()
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(b"wipe at 45%, see log".to_vec()).file_name("log.txt"),
+        )
+        .text("as_file", "true");
+    let resp = client
+        .post(format!("{hub_b_url}/channels/{}/upload", descendant.id))
+        .bearer_auth(&token_b)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+    let upload: serde_json::Value = resp.json().await.unwrap();
+    let upload_id = upload["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        upload["url"],
+        format!("/alliances/{}/uploads/{upload_id}", alliance.id)
+    );
+    let resp = client
+        .post(format!("{hub_b_url}/channels/{}/messages", descendant.id))
+        .bearer_auth(&token_b)
+        .json(&json!({ "content": "the log", "attachment_ids": [upload_id] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+    let on_a: Vec<MessageResponse> = client
+        .get(format!("{hub_a_url}/channels/{}/messages", descendant.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(on_a.len(), 1);
+    assert_eq!(on_a[0].attachments.len(), 1);
+    assert_eq!(on_a[0].attachments[0].id, upload_id);
+    let served = client
+        .get(format!("{hub_b_url}{}", upload["url"].as_str().unwrap()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.status(), 200);
+    assert_eq!(&served.bytes().await.unwrap()[..], b"wipe at 45%, see log");
+    // A file for a channel no member hub owns goes nowhere.
+    let resp = client
+        .post(format!("{hub_b_url}/channels/no-such-channel/upload"))
+        .bearer_auth(&token_b)
+        .multipart(reqwest::multipart::Form::new().part(
+            "file",
+            reqwest::multipart::Part::bytes(b"x".to_vec()).file_name("x.txt"),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "{}", resp.status());
 
     // Hub B: post a message on the descendant channel via the alliance
     // proxy. Hub B doesn't own it, so this federates to Hub A.
     let resp = client
-        .post(format!(
-            "{hub_b_url}/alliances/{}/channels/{}/messages",
-            alliance.id, descendant.id
-        ))
+        .post(format!("{hub_b_url}/channels/{}/messages", descendant.id))
         .bearer_auth(&token_b)
         .json(&json!({ "content": "wiped at 45%" }))
         .send()
@@ -817,15 +885,12 @@ async fn two_hubs_alliance_descendant_message_via_federation() {
         .json()
         .await
         .unwrap();
-    assert_eq!(messages.len(), 1);
-    assert!(messages[0].content.contains("wiped at 45%"));
+    assert_eq!(messages.len(), 2);
+    assert!(messages.iter().any(|m| m.content.contains("wiped at 45%")));
 
     // Hub B: read it back through the alliance proxy too.
     let messages: Vec<MessageResponse> = client
-        .get(format!(
-            "{hub_b_url}/alliances/{}/channels/{}/messages",
-            alliance.id, descendant.id
-        ))
+        .get(format!("{hub_b_url}/channels/{}/messages", descendant.id))
         .bearer_auth(&token_b)
         .send()
         .await
@@ -833,8 +898,260 @@ async fn two_hubs_alliance_descendant_message_via_federation() {
         .json()
         .await
         .unwrap();
-    assert_eq!(messages.len(), 1);
-    assert!(messages[0].content.contains("wiped at 45%"));
+    assert_eq!(messages.len(), 2);
+    assert!(messages.iter().any(|m| m.content.contains("wiped at 45%")));
+    // The file reads through Hub B, never pointing its member at Hub A.
+    let with_file = messages.iter().find(|m| !m.attachments.is_empty()).unwrap();
+    assert!(with_file.attachments[0]
+        .url
+        .starts_with(&format!("/alliances/{}/uploads/", alliance.id)));
+}
+
+/// A sticker crosses the alliance like a file: a member of Hub B asks Hub B,
+/// which has Hub A (owning the channel) hold it; the message relayed after it
+/// carries it, and its bytes read through Hub B.
+#[tokio::test]
+async fn a_sticker_goes_to_an_allied_channel_and_reads_through_the_members_hub() {
+    // Hub A fetches a sticker from Hub B too, both on loopback.
+    let (hub_a_url, _a, _ga) = start_hub_with("hub-a-sticker", true).await;
+    let (hub_b_url, _b, _gb) = start_hub_with("hub-b-sticker", true).await;
+    let client = reqwest::Client::new();
+    let token_a = authenticate_user(&hub_a_url, &Identity::generate()).await;
+    let token_b = authenticate_user(&hub_b_url, &Identity::generate()).await;
+
+    let alliance = create_alliance_named(&client, &hub_a_url, &token_a, "Sticker Pact").await;
+    let channel = create_channel(&client, &hub_a_url, &token_a, json!({ "name": "lobby" })).await;
+    let resp = client
+        .post(format!("{hub_a_url}/alliances/{}/channels", alliance.id))
+        .bearer_auth(&token_a)
+        .json(&json!({ "channel_id": channel.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let invite: AllianceInviteResponse = client
+        .post(format!("{hub_a_url}/alliances/{}/invite", alliance.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{hub_b_url}/alliances/join"))
+        .bearer_auth(&token_b)
+        .json(&json!({
+            "inviter_hub_url": hub_a_url,
+            "alliance_id": alliance.id,
+            "invite_token": invite.token,
+            "own_hub_url": hub_b_url,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    // Hub A publishes a sticker in a pack of its own.
+    let pack: serde_json::Value = client
+        .post(format!("{hub_a_url}/stickers/packs"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "name": "pact" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let img = image::RgbaImage::from_fn(32, 32, |x, y| {
+        image::Rgba([7, 9, ((x + y) % 256) as u8, 255])
+    });
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let resp = client
+        .post(format!(
+            "{hub_a_url}/stickers/packs/{}/stickers",
+            pack["id"].as_str().unwrap()
+        ))
+        .bearer_auth(&token_a)
+        .multipart(reqwest::multipart::Form::new().text("name", "wave").part(
+            "file",
+            reqwest::multipart::Part::bytes(png).file_name("wave.png"),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+    let published: serde_json::Value = resp.json().await.unwrap();
+    let sha = published["sha256"].as_str().unwrap().to_string();
+
+    // A member of Hub B has Hub A hold it, through Hub B.
+    let resp = client
+        .post(format!("{hub_b_url}/channels/{}/stickers", channel.id))
+        .bearer_auth(&token_b)
+        .json(&json!({ "sha256": sha, "origin_hub_url": hub_a_url }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    let held: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        held["url"],
+        format!("/alliances/{}/stickers/{sha}", alliance.id)
+    );
+
+    let resp = client
+        .post(format!("{hub_b_url}/channels/{}/messages", channel.id))
+        .bearer_auth(&token_b)
+        .json(&json!({ "content": "", "sticker_id": held["id"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+
+    let on_a: Vec<serde_json::Value> = client
+        .get(format!("{hub_a_url}/channels/{}/messages", channel.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(on_a.len(), 1);
+    assert_eq!(on_a[0]["sticker"]["sha256"], sha);
+
+    let via_b: Vec<serde_json::Value> = client
+        .get(format!("{hub_b_url}/channels/{}/messages", channel.id))
+        .bearer_auth(&token_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let url = via_b[0]["sticker"]["url"].as_str().unwrap().to_string();
+    assert_eq!(url, format!("/alliances/{}/stickers/{sha}", alliance.id));
+    // Hub A's own sticker names Hub A as its origin, so a reader who saves it
+    // does not take Hub B for a hub that holds it.
+    assert_eq!(via_b[0]["sticker"]["origin_hub_url"], hub_a_url.as_str());
+    let served = client
+        .get(format!("{hub_b_url}{url}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.status(), 200);
+    let direct = client
+        .get(format!("{hub_a_url}/stickers/{sha}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.bytes().await.unwrap(), direct.bytes().await.unwrap());
+
+    // A member of Hub B sends one of Hub B's own stickers: external to Hub A,
+    // and allowed by the share's defaults as it is to @everyone at home.
+    let pack_b: serde_json::Value = client
+        .post(format!("{hub_b_url}/stickers/packs"))
+        .bearer_auth(&token_b)
+        .json(&json!({ "name": "home" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let img = image::RgbaImage::from_fn(32, 32, |x, y| {
+        image::Rgba([200, ((x * y) % 256) as u8, 40, 255])
+    });
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let resp = client
+        .post(format!(
+            "{hub_b_url}/stickers/packs/{}/stickers",
+            pack_b["id"].as_str().unwrap()
+        ))
+        .bearer_auth(&token_b)
+        .multipart(reqwest::multipart::Form::new().text("name", "berry").part(
+            "file",
+            reqwest::multipart::Part::bytes(png).file_name("berry.png"),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+    let berry: serde_json::Value = resp.json().await.unwrap();
+    let berry_sha = berry["sha256"].as_str().unwrap().to_string();
+    assert_ne!(berry_sha, sha);
+    let resp = client
+        .post(format!("{hub_b_url}/channels/{}/stickers", channel.id))
+        .bearer_auth(&token_b)
+        .json(&json!({ "sha256": berry_sha, "origin_hub_url": hub_b_url, "name": "berry" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    let held_berry: serde_json::Value = resp.json().await.unwrap();
+    let resp = client
+        .post(format!("{hub_b_url}/channels/{}/messages", channel.id))
+        .bearer_auth(&token_b)
+        .json(&json!({ "content": "", "sticker_id": held_berry["id"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+    let on_a: Vec<serde_json::Value> = client
+        .get(format!("{hub_a_url}/channels/{}/messages", channel.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let last = on_a
+        .iter()
+        .find(|m| m["sticker"]["sha256"] == berry_sha.as_str());
+    assert_eq!(
+        last.expect("Hub B's sticker reached Hub A")["sticker"]["name"],
+        "berry"
+    );
+
+    // An id Hub A never issued is refused by Hub A; a hash nothing holds reads
+    // as missing through Hub B.
+    let resp = client
+        .post(format!("{hub_b_url}/channels/{}/messages", channel.id))
+        .bearer_auth(&token_b)
+        .json(&json!({ "content": "", "sticker_id": "no-such-sticker" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "{}", resp.status());
+    let missing = client
+        .get(format!(
+            "{hub_b_url}/alliances/{}/stickers/{}",
+            alliance.id,
+            "0".repeat(64)
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    // A sticker for a channel no member hub owns goes nowhere.
+    let resp = client
+        .post(format!(
+            "{hub_b_url}/alliances/{}/channels/no-such-channel/stickers",
+            alliance.id
+        ))
+        .bearer_auth(&token_b)
+        .json(&json!({ "sha256": sha, "origin_hub_url": hub_a_url }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "{}", resp.status());
 }
 
 /// An alliance channel pages like a local one, both on the owning hub and
@@ -899,10 +1216,7 @@ async fn alliance_channel_messages_page_locally_and_through_federation() {
     for (hub_url, token) in [(&hub_a_url, &token_a), (&hub_b_url, &token_b)] {
         let page = |query: String| {
             let client = client.clone();
-            let url = format!(
-                "{hub_url}/alliances/{}/channels/{}/messages?{query}",
-                alliance.id, channel.id
-            );
+            let url = format!("{hub_url}/channels/{}/messages?{query}", channel.id);
             let token = token.clone();
             async move {
                 client
@@ -928,7 +1242,122 @@ async fn alliance_channel_messages_page_locally_and_through_federation() {
 }
 
 #[tokio::test]
-async fn share_banner_channel_lists_type_but_rejects_messages() {
+async fn alliance_channel_messages_carry_the_quote_and_the_sticker() {
+    let (hub_a_url, hub_a_state, _hub_a_guard) = start_hub("hub-a-quote").await;
+    let (hub_b_url, _hub_b_state, _hub_b_guard) = start_hub("hub-b-quote").await;
+    let client = reqwest::Client::new();
+
+    let user_a = Identity::generate();
+    let token_a = authenticate_user(&hub_a_url, &user_a).await;
+    let user_b = Identity::generate();
+    let token_b = authenticate_user(&hub_b_url, &user_b).await;
+
+    let alliance = create_alliance_named(&client, &hub_a_url, &token_a, "Quote Pact").await;
+    let channel = create_channel(&client, &hub_a_url, &token_a, json!({ "name": "chat" })).await;
+    let resp = client
+        .post(format!("{hub_a_url}/alliances/{}/channels", alliance.id))
+        .bearer_auth(&token_a)
+        .json(&json!({ "channel_id": channel.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let invite: AllianceInviteResponse = client
+        .post(format!("{hub_a_url}/alliances/{}/invite", alliance.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{hub_b_url}/alliances/join"))
+        .bearer_auth(&token_b)
+        .json(&json!({
+            "inviter_hub_url": hub_a_url,
+            "alliance_id": alliance.id,
+            "invite_token": invite.token,
+            "own_hub_url": hub_b_url,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let post = |body: serde_json::Value| {
+        let client = client.clone();
+        let url = format!("{hub_a_url}/channels/{}/messages", channel.id);
+        let token = token_a.clone();
+        async move {
+            let resp = client
+                .post(url)
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 201);
+            resp.json::<MessageResponse>().await.unwrap()
+        }
+    };
+    let parent = post(json!({ "content": "the question" })).await;
+    post(json!({ "content": "the answer", "reply_to": parent.id })).await;
+    let sticky = post(json!({ "content": "" })).await;
+    // A sticker message, written the way a send leaves it: the bytes are
+    // not needed to read the reference back.
+    let now = 1_700_000_000_i64;
+    sqlx::query(
+        "INSERT INTO stickers (id, sha256, name, mime, size_bytes, width, height, uploader, created_at, last_used_at)
+         VALUES ('stk1', $1, 'wave', 'image/webp', 10, 64, 64, $2, $3, $3)",
+    )
+    .bind("ab".repeat(32))
+    .bind(user_a.public_key_hex())
+    .bind(now)
+    .execute(&hub_a_state.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE messages SET sticker_id = 'stk1' WHERE id = $1")
+        .bind(&sticky.id)
+        .execute(&hub_a_state.db)
+        .await
+        .unwrap();
+
+    for (hub_url, token) in [(&hub_a_url, &token_a), (&hub_b_url, &token_b)] {
+        let page: Vec<MessageResponse> = client
+            .get(format!("{hub_url}/channels/{}/messages", channel.id))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let answer = page.iter().find(|m| m.content == "the answer").unwrap();
+        let quote = answer
+            .reply_to
+            .as_ref()
+            .unwrap_or_else(|| panic!("the quote, read from {hub_url}"));
+        assert_eq!(quote.message_id, parent.id);
+        assert_eq!(quote.content_preview, "the question");
+        let sticker = page
+            .iter()
+            .find(|m| m.id == sticky.id)
+            .and_then(|m| m.sticker.as_ref())
+            .unwrap_or_else(|| panic!("the sticker, read from {hub_url}"));
+        assert_eq!(sticker.name, "wave");
+        // Read through the alliance, the bytes come through the reader's own hub.
+        let expected = if hub_url == &hub_a_url {
+            format!("/stickers/{}", "ab".repeat(32))
+        } else {
+            format!("/alliances/{}/stickers/{}", alliance.id, "ab".repeat(32))
+        };
+        assert_eq!(sticker.url, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_shared_banner_is_listed_with_its_type() {
     let (hub_url, _hub_state, _hub_guard) = start_hub("hub-a").await;
     let client = reqwest::Client::new();
 
@@ -969,38 +1398,13 @@ async fn share_banner_channel_lists_type_but_rejects_messages() {
     assert_eq!(resp.status(), 200);
 
     let shared = get_shared_channels(&client, &hub_url, &token, &alliance.id).await;
+    assert_eq!(
+        shared[0].look.banner_url.as_deref(),
+        Some("https://example.com/banner.png")
+    );
     assert_eq!(shared.len(), 1);
     assert_eq!(shared[0].channel_type, "banner");
     assert!(!shared[0].is_category);
-
-    // Posting to a banner channel through the alliance endpoint is rejected.
-    let resp = client
-        .post(format!(
-            "{hub_url}/alliances/{}/channels/{}/messages",
-            alliance.id, banner.id
-        ))
-        .bearer_auth(&token)
-        .json(&json!({ "content": "hello" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 400);
-
-    // Reading messages on a non-message space returns an empty list rather
-    // than erroring.
-    let messages: Vec<MessageResponse> = client
-        .get(format!(
-            "{hub_url}/alliances/{}/channels/{}/messages",
-            alliance.id, banner.id
-        ))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(messages.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,6 +1481,7 @@ async fn alliance_with_shared_voice_channel(
         .unwrap();
     assert_eq!(resp.status(), 200, "hub B should join the alliance");
 
+    linked(hub_b_url, &token_b, &alliance.id, &channel.id).await;
     (alliance.id, channel.id, token_b, user_b.public_key_hex())
 }
 
@@ -1192,6 +1597,38 @@ async fn a_member_of_an_allied_hub_is_admitted_as_a_voice_visitor() {
         .unwrap();
     assert_eq!(info.status(), 200, "a visitor must be able to read /info");
 
+    // A browser client opens its socket with a ticket, not the token in the URL.
+    let ticket = client
+        .post(format!("{hub_a_url}/ws/ticket"))
+        .bearer_auth(&visitor_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ticket.status(),
+        200,
+        "a visitor must be able to take a socket ticket"
+    );
+
+    // The room's raised hands and stage, which every participant sees: in its
+    // own room, not in another (Wavvon-clients#1064).
+    for path in ["raise-hands", "voice-pins"] {
+        let own = client
+            .get(format!("{hub_a_url}/channels/{channel_id}/{path}"))
+            .bearer_auth(&visitor_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(own.status(), 200, "{path} of the visited room");
+        let other = client
+            .get(format!("{hub_a_url}/channels/not-this-room/{path}"))
+            .bearer_auth(&visitor_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(other.status(), 403, "{path} of another room");
+    }
+
     for path in ["/users", "/channels", "/conversations", "/me"] {
         let resp = client
             .get(format!("{hub_a_url}{path}"))
@@ -1238,27 +1675,22 @@ async fn a_visitor_token_cannot_read_this_hubs_members() {
         .unwrap();
     let visitor_token = session["token"].as_str().unwrap();
 
-    // The DH-key routes are on the allowlist because E2E voice keys are wrapped
-    // to each recipient — a visitor that cannot publish its own key can be
-    // heard by nobody, and one that cannot read others' hears nobody.
-    let put = client
-        .put(format!("{hub_a_url}/identity/me/dh-key"))
-        .bearer_auth(visitor_token)
-        .json(&json!({ "dh_public_key": "00".repeat(32) }))
-        .send()
-        .await
-        .unwrap();
-    assert_ne!(
-        put.status(),
-        403,
-        "publishing a DH key is what makes the visitor audible"
-    );
+    for path in ["/users", "/channels", "/conversations"] {
+        let resp = client
+            .get(format!("{hub_a_url}{path}"))
+            .bearer_auth(visitor_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "{path} must be closed to a visitor");
+    }
 }
 
-/// A visitor has no `users` row, and its DH key has to be stored anyway:
-/// voice keys are wrapped to each recipient's key on the hub the room is on.
+/// A visitor has no `users` row and publishes nothing: its device record
+/// travels inside `voice_join`, the hub checks the chain, and the roster hands
+/// it to the room's peers. A forged one is refused.
 #[tokio::test]
-async fn a_visitor_publishes_its_dh_key_where_the_room_is() {
+async fn a_visitor_joins_with_its_device_record_and_nothing_is_published() {
     let (hub_a_url, _hub_a_state, _ga) = start_hub("hub-a").await;
     let (hub_b_url, _hub_b_state, _gb) = start_hub("hub-b").await;
     let client = reqwest::Client::new();
@@ -1284,61 +1716,87 @@ async fn a_visitor_publishes_its_dh_key_where_the_room_is() {
         .unwrap();
     let visitor_token = session["token"].as_str().unwrap();
 
-    let pk = user_b.public_key_hex();
-    let (_, dh_pub) = user_b.dh_keypair();
-    let dh_hex = hex::encode(dh_pub.as_bytes());
-    let sig = hex::encode(
-        user_b
-            .sign(&DhKeyRecord::signing_bytes(&pk, &dh_hex))
-            .to_bytes(),
+    // The visitor's identity lives on another hub, so this hub holds no chain
+    // for it: the chain travels beside the record. The visitor signs with the
+    // key of its session.
+    use crate::device_keys_flow::{Owner, T0};
+    let owner = Owner::new();
+    let cert = owner.cert_for(&user_b.public_key_hex(), "visitor");
+    let (_, dh_pub) = wavvon_identity::dm::generate_device_dh_keypair();
+    let device_id = wavvon_identity::dm::generate_device_id();
+    let dh_pub = hex::encode(dh_pub);
+    let sb = wavvon_identity::DeviceKeyRecord::signing_bytes(
+        &owner.id,
+        &device_id,
+        &user_b.public_key_hex(),
+        &dh_pub,
+        "visitor",
+        T0,
     );
-    let put = client
-        .put(format!("{hub_a_url}/identity/{pk}/dh-key"))
-        .bearer_auth(visitor_token)
-        .json(&json!({ "dh_pubkey_hex": dh_hex, "signature_hex": sig }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(put.status(), 200, "{}", put.text().await.unwrap());
+    let record = serde_json::to_value(wavvon_identity::DeviceKeyRecord {
+        identity_id: owner.id.clone(),
+        device_id,
+        signer_pubkey: user_b.public_key_hex(),
+        dh_pubkey_hex: dh_pub,
+        label: "visitor".into(),
+        issued_at: T0,
+        signer_cert: cert,
+        signature: hex::encode(user_b.sign(&sb).to_bytes()),
+    })
+    .unwrap();
+    let chain = serde_json::to_value(owner.records()).unwrap();
+    let mut forged = record.clone();
+    forged["dh_pubkey_hex"] = json!("dd".repeat(32));
 
-    let got: serde_json::Value = client
-        .get(format!("{hub_a_url}/identity/{pk}/dh-key"))
-        .bearer_auth(visitor_token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(got["dh_pubkey_hex"], dh_hex);
-
-    // And the room lets them in: a visitor holds no roles here, so a role
-    // gate on the join would refuse every visitor there could ever be.
     use futures_util::{SinkExt, StreamExt};
     let ws_url = format!(
         "{}/ws?token={visitor_token}",
         hub_a_url.replace("http://", "ws://")
     );
-    let (ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
-    let (mut tx, mut rx) = ws.split();
-    tx.send(tokio_tungstenite::tungstenite::Message::Text(
-        json!({ "type": "voice_join", "channel_id": channel_id }).to_string(),
-    ))
-    .await
-    .unwrap();
-    let reply = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(raw))) = rx.next().await {
-                let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
-                if matches!(v["type"].as_str(), Some("voice_joined") | Some("error")) {
-                    return v;
+    let join = |record: serde_json::Value| {
+        let ws_url = ws_url.clone();
+        let channel_id = channel_id.clone();
+        let chain = chain.clone();
+        async move {
+            let (ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+            tx.send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({ "type": "voice_join", "channel_id": channel_id, "device_record": record, "device_chain": chain })
+                    .to_string().into(),
+            ))
+            .await
+            .unwrap();
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(raw))) =
+                        rx.next().await
+                    {
+                        let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                        if matches!(v["type"].as_str(), Some("voice_joined") | Some("error")) {
+                            return v;
+                        }
+                    }
                 }
-            }
+            })
+            .await
+            .expect("no voice_joined or error within 10s");
+            (reply, tx, rx)
         }
-    })
-    .await
-    .expect("no voice_joined or error within 10s");
+    };
+
+    let (refused, _tx, _rx) = join(forged).await;
+    assert_eq!(refused["type"], "error", "{refused}");
+
+    let (reply, _tx2, _rx2) = join(record.clone()).await;
     assert_eq!(reply["type"], "voice_joined", "{reply}");
+    let me = reply["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["public_key"] == user_b.public_key_hex())
+        .expect("the visitor is in its own roster");
+    assert_eq!(me["device_record"], record, "peers get the record inline");
+    assert_eq!(me["device_chain"], chain, "and the chain it verifies under");
 }
 
 /// Hub A re-resolves the channel against its own shared set and never trusts
@@ -1939,240 +2397,6 @@ async fn editing_the_alliance_roles_needs_the_alliance_grant() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 403);
-}
-
-/// What a visitor can do through the relay is what the channel grants: write
-/// where the base role may, moderate only where a vouched role may.
-#[tokio::test]
-async fn a_relayed_message_and_its_deletion_follow_the_alliance_grants() {
-    let (hub_a_url, _hub_a_state, _ga) = start_hub("hub-a").await;
-    let (hub_b_url, _hub_b_state, _gb) = start_hub("hub-b").await;
-    let client = reqwest::Client::new();
-
-    let user_a = Identity::generate();
-    let user_b = Identity::generate();
-    let (alliance_id, _voice, token_b, visitor_pk) =
-        alliance_with_shared_voice_channel(&hub_a_url, &hub_b_url, &user_a, &user_b).await;
-    let token_a = authenticate_user(&hub_a_url, &user_a).await;
-    let base = format!("alleati-{alliance_id}");
-
-    let text = create_channel(&client, &hub_a_url, &token_a, json!({ "name": "piste" })).await;
-    assert_eq!(
-        client
-            .post(format!("{hub_a_url}/alliances/{alliance_id}/channels"))
-            .bearer_auth(&token_a)
-            .json(&json!({ "channel_id": text.id }))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        200
-    );
-
-    let send = |content: &str| {
-        let client = client.clone();
-        let url = format!(
-            "{hub_b_url}/alliances/{alliance_id}/channels/{}/messages",
-            text.id
-        );
-        let token = token_b.clone();
-        let body = json!({ "content": content });
-        async move {
-            client
-                .post(url)
-                .bearer_auth(token)
-                .json(&body)
-                .send()
-                .await
-                .unwrap()
-        }
-    };
-
-    // A fresh share is writable by the base role.
-    let resp = send("ciao").await;
-    assert_eq!(resp.status(), 201);
-    let first: MessageResponse = resp.json().await.unwrap();
-
-    // Revoking messages.send from the base role closes it.
-    assert_eq!(
-        set_channel_grant(
-            &client,
-            &hub_a_url,
-            &token_a,
-            &text.id,
-            &base,
-            &["messages.read"],
-            &["messages.send"]
-        )
-        .await
-        .status(),
-        200
-    );
-    assert_eq!(send("no").await.status(), 403);
-
-    // A role holder gets it back, because hub B vouches for the role.
-    let role = create_alliance_role(&client, &hub_b_url, &token_b, &alliance_id, "Pilota").await;
-    let role_id = role["id"].as_str().unwrap().to_string();
-    client
-        .put(format!(
-            "{hub_b_url}/alliances/{alliance_id}/roles/{role_id}/holders/{visitor_pk}"
-        ))
-        .bearer_auth(&token_b)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        set_channel_grant(
-            &client,
-            &hub_a_url,
-            &token_a,
-            &text.id,
-            &role_id,
-            &["messages.send"],
-            &[]
-        )
-        .await
-        .status(),
-        200
-    );
-    assert_eq!(send("sono pilota").await.status(), 201);
-
-    // Deleting someone else's message needs messages.manage for the role.
-    let own = client
-        .post(format!("{hub_a_url}/channels/{}/messages", text.id))
-        .bearer_auth(&token_a)
-        .json(&json!({ "content": "del proprietario" }))
-        .send()
-        .await
-        .unwrap()
-        .json::<MessageResponse>()
-        .await
-        .unwrap();
-    let delete = |id: &str| {
-        let client = client.clone();
-        let url = format!(
-            "{hub_b_url}/alliances/{alliance_id}/channels/{}/messages/{id}",
-            text.id
-        );
-        let token = token_b.clone();
-        async move { client.delete(url).bearer_auth(token).send().await.unwrap() }
-    };
-    assert_eq!(
-        delete(&own.id).await.status(),
-        403,
-        "refused by the owning hub"
-    );
-    assert_eq!(
-        set_channel_grant(
-            &client,
-            &hub_a_url,
-            &token_a,
-            &text.id,
-            &role_id,
-            &["messages.send", "messages.manage"],
-            &[]
-        )
-        .await
-        .status(),
-        200
-    );
-    assert_eq!(delete(&own.id).await.status(), 204);
-    let _ = first;
-}
-
-/// A read the channel does not grant the alliance's roles is the owning hub's
-/// refusal, and the visitor's hub passes it on as one: a 403 with a code the
-/// client can show, never a 502 that makes the partner look broken.
-#[tokio::test]
-async fn a_refused_relayed_read_is_passed_on_with_its_code() {
-    let (hub_a_url, _hub_a_state, _ga) = start_hub("hub-a").await;
-    let (hub_b_url, _hub_b_state, _gb) = start_hub("hub-b").await;
-    let client = reqwest::Client::new();
-
-    let user_a = Identity::generate();
-    let user_b = Identity::generate();
-    let (alliance_id, _voice, token_b, _visitor_pk) =
-        alliance_with_shared_voice_channel(&hub_a_url, &hub_b_url, &user_a, &user_b).await;
-    let token_a = authenticate_user(&hub_a_url, &user_a).await;
-    let base = format!("alleati-{alliance_id}");
-
-    let text = create_channel(&client, &hub_a_url, &token_a, json!({ "name": "chiusa" })).await;
-    let forum = create_channel(
-        &client,
-        &hub_a_url,
-        &token_a,
-        json!({ "name": "guide", "channel_type": "forum" }),
-    )
-    .await;
-    for id in [&text.id, &forum.id] {
-        let resp = client
-            .post(format!("{hub_a_url}/alliances/{alliance_id}/channels"))
-            .bearer_auth(&token_a)
-            .json(&json!({ "channel_id": id }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-    }
-    let post: serde_json::Value = client
-        .post(format!("{hub_a_url}/channels/{}/posts", forum.id))
-        .bearer_auth(&token_a)
-        .json(&json!({ "title": "Leggimi", "body": "o no" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let post_id = post["summary"]["id"]
-        .as_str()
-        .or(post["id"].as_str())
-        .unwrap()
-        .to_string();
-
-    let relayed = [
-        format!(
-            "{hub_b_url}/alliances/{alliance_id}/channels/{}/messages",
-            text.id
-        ),
-        format!(
-            "{hub_b_url}/alliances/{alliance_id}/channels/{}/posts",
-            forum.id
-        ),
-        format!(
-            "{hub_b_url}/alliances/{alliance_id}/channels/{}/posts/{post_id}",
-            forum.id
-        ),
-    ];
-
-    // A fresh share is readable by the base role.
-    for url in &relayed {
-        let resp = client.get(url).bearer_auth(&token_b).send().await.unwrap();
-        assert_eq!(resp.status(), 200, "{url}");
-    }
-
-    for id in [&text.id, &forum.id] {
-        let resp = set_channel_grant(
-            &client,
-            &hub_a_url,
-            &token_a,
-            id,
-            &base,
-            &[],
-            &["messages.read"],
-        )
-        .await;
-        assert_eq!(resp.status(), 200);
-    }
-    for url in &relayed {
-        let resp = client.get(url).bearer_auth(&token_b).send().await.unwrap();
-        assert_eq!(resp.status(), 403, "{url}");
-        assert_eq!(
-            resp.text().await.unwrap(),
-            "alliance_read_not_granted",
-            "{url}"
-        );
-    }
 }
 
 /// A visitor has no `users` row here by design, so the plain roster lookup
@@ -2851,10 +3075,7 @@ async fn a_peer_session_that_ended_is_replaced_not_reused() {
 
     let read = || {
         let client = client.clone();
-        let url = format!(
-            "{hub_a_url}/alliances/{}/channels/{}/messages",
-            alliance.id, b_channel.id
-        );
+        let url = format!("{hub_a_url}/channels/{}/messages", b_channel.id);
         let token = token_a.clone();
         async move {
             client
@@ -3136,6 +3357,14 @@ async fn a_pushed_invite_names_the_members_and_counts_shared_channels() {
     )
     .await;
 
+    // Hub A knows hub B's channels before it counts them.
+    common::eventually("hub B's channels to reach hub A", || async {
+        !get_shared_channels(&client, &hub_a_url, &token_a, &alliance.id)
+            .await
+            .iter()
+            .all(|c| c.hub_name == "hub-a")
+    })
+    .await;
     // Hub A pushes an invite to hub C.
     let resp = client
         .post(format!("{hub_a_url}/alliances/{}/push-invite", alliance.id))
@@ -3253,4 +3482,215 @@ async fn pushed_invite_names_are_optional_and_bounded() {
     assert_eq!(rows.len(), 1);
     assert!(rows[0]["member_hub_names"].is_null());
     assert!(rows[0]["shared_channel_count"].is_null());
+}
+
+#[tokio::test]
+async fn an_allys_rename_reaches_the_other_members() {
+    let (hub_a_url, _a, _ga) = start_hub("hub-a-rename").await;
+    let (hub_b_url, state_b, _gb) = start_hub("hub-b-rename").await;
+    let client = reqwest::Client::new();
+    let token_a = authenticate_user(&hub_a_url, &Identity::generate()).await;
+    let token_b = authenticate_user(&hub_b_url, &Identity::generate()).await;
+    let alliance = create_alliance_named(&client, &hub_a_url, &token_a, "Rename Pact").await;
+    let invite: AllianceInviteResponse = client
+        .post(format!("{hub_a_url}/alliances/{}/invite", alliance.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{hub_b_url}/alliances/join"))
+        .bearer_auth(&token_b)
+        .json(&json!({
+            "inviter_hub_url": hub_a_url,
+            "alliance_id": alliance.id,
+            "invite_token": invite.token,
+            "own_hub_url": hub_b_url,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let info: serde_json::Value = client
+        .get(format!("{hub_a_url}/info"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key_a = info["public_key"].as_str().unwrap().to_string();
+    let name_on_b = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT hub_name FROM alliance_members WHERE hub_public_key = $1",
+        )
+        .bind(&key_a)
+        .fetch_one(&state_b.db)
+        .await
+        .unwrap()
+    };
+    let before = name_on_b().await;
+
+    let resp = client
+        .patch(format!("{hub_a_url}/hub"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "name": "Hub Alpha" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    assert_eq!(name_on_b().await, before, "nothing pushes the rename");
+
+    wavvon_hub::alliance_names_worker::refresh_ally_names(&state_b).await;
+    assert_eq!(name_on_b().await, "Hub Alpha");
+}
+
+#[tokio::test]
+async fn a_hub_that_joins_after_a_rename_learns_the_new_name() {
+    let (hub_a_url, state_a, _ga) = start_hub("hub-a-late").await;
+    let (hub_c_url, state_c, _gc) = start_hub("hub-c-late").await;
+    let client = reqwest::Client::new();
+    let token_a = authenticate_user(&hub_a_url, &Identity::generate()).await;
+    let token_c = authenticate_user(&hub_c_url, &Identity::generate()).await;
+    let alliance = create_alliance_named(&client, &hub_a_url, &token_a, "Late Pact").await;
+
+    let resp = client
+        .patch(format!("{hub_a_url}/hub"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "name": "Hub Alpha" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "{}", resp.text().await.unwrap());
+    let own: String =
+        sqlx::query_scalar("SELECT hub_name FROM alliance_members WHERE hub_public_key = $1")
+            .bind(state_a.hub_identity.public_key_hex())
+            .fetch_one(&state_a.db)
+            .await
+            .unwrap();
+    assert_eq!(own, "Hub Alpha", "a hub's own row follows its name");
+
+    let invite: AllianceInviteResponse = client
+        .post(format!("{hub_a_url}/alliances/{}/invite", alliance.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{hub_c_url}/alliances/join"))
+        .bearer_auth(&token_c)
+        .json(&json!({
+            "inviter_hub_url": hub_a_url,
+            "alliance_id": alliance.id,
+            "invite_token": invite.token,
+            "own_hub_url": hub_c_url,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let on_c: String =
+        sqlx::query_scalar("SELECT hub_name FROM alliance_members WHERE hub_public_key = $1")
+            .bind(state_a.hub_identity.public_key_hex())
+            .fetch_one(&state_c.db)
+            .await
+            .unwrap();
+    assert_eq!(on_c, "Hub Alpha");
+}
+
+#[tokio::test]
+async fn an_owner_hub_that_does_not_answer_is_unreachable_not_gone() {
+    let (hub_a_url, state_a, _ga) = start_hub("hub-a-down").await;
+    let (hub_b_url, state_b, _gb) = start_hub("hub-b-down").await;
+    let client = reqwest::Client::new();
+    let token_a = authenticate_user(&hub_a_url, &Identity::generate()).await;
+    let token_b = authenticate_user(&hub_b_url, &Identity::generate()).await;
+    let alliance = create_alliance_named(&client, &hub_a_url, &token_a, "Down Pact").await;
+    let channel =
+        create_channel(&client, &hub_a_url, &token_a, json!({ "name": "war-room" })).await;
+    let resp = client
+        .post(format!("{hub_a_url}/alliances/{}/channels", alliance.id))
+        .bearer_auth(&token_a)
+        .json(&json!({ "channel_id": channel.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let invite: AllianceInviteResponse = client
+        .post(format!("{hub_a_url}/alliances/{}/invite", alliance.id))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp = client
+        .post(format!("{hub_b_url}/alliances/join"))
+        .bearer_auth(&token_b)
+        .json(&json!({
+            "inviter_hub_url": hub_a_url,
+            "alliance_id": alliance.id,
+            "invite_token": invite.token,
+            "own_hub_url": hub_b_url,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    linked(&hub_b_url, &token_b, &alliance.id, &channel.id).await;
+
+    // Hub A stops answering: B now knows it only at an address nothing serves.
+    sqlx::query(
+        "UPDATE alliance_members SET hub_url = 'http://127.0.0.1:9' WHERE hub_public_key = $1",
+    )
+    .bind(state_a.hub_identity.public_key_hex())
+    .execute(&state_b.db)
+    .await
+    .unwrap();
+    state_b.allied.touch();
+    common::eventually("the link to be given up", || async {
+        get_shared_channels(&client, &hub_b_url, &token_b, &alliance.id)
+            .await
+            .iter()
+            .any(|c| c.unreachable)
+    })
+    .await;
+
+    let listed = get_shared_channels(&client, &hub_b_url, &token_b, &alliance.id).await;
+    let entry = listed
+        .iter()
+        .find(|c| c.channel_id == channel.id)
+        .unwrap_or_else(|| panic!("the channel must stay listed: {listed:?}"));
+    assert!(entry.unreachable);
+
+    let resp = client
+        .post(format!("{hub_b_url}/channels/{}/messages", channel.id))
+        .bearer_auth(&token_b)
+        .json(&json!({ "content": "anyone there?" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+    assert_eq!(
+        resp.headers()["x-wavvon-error-code"].to_str().unwrap(),
+        "allied_hub_unreachable"
+    );
+
+    // A channel nobody ever listed is still simply not found.
+    let resp = client
+        .post(format!("{hub_b_url}/channels/no-such-channel/messages"))
+        .bearer_auth(&token_b)
+        .json(&json!({ "content": "hello?" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
 }

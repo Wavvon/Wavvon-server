@@ -417,6 +417,9 @@ pub fn base_state(db: PgPool) -> AppState {
         chat_tx,
         federation_client: FederationClient::new(),
         peer_tokens: RwLock::new(HashMap::new()),
+        peer_logins: Default::default(),
+        link_client: wavvon_hub::state::link_client(),
+        allied: Default::default(),
         voice_channels: RwLock::new(HashMap::new()),
         voice_last_active: RwLock::new(HashMap::new()),
         voice_self_state: RwLock::new(HashMap::new()),
@@ -431,7 +434,9 @@ pub fn base_state(db: PgPool) -> AppState {
         dm_tx: broadcast::channel(16).0,
         online_users: RwLock::new(std::collections::HashMap::new()),
         screen_shares: RwLock::new(HashMap::new()),
-        federated_masters: RwLock::new(HashMap::new()),
+        remote_device_keys: RwLock::new(HashMap::new()),
+        voice_device_records: RwLock::new(HashMap::new()),
+        voice_device_chains: RwLock::new(HashMap::new()),
         app_sessions: RwLock::new(std::collections::HashMap::new()),
         http_client: reqwest::Client::new(),
         farm_url: None,
@@ -450,6 +455,7 @@ pub fn base_state(db: PgPool) -> AppState {
         voice_pending_binds: tokio::sync::RwLock::new(std::collections::HashMap::new()),
         ws_key_senders: tokio::sync::RwLock::new(std::collections::HashMap::new()),
         rate_limiters: Default::default(),
+        sends: Default::default(),
         preview_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         search: std::sync::Arc::new(wavvon_hub::search::null_search::NullSearch),
         reindex_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -528,6 +534,207 @@ pub async fn authenticate(server: &TestServer, identity: &Identity) -> String {
         .await;
     let verify: VerifyResponse = resp.json();
     verify.token
+}
+
+/// Clock used for every signed record the identity tests make.
+#[allow(dead_code)]
+pub const T0: u64 = 1_700_000_000;
+
+/// Anything that holds an Ed25519 key a device signs with.
+#[allow(dead_code)]
+pub trait DeviceKey {
+    fn pubkey(&self) -> String;
+    fn sign_hex(&self, message: &[u8]) -> String;
+}
+
+impl DeviceKey for Identity {
+    fn pubkey(&self) -> String {
+        self.public_key_hex()
+    }
+    fn sign_hex(&self, message: &[u8]) -> String {
+        hex::encode(self.sign(message).to_bytes())
+    }
+}
+
+impl DeviceKey for wavvon_identity::DeviceSubkey {
+    fn pubkey(&self) -> String {
+        self.public_key_hex()
+    }
+    fn sign_hex(&self, message: &[u8]) -> String {
+        hex::encode(self.sign(message).to_bytes())
+    }
+}
+
+/// An identity as a test sees it: the id, the controller key and the chain.
+/// `master_device` is the device the genesis names; tests that need another
+/// signer issue a cert for any key with [`Owner::cert_for`].
+#[allow(dead_code)]
+pub struct Owner {
+    pub id: String,
+    pub controller: wavvon_identity::ControllerKey,
+    pub chain: wavvon_identity::ControlChain,
+    pub master_device: wavvon_identity::DeviceSubkey,
+}
+
+#[allow(dead_code)]
+impl Owner {
+    pub fn new() -> Self {
+        let new = wavvon_identity::create_identity("master", T0, 0).unwrap();
+        Self {
+            id: new.identity_id.clone(),
+            chain: wavvon_identity::ControlChain::from_genesis(new.genesis).unwrap(),
+            controller: new.controller,
+            master_device: new.subkey,
+        }
+    }
+
+    pub fn records(&self) -> Vec<wavvon_identity::ControlRecord> {
+        self.chain.records().to_vec()
+    }
+
+    /// A cert for `subkey` signed in the current era.
+    pub fn cert_for(&self, subkey: &str, label: &str) -> wavvon_identity::SubkeyCert {
+        wavvon_identity::SubkeyCert::issue(
+            &self.controller,
+            &self.id,
+            self.chain.sequence(),
+            subkey,
+            label,
+            T0,
+            None,
+            vec![],
+        )
+    }
+
+    /// The master moves to a new device: a transfer record signed by the
+    /// outgoing controller, carrying the old master device's cert alive.
+    pub fn transfer(&self) -> Owner {
+        self.transfer_with(&[])
+    }
+
+    /// `transfer`, carrying these linked devices over too.
+    pub fn transfer_with(&self, linked: &[String]) -> Owner {
+        let controller = wavvon_identity::ControllerKey::generate();
+        let device = wavvon_identity::DeviceSubkey::generate("new master".into());
+        let mut carried = vec![device.public_key_hex(), self.master_device.public_key_hex()];
+        carried.extend_from_slice(linked);
+        let record = wavvon_identity::ControlRecord::transfer(
+            self.chain.head(),
+            &self.controller,
+            &controller.public_key_hex(),
+            &device.public_key_hex(),
+            carried,
+            vec![],
+            T0 + 1,
+        )
+        .unwrap();
+        let mut chain = self.chain.clone();
+        chain.push(record).unwrap();
+        Owner {
+            id: self.id.clone(),
+            controller,
+            chain,
+            master_device: device,
+        }
+    }
+
+    /// Saving guardians: the same device moves to a fresh controller key, and
+    /// the record carries `records` by hash.
+    pub fn anchor(&mut self, records: Vec<String>) {
+        let controller = wavvon_identity::ControllerKey::generate();
+        let device = self.master_device.public_key_hex();
+        let record = wavvon_identity::ControlRecord::transfer(
+            self.chain.head(),
+            &self.controller,
+            &controller.public_key_hex(),
+            &device,
+            vec![device.clone()],
+            records,
+            T0 + 1,
+        )
+        .unwrap();
+        self.chain.push(record).unwrap();
+        self.controller = controller;
+    }
+
+    pub fn master_cert(&self) -> wavvon_identity::SubkeyCert {
+        self.cert_for(&self.master_device.public_key_hex(), "master")
+    }
+
+    pub fn sign_hex(&self, message: &[u8]) -> String {
+        self.controller.sign_hex(message)
+    }
+}
+
+/// [`join`] that may be refused: the raw answer of `/auth/verify`.
+#[allow(dead_code)]
+pub async fn try_join(server: &TestServer, owner: &Owner) -> wavvon_test_server::TestResponse {
+    let pub_key = owner.master_device.pubkey();
+    let resp = server
+        .post("/auth/challenge")
+        .json(&json!({ "public_key": pub_key }))
+        .await;
+    let challenge: ChallengeResponse = resp.json();
+    let signature = owner.master_device.sign_hex(
+        &wavvon_identity::auth_challenge_signing_bytes(&hex::decode(&challenge.challenge).unwrap())
+            .unwrap(),
+    );
+    server
+        .post("/auth/verify")
+        .json(&json!({
+            "public_key": pub_key,
+            "challenge": challenge.challenge,
+            "signature": signature,
+            "subkey_cert": owner.master_cert(),
+            "control_chain": owner.records(),
+        }))
+        .await
+}
+
+/// Signs in as `device`, presenting `cert` and the chain `records`.
+#[allow(dead_code)]
+pub async fn authenticate_device(
+    server: &TestServer,
+    device: &dyn DeviceKey,
+    cert: &wavvon_identity::SubkeyCert,
+    records: &[wavvon_identity::ControlRecord],
+) -> String {
+    let pub_key = device.pubkey();
+    let resp = server
+        .post("/auth/challenge")
+        .json(&json!({ "public_key": pub_key }))
+        .await;
+    let challenge: ChallengeResponse = resp.json();
+    let signature = device.sign_hex(
+        &wavvon_identity::auth_challenge_signing_bytes(&hex::decode(&challenge.challenge).unwrap())
+            .unwrap(),
+    );
+    let resp = server
+        .post("/auth/verify")
+        .json(&json!({
+            "public_key": pub_key,
+            "challenge": challenge.challenge,
+            "signature": signature,
+            "subkey_cert": cert,
+            "control_chain": records,
+        }))
+        .await;
+    resp.assert_status_ok();
+    let verify: VerifyResponse = resp.json();
+    verify.token
+}
+
+/// The owner's master device signs in: the hub now knows the identity and
+/// holds its chain.
+#[allow(dead_code)]
+pub async fn join(server: &TestServer, owner: &Owner) -> String {
+    authenticate_device(
+        server,
+        &owner.master_device,
+        &owner.master_cert(),
+        &owner.records(),
+    )
+    .await
 }
 
 /// A harness whose hub serves a web client out of `dir`, plus an owner token.
@@ -630,4 +837,39 @@ where
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+}
+
+/// Makes `url` the address of the hub behind `db`, and the home hub of
+/// `keys`: a DM to someone with no home hub is refused (#753). The list is not
+/// signed, so another hub that reads it does not believe it.
+#[allow(dead_code)]
+pub async fn home_here(db: &PgPool, url: &str, keys: &[&str]) {
+    sqlx::query(
+        "INSERT INTO hub_settings (key, value) VALUES ('hub_url', $1)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(url)
+    .execute(db)
+    .await
+    .unwrap();
+    for key in keys {
+        choose_home_hubs(db, key, &[url]).await;
+    }
+}
+
+/// Records `hubs` as the home hubs of `key` on the hub behind `db`.
+#[allow(dead_code)]
+pub async fn choose_home_hubs(db: &PgPool, key: &str, hubs: &[&str]) {
+    sqlx::query(
+        "INSERT INTO home_hub_designations
+            (identity_id, hubs_json, issued_at, sequence, signature, updated_at)
+         VALUES (COALESCE((SELECT identity_id FROM users WHERE public_key = $1), $1),
+                 $2, 1, 1, 'test', 1)
+         ON CONFLICT (identity_id) DO NOTHING",
+    )
+    .bind(key)
+    .bind(serde_json::to_string(hubs).unwrap())
+    .execute(db)
+    .await
+    .unwrap();
 }

@@ -32,6 +32,14 @@ pub async fn update_hub(
             return Err((StatusCode::BAD_REQUEST, "Name cannot be empty".to_string()));
         }
         upsert_setting(&state.db, "hub_name", trimmed).await?;
+        // This hub's own row in each alliance is what a hub joining later
+        // copies as its name (Wavvon-server#730).
+        sqlx::query("UPDATE alliance_members SET hub_name = $1 WHERE hub_public_key = $2")
+            .bind(trimmed)
+            .bind(state.hub_identity.public_key_hex())
+            .execute(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     }
     if let Some(description) = req.description.as_deref() {
         upsert_setting(&state.db, "hub_description", description).await?;
@@ -107,6 +115,18 @@ pub async fn update_hub(
             ));
         }
         upsert_setting(&state.db, "spoken_languages", &langs.join(",")).await?;
+    }
+    if let Some(text) = req.recovery_admin_text.as_deref() {
+        let text = text.trim();
+        if text.chars().count() > MAX_RECOVERY_ADMIN_TEXT {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "recovery_admin_text must be {MAX_RECOVERY_ADMIN_TEXT} characters or fewer"
+                ),
+            ));
+        }
+        upsert_setting(&state.db, RECOVERY_ADMIN_TEXT, text).await?;
     }
     if let Some(tz) = req.timezone.as_deref() {
         validate_timezone(tz)?;
@@ -299,6 +319,16 @@ fn changed_fields(
     changed.into_iter().collect()
 }
 
+const RECOVERY_ADMIN_TEXT: &str = "recovery_admin_text";
+const MAX_RECOVERY_ADMIN_TEXT: usize = 1000;
+
+/// The admins' own words on how they decide as a recovery guardian, if set.
+pub async fn read_recovery_admin_text(db: &sqlx::PgPool) -> Option<String> {
+    read_setting(db, RECOVERY_ADMIN_TEXT)
+        .await
+        .filter(|v| !v.is_empty())
+}
+
 /// Validates the operator-supplied hub timezone (an IANA timezone name, e.g.
 /// "Europe/Rome"). No timezone database dependency here — this only checks
 /// shape, not that the name actually exists in tzdata. Empty string clears
@@ -439,6 +469,7 @@ pub async fn get_hub_settings(
     let timezone: Option<String> = read_setting(&state.db, "hub_timezone")
         .await
         .filter(|v| !v.is_empty());
+    let recovery_admin_text = read_recovery_admin_text(&state.db).await;
 
     let birthdays_enabled: bool = read_setting(&state.db, "birthdays_enabled")
         .await
@@ -477,6 +508,7 @@ pub async fn get_hub_settings(
         max_channel_depth,
         default_invite_role_id,
         timezone,
+        recovery_admin_text,
         birthdays_enabled,
         afk_channel_id,
         afk_timeout_secs,
@@ -734,6 +766,10 @@ pub struct HubSettings {
     /// IANA timezone name (e.g. "Europe/Rome"). `null` when unset.
     #[serde(default)]
     pub timezone: Option<String>,
+    /// How this hub's admins decide as a recovery guardian, in their words.
+    /// `null` when unset.
+    #[serde(default)]
+    pub recovery_admin_text: Option<String>,
     /// Whether member birthdays are shown/settable at all. Defaults to true
     /// when never set.
     #[serde(default = "default_true")]
@@ -880,6 +916,11 @@ pub struct UpdateHubRequest {
     /// clears the setting.
     #[serde(default)]
     pub timezone: Option<String>,
+    /// How this hub's admins decide as a recovery guardian, shown to a user
+    /// picking them (identity-control-ux.md §3). At most 1000 characters;
+    /// empty clears it.
+    #[serde(default)]
+    pub recovery_admin_text: Option<String>,
     /// Whether member birthdays are shown to other members at all. Setting a
     /// birthday via PATCH /me is rejected while this is false.
     #[serde(default)]
@@ -1058,9 +1099,10 @@ pub async fn list_members(
         Option<String>,
         Option<String>,
         Option<String>,
+        i64,
     )> = sqlx::query_as(
         "SELECT ur.user_public_key, r.id, r.name, r.priority, r.display_separately, r.mentionable, r.created_at,
-                r.color, r.icon, r.category_id
+                r.color, r.icon, r.category_id, r.talk_power
          FROM member_roles ur
          INNER JOIN roles r ON r.id = ur.role_id
          WHERE ur.user_public_key = ANY($1)
@@ -1106,6 +1148,7 @@ pub async fn list_members(
         color,
         icon,
         category_id,
+        talk_power,
     ) in user_role_rows
     {
         let permissions = perms_by_role.get(&role_id).cloned().unwrap_or_default();
@@ -1123,6 +1166,7 @@ pub async fn list_members(
                 color,
                 icon,
                 category_id,
+                talk_power,
             });
     }
 

@@ -1,10 +1,15 @@
-//! Serving a web client downloaded from a pinned URL
-//! (`WAVVON_WEB_CLIENT_URL` + `WAVVON_WEB_CLIENT_SHA256`).
+//! Where the hosted web client comes from: `WAVVON_WEB_CLIENT`.
 //!
-//! The web client holds its users' keys, so the hash is not optional: the
-//! operator pins an exact build, and the archive is unpacked only after its
-//! SHA-256 matches. The result is a directory handed to
-//! `WebClientConfig::load`, exactly like `WAVVON_WEB_CLIENT_DIR`.
+//! One value, read by one rule. With a scheme (`<scheme>://`) it is a network
+//! address: `https://` and `http://` are downloaded once and the copy is kept,
+//! so a later start serves it without a request and only a changed value
+//! downloads again. Any other scheme is refused. Without a scheme it is a path
+//! on this machine: a directory holding `index.html`, or a `.tar.gz` of one,
+//! served as it is on each start. Unset or empty means no hosted client.
+//!
+//! Nothing here falls back: a failed download, a missing path or an archive
+//! without `index.html` is an error at start. The result is a directory handed
+//! to `WebClientConfig::load`.
 
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -13,8 +18,11 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 use sha2::{Digest, Sha256};
 
-/// Directory (relative to the working dir) holding one subdirectory per hash.
+/// Directory (relative to the working dir) holding the downloaded copies, one
+/// subdirectory per address, and the unpacked local archive.
 pub const CACHE_DIR: &str = "web-client-cache";
+const DOWNLOADS: &str = "downloads";
+const LOCAL: &str = "local";
 const MAX_DOWNLOAD: usize = 200 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 600 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -23,69 +31,98 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Debug, PartialEq, Eq)]
 pub enum Source {
     None,
-    Dir(String),
-    Pinned { url: String, sha256: String },
+    Path(String),
+    Download(String),
 }
 
-/// Apply the settings rules: a URL needs a hash, and a directory plus a URL
-/// are two sources, which is an error rather than a precedence.
-pub fn pick(dir: Option<&str>, url: Option<&str>, sha256: Option<&str>) -> anyhow::Result<Source> {
-    match (dir, url, sha256) {
-        (Some(_), Some(_), _) => bail!(
-            "WAVVON_WEB_CLIENT_DIR and WAVVON_WEB_CLIENT_URL are both set; pick one source \
-             (in the official image, clear the directory with WAVVON_WEB_CLIENT_DIR=)"
-        ),
-        (_, Some(_), None) => bail!(
-            "WAVVON_WEB_CLIENT_URL needs WAVVON_WEB_CLIENT_SHA256: the web client holds its \
-             users' keys, so the hub only serves an exact, pinned build"
-        ),
-        (_, None, Some(_)) => {
-            bail!("WAVVON_WEB_CLIENT_SHA256 is set without WAVVON_WEB_CLIENT_URL")
-        }
-        (_, Some(u), Some(h)) => {
-            let h = h.trim().to_ascii_lowercase();
-            if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
-                bail!("WAVVON_WEB_CLIENT_SHA256 must be 64 hex characters");
-            }
-            Ok(Source::Pinned {
-                url: u.to_string(),
-                sha256: h,
-            })
-        }
-        (Some(d), None, None) => Ok(Source::Dir(d.to_string())),
-        (None, None, None) => Ok(Source::None),
+/// The scheme of `value` when it has one: letters, digits, `+`, `-`, `.` up to
+/// `://`. A Windows drive (`C:\...`) and a UNC path (`\\nas\...`) have none.
+fn scheme_of(value: &str) -> Option<&str> {
+    let (scheme, _) = value.split_once("://")?;
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    if first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        Some(scheme)
+    } else {
+        None
     }
 }
 
-/// Make sure the pinned client is unpacked under `cache_root` and return the
-/// directory holding its `index.html`. A cache hit makes no network request.
-/// `allow_private` is `WAVVON_ALLOW_PRIVATE_WEBHOOKS`: http and private hosts.
-pub async fn ensure(
-    url: &str,
-    sha256: &str,
-    allow_private: bool,
-    cache_root: &Path,
-) -> anyhow::Result<PathBuf> {
-    let final_dir = cache_root.join(sha256);
+/// Apply the one rule to the configured value.
+pub fn classify(value: Option<&str>) -> anyhow::Result<Source> {
+    let value = match value.map(str::trim) {
+        None | Some("") => return Ok(Source::None),
+        Some(v) => v,
+    };
+    match scheme_of(value) {
+        None => Ok(Source::Path(value.to_string())),
+        Some(s) if s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http") => {
+            Ok(Source::Download(value.to_string()))
+        }
+        Some(s) => bail!(
+            "WAVVON_WEB_CLIENT '{value}' uses the {s}:// scheme, which is not supported: give an \
+             https:// or http:// address to download from, or a path on this machine (a \
+             directory with index.html, or a .tar.gz of one; mount a network share and give \
+             its path)"
+        ),
+    }
+}
+
+/// The directory to serve for this value, downloading when it is an address
+/// that has no copy yet. `None` = no hosted client.
+pub async fn resolve(value: Option<&str>) -> anyhow::Result<Option<PathBuf>> {
+    resolve_in(value, Path::new(CACHE_DIR)).await
+}
+
+pub async fn resolve_in(value: Option<&str>, cache_root: &Path) -> anyhow::Result<Option<PathBuf>> {
+    match classify(value)? {
+        Source::None => Ok(None),
+        Source::Path(p) => from_path(Path::new(&p), cache_root).map(Some),
+        Source::Download(url) => ensure(&url, cache_root).await.map(Some),
+    }
+}
+
+fn from_path(path: &Path, cache_root: &Path) -> anyhow::Result<PathBuf> {
+    if path.is_dir() {
+        client_root(path).with_context(|| format!("WAVVON_WEB_CLIENT '{}'", path.display()))?;
+        return Ok(path.to_path_buf());
+    }
+    if !path.is_file() {
+        bail!(
+            "WAVVON_WEB_CLIENT '{}' does not exist (expected a directory with index.html or a \
+             .tar.gz of one)",
+            path.display()
+        );
+    }
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("WAVVON_WEB_CLIENT: cannot read '{}'", path.display()))?;
+    let dest = cache_root.join(LOCAL);
+    let _ = std::fs::remove_dir_all(&dest);
+    std::fs::create_dir_all(&dest)?;
+    unpack(&bytes, &dest)
+        .and_then(|()| client_root(&dest))
+        .with_context(|| format!("unpacking WAVVON_WEB_CLIENT '{}'", path.display()))
+}
+
+/// Make sure the client at `url` is unpacked under `cache_root` and return the
+/// directory holding its `index.html`. The copy is keyed by the address: a hit
+/// makes no network request, a different address downloads its own copy and
+/// drops the ones kept for addresses no longer configured.
+pub async fn ensure(url: &str, cache_root: &Path) -> anyhow::Result<PathBuf> {
+    let downloads = cache_root.join(DOWNLOADS);
+    let key = hex::encode(Sha256::digest(url.as_bytes()));
+    let final_dir = downloads.join(&key);
     if final_dir.is_dir() {
         return client_root(&final_dir);
     }
-    if !allow_private && !url.starts_with("https://") {
-        bail!("WAVVON_WEB_CLIENT_URL must be an https URL: {url}");
-    }
-    let bytes = download(url, allow_private)
+    let bytes = download(url)
         .await
         .with_context(|| format!("downloading web client from {url}"))?;
-    let actual = hex::encode(Sha256::digest(&bytes));
-    if actual != sha256 {
-        bail!(
-            "web client from {url} does not match its pin: expected sha256 {sha256}, got \
-             {actual}. Refusing to serve it"
-        );
-    }
 
-    std::fs::create_dir_all(cache_root)?;
-    let tmp = cache_root.join(format!(".tmp-{sha256}"));
+    std::fs::create_dir_all(&downloads)?;
+    let tmp = downloads.join(format!(".tmp-{key}"));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     if let Err(e) = unpack(&bytes, &tmp).and_then(|()| client_root(&tmp).map(|_| ())) {
@@ -93,33 +130,19 @@ pub async fn ensure(
         return Err(e.context(format!("unpacking web client from {url}")));
     }
     std::fs::rename(&tmp, &final_dir)?;
+    if let Ok(entries) = std::fs::read_dir(&downloads) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy() != key {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
     client_root(&final_dir)
 }
 
-/// The directory to serve for these settings, downloading the pinned client
-/// when that is the configured source. `None` = API-only.
-pub async fn resolve_settings(s: &crate::settings::Settings) -> anyhow::Result<Option<PathBuf>> {
-    match pick(
-        s.web_client_dir.as_deref(),
-        s.web_client_url.as_deref(),
-        s.web_client_sha256.as_deref(),
-    )? {
-        Source::None => Ok(None),
-        Source::Dir(d) => Ok(Some(PathBuf::from(d))),
-        Source::Pinned { url, sha256 } => ensure(
-            &url,
-            &sha256,
-            s.allow_private_webhooks,
-            Path::new(CACHE_DIR),
-        )
-        .await
-        .map(Some),
-    }
-}
-
-async fn download(url: &str, allow_private: bool) -> anyhow::Result<Vec<u8>> {
+async fn download(url: &str) -> anyhow::Result<Vec<u8>> {
     use futures_util::StreamExt;
-    let resp = crate::routes::preview::fetch_checked(url, allow_private, TIMEOUT)
+    let resp = crate::routes::preview::fetch_checked(url, true, TIMEOUT)
         .await
         .map_err(|(_, m)| anyhow::anyhow!(m))?;
     if !resp.status().is_success() {
@@ -223,22 +246,43 @@ fn unpack(bytes: &[u8], dest: &Path) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    const H: &str = "00000000000000000000000000000000000000000000000000000000000000ab";
+    #[test]
+    fn classify_reads_the_value_by_its_scheme() {
+        assert_eq!(classify(None).unwrap(), Source::None);
+        assert_eq!(classify(Some("  ")).unwrap(), Source::None);
+        assert_eq!(
+            classify(Some("https://x/c.tar.gz")).unwrap(),
+            Source::Download("https://x/c.tar.gz".into())
+        );
+        assert_eq!(
+            classify(Some("HTTP://192.168.1.5/c.tar.gz")).unwrap(),
+            Source::Download("HTTP://192.168.1.5/c.tar.gz".into())
+        );
+        for path in [
+            "/srv/client",
+            "./client.tar.gz",
+            "C:\\clients\\web",
+            "C:/clients/web",
+            "\\\\nas\\share\\web",
+            "Z:\\web.tar.gz",
+        ] {
+            assert_eq!(classify(Some(path)).unwrap(), Source::Path(path.into()));
+        }
+    }
 
     #[test]
-    fn pick_enforces_the_source_rules() {
-        assert!(pick(Some("d"), Some("https://x"), Some(H)).is_err());
-        assert!(pick(None, Some("https://x"), None).is_err());
-        assert!(pick(None, Some("https://x"), Some("nothex")).is_err());
-        assert!(pick(None, None, Some(H)).is_err());
-        assert_eq!(pick(None, None, None).unwrap(), Source::None);
-        assert_eq!(
-            pick(Some("d"), None, None).unwrap(),
-            Source::Dir("d".into())
-        );
-        assert!(matches!(
-            pick(None, Some("https://x"), Some(&H.to_uppercase())).unwrap(),
-            Source::Pinned { sha256, .. } if sha256 == H
-        ));
+    fn another_scheme_is_refused_with_what_is_supported() {
+        for v in [
+            "ftp://nas/web.tar.gz",
+            "sftp://nas/web",
+            "file:///srv/web",
+            "smb://nas/x",
+        ] {
+            let e = classify(Some(v)).unwrap_err().to_string();
+            assert!(
+                e.contains(v) && e.contains("https://") && e.contains("path"),
+                "{e}"
+            );
+        }
     }
 }

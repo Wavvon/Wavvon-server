@@ -149,7 +149,7 @@ pub async fn is_federated_banned(
     public_key: &str,
 ) -> Result<bool, (StatusCode, String)> {
     let master_pk: Option<String> =
-        sqlx::query_scalar("SELECT master_pubkey FROM users WHERE public_key = $1")
+        sqlx::query_scalar("SELECT identity_id FROM users WHERE public_key = $1")
             .bind(public_key)
             .fetch_optional(db)
             .await
@@ -171,28 +171,14 @@ pub async fn is_federated_banned(
 /// session, so ending the live ones is what keeps the member out. Membership
 /// is kept: lifting the entry lets them back in.
 pub async fn close_sessions_of_federally_banned(state: &crate::state::AppState) {
-    // Narrowed to keys some entry or override names; the policy itself is
-    // decided by `is_federated_banned`, never re-spelled as SQL here.
-    let candidates: Vec<String> = match sqlx::query_scalar(
-        "SELECT public_key FROM users
-         WHERE COALESCE(master_pubkey, public_key) IN (
-             SELECT target_master_pubkey FROM federated_bans
-             UNION SELECT target_pubkey FROM federated_ban_overrides
-                   WHERE override_type = 'blacklist')",
-    )
-    .fetch_all(&state.db)
-    .await
-    {
-        Ok(rows) => rows,
+    let denied = match federally_banned(state).await {
+        Ok(keys) => keys,
         Err(e) => {
             tracing::warn!("federated ban enforcement: could not list candidates: {e}");
             return;
         }
     };
-    for pk in candidates {
-        if !matches!(is_federated_banned(&state.db, &pk).await, Ok(true)) {
-            continue;
-        }
+    for pk in denied {
         if let Err(e) = sqlx::query("DELETE FROM sessions WHERE public_key = $1")
             .bind(&pk)
             .execute(&state.db)
@@ -202,6 +188,30 @@ pub async fn close_sessions_of_federally_banned(state: &crate::state::AppState) 
         }
         state.close_sessions_of(&pk).await;
     }
+    // Allied hubs are told which of their members are out.
+    state.allied.touch();
+}
+
+/// Everyone known here whom the federated-ban policy denies.
+pub async fn federally_banned(state: &crate::state::AppState) -> Result<Vec<String>, sqlx::Error> {
+    // Narrowed to keys some entry or override names; the policy itself is
+    // decided by `is_federated_banned`, never re-spelled as SQL here.
+    let candidates: Vec<String> = sqlx::query_scalar(
+        "SELECT public_key FROM users
+         WHERE COALESCE(identity_id, public_key) IN (
+             SELECT target_master_pubkey FROM federated_bans
+             UNION SELECT target_pubkey FROM federated_ban_overrides
+                   WHERE override_type = 'blacklist')",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let mut out = Vec::new();
+    for pk in candidates {
+        if matches!(is_federated_banned(&state.db, &pk).await, Ok(true)) {
+            out.push(pk);
+        }
+    }
+    Ok(out)
 }
 
 // ---- Federated ban list endpoint ----
@@ -258,7 +268,7 @@ pub async fn get_federation_banlist(
         .iter()
         .map(|(pubkey, reason, added_at)| {
             serde_json::json!({
-                "master_pubkey": pubkey,
+                "identity_id": pubkey,
                 "reason": reason,
                 "added_at": added_at,
             })

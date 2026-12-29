@@ -292,6 +292,12 @@ pub async fn put_my_app_subscriptions(
     // `message.*` fans out content, so it is per channel by construction: a
     // hub-wide subscription to it would be a firehose of every conversation.
     for sub in &req.subscriptions {
+        if !crate::apps::events::is_known_event_type(&sub.event) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("Unknown event type '{}'", sub.event),
+            ));
+        }
         let is_message_event = sub.event.starts_with("message.") && sub.event != "message.mention";
         if is_message_event && sub.channels.as_ref().is_none_or(|v| v.is_empty()) {
             return Err((

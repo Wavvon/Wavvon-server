@@ -1,6 +1,6 @@
 //! Paired-device DM attribution & cert-chained verification
 //! (docs/docs/decisions.md "Paired-device DMs attribute to canonical via
-//! cert-chained envelopes; DH capability is a wrapped canonical scalar").
+//! cert-chained envelopes").
 //!
 //! Covers: a paired device (subkey, no cert) attaching a `signer_cert` to an
 //! encrypted 1:1 DM envelope attributes the stored/broadcast message to the
@@ -16,7 +16,7 @@ use wavvon_hub::auth::models::{ChallengeResponse, VerifyResponse};
 use wavvon_hub::routes::dm_models::ConversationResponse;
 use wavvon_hub::server;
 use wavvon_hub::state::AppState;
-use wavvon_identity::{DeviceSubkey, Identity, MasterIdentity, SubkeyCert};
+use wavvon_identity::{DeviceSubkey, Identity, SubkeyCert};
 use wavvon_test_server::TestServer;
 
 use crate::common;
@@ -25,27 +25,15 @@ use crate::common;
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn make_cert(master: &MasterIdentity, subkey_pubkey: &str, label: &str) -> SubkeyCert {
-    let master_pubkey = master.public_key_hex();
-    let issued_at = 1_700_000_000;
-    let bytes =
-        SubkeyCert::signing_bytes(&master_pubkey, subkey_pubkey, label, issued_at, None, &[]);
-    let signature = hex::encode(master.sign(&bytes).to_bytes());
-    SubkeyCert {
-        master_pubkey,
-        subkey_pubkey: subkey_pubkey.to_string(),
-        device_label: label.to_string(),
-        issued_at,
-        not_after: None,
-        fallback_hubs: vec![],
-        signature,
-    }
+fn make_cert(owner: &common::Owner, subkey_pubkey: &str, label: &str) -> SubkeyCert {
+    owner.cert_for(subkey_pubkey, label)
 }
 
 async fn auth_with_cert(
     server: &TestServer,
     subkey: &DeviceSubkey,
     cert: Option<&SubkeyCert>,
+    owner: Option<&common::Owner>,
 ) -> String {
     let pub_key = subkey.public_key_hex();
     let resp = server
@@ -65,6 +53,9 @@ async fn auth_with_cert(
     if let Some(cert) = cert {
         body["subkey_cert"] = serde_json::to_value(cert).unwrap();
     }
+    if let Some(owner) = owner {
+        body["control_chain"] = serde_json::to_value(owner.records()).unwrap();
+    }
 
     let resp = server.post("/auth/verify").json(&body).await;
     resp.assert_status_ok();
@@ -72,35 +63,46 @@ async fn auth_with_cert(
     verify.token
 }
 
-/// Build a valid 1:1 encrypted DM envelope signed by `signer` (the actual
+/// Build a valid v3 1:1 encrypted DM envelope signed by `signer` (the actual
 /// signing key used) with `sender_pubkey` (the canonical identity the
-/// envelope claims to be from) and an optional `signer_cert`.
+/// envelope claims to be from) and an optional `signer_cert`. The slots are
+/// opaque to the hub, so one for a made-up device stands in for them.
 fn make_encrypted_envelope(
     signer: &dyn Fn(&[u8]) -> Vec<u8>,
     sender_pubkey: &str,
     conv_id: &str,
     signer_cert: Option<&SubkeyCert>,
 ) -> serde_json::Value {
-    let ciphertext_hex = "63697068657274657874".to_string(); // hex("ciphertext")
-    let nonce_hex = "0102030405060708090a0b0c".to_string();
-    let dh_pubkey_hex = "aa".repeat(32);
-
-    let signing_bytes = wavvon_identity::dm_envelope_signing_bytes(
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let slots = vec![wavvon_identity::DmSlot {
+        device_id: "11".repeat(16),
+        dh_pubkey_hex: "aa".repeat(32),
+        message_index: 0,
+        prev_count: 0,
+        key_ct_hex: "bb".repeat(48),
+    }];
+    let body_nonce_hex = "01".repeat(12);
+    let body_ct_hex = "cc".repeat(20);
+    let sender_device_id = "22".repeat(16);
+    let signing_bytes = wavvon_identity::dm_v3_signing_bytes(
         conv_id,
-        &ciphertext_hex,
-        &nonce_hex,
-        &dh_pubkey_hex,
+        &message_id,
+        &sender_device_id,
+        &body_nonce_hex,
+        &body_ct_hex,
+        &slots,
     );
-    let sig_hex = hex::encode(signer(&signing_bytes));
 
     let mut env = json!({
-        "sender_pubkey": sender_pubkey,
+        "v": 3,
         "conv_id": conv_id,
-        "ciphertext_hex": ciphertext_hex,
-        "nonce_hex": nonce_hex,
-        "dh_pubkey_hex": dh_pubkey_hex,
-        "signature_hex": sig_hex,
-        "v": 1,
+        "message_id": message_id,
+        "sender_pubkey": sender_pubkey,
+        "sender_device_id": sender_device_id,
+        "body_nonce_hex": body_nonce_hex,
+        "body_ct_hex": body_ct_hex,
+        "slots": slots,
+        "signature_hex": hex::encode(signer(&signing_bytes)),
     });
     if let Some(cert) = signer_cert {
         env["signer_cert"] = serde_json::to_value(cert).unwrap();
@@ -117,17 +119,22 @@ async fn paired_device_encrypted_dm_attributes_to_canonical() {
     let server = common::setup().await;
 
     // Alice's master identity, paired "phone" subkey.
-    let alice_master_identity = Identity::generate();
-    let alice_master = alice_master_identity.master().unwrap();
+    let alice_master = common::Owner::new();
     let phone = DeviceSubkey::generate("phone".into());
     let phone_cert = make_cert(&alice_master, &phone.public_key_hex(), "phone");
-    let alice_token = auth_with_cert(&server, &phone, Some(&phone_cert)).await;
-    let alice_canonical = alice_master.public_key_hex();
+    let alice_token = auth_with_cert(&server, &phone, Some(&phone_cert), Some(&alice_master)).await;
+    let alice_canonical = alice_master.id.clone();
 
     let bob = Identity::generate();
     let bob_token = common::authenticate(&server, &bob).await;
 
     // Conversation between Alice's canonical identity and Bob.
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&bob.public_key_hex()],
+    )
+    .await;
     let resp = server
         .post("/conversations")
         .authorization_bearer(&alice_token)
@@ -190,6 +197,12 @@ async fn certless_encrypted_dm_unchanged() {
     let bob = Identity::generate();
     common::authenticate(&server, &bob).await;
 
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&bob.public_key_hex()],
+    )
+    .await;
     let resp = server
         .post("/conversations")
         .authorization_bearer(&alice_token)
@@ -225,16 +238,21 @@ async fn certless_encrypted_dm_unchanged() {
 async fn dm_rejects_signer_cert_for_different_master() {
     let server = common::setup().await;
 
-    let alice_master_identity = Identity::generate();
-    let alice_master = alice_master_identity.master().unwrap();
+    let alice_master = common::Owner::new();
     let phone = DeviceSubkey::generate("phone".into());
     let phone_cert = make_cert(&alice_master, &phone.public_key_hex(), "phone");
-    let alice_token = auth_with_cert(&server, &phone, Some(&phone_cert)).await;
-    let alice_canonical = alice_master.public_key_hex();
+    let alice_token = auth_with_cert(&server, &phone, Some(&phone_cert), Some(&alice_master)).await;
+    let alice_canonical = alice_master.id.clone();
 
     let bob = Identity::generate();
     common::authenticate(&server, &bob).await;
 
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&bob.public_key_hex()],
+    )
+    .await;
     let resp = server
         .post("/conversations")
         .authorization_bearer(&alice_token)
@@ -246,7 +264,7 @@ async fn dm_rejects_signer_cert_for_different_master() {
     // A validly-signed cert, but for a DIFFERENT master than the one bound
     // to this authenticated session — must not be accepted as attribution
     // proof for Alice's session.
-    let other_master = Identity::generate().master().unwrap();
+    let other_master = common::Owner::new();
     let mismatched_cert = make_cert(&other_master, &phone.public_key_hex(), "phone");
 
     let envelope = make_encrypted_envelope(
@@ -268,16 +286,21 @@ async fn dm_rejects_signer_cert_for_different_master() {
 async fn dm_rejects_tampered_signer_cert_signature() {
     let server = common::setup().await;
 
-    let alice_master_identity = Identity::generate();
-    let alice_master = alice_master_identity.master().unwrap();
+    let alice_master = common::Owner::new();
     let phone = DeviceSubkey::generate("phone".into());
     let phone_cert = make_cert(&alice_master, &phone.public_key_hex(), "phone");
-    let alice_token = auth_with_cert(&server, &phone, Some(&phone_cert)).await;
-    let alice_canonical = alice_master.public_key_hex();
+    let alice_token = auth_with_cert(&server, &phone, Some(&phone_cert), Some(&alice_master)).await;
+    let alice_canonical = alice_master.id.clone();
 
     let bob = Identity::generate();
     common::authenticate(&server, &bob).await;
 
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&bob.public_key_hex()],
+    )
+    .await;
     let resp = server
         .post("/conversations")
         .authorization_bearer(&alice_token)
@@ -315,6 +338,12 @@ async fn dm_rejects_sender_pubkey_not_matching_session() {
     let bob = Identity::generate();
     common::authenticate(&server, &bob).await;
 
+    common::home_here(
+        &server.state().db,
+        "http://here.test",
+        &[&bob.public_key_hex()],
+    )
+    .await;
     let resp = server
         .post("/conversations")
         .authorization_bearer(&alice_token)
@@ -356,6 +385,7 @@ async fn start_real_hub_with_state(name: &str) -> (String, Arc<AppState>, common
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let url = format!("http://127.0.0.1:{port}");
+    *state.canonical_url.write().await = Some(url.clone());
     tokio::spawn(async move {
         axum::serve(
             listener,
@@ -371,6 +401,7 @@ async fn authenticate_http_with_cert(
     hub_url: &str,
     subkey: &DeviceSubkey,
     cert: Option<&SubkeyCert>,
+    owner: Option<&common::Owner>,
 ) -> String {
     let client = reqwest::Client::new();
     let pub_key = subkey.public_key_hex();
@@ -396,6 +427,9 @@ async fn authenticate_http_with_cert(
     });
     if let Some(cert) = cert {
         body["subkey_cert"] = serde_json::to_value(cert).unwrap();
+    }
+    if let Some(owner) = owner {
+        body["control_chain"] = serde_json::to_value(owner.records()).unwrap();
     }
 
     let verify: VerifyResponse = client
@@ -488,15 +522,16 @@ async fn federated_dm_with_signer_cert_accepted_and_attributed() {
     let client = reqwest::Client::new();
 
     // Alice pairs a "phone" subkey to her master on Hub A.
-    let alice_master_identity = Identity::generate();
-    let alice_master = alice_master_identity.master().unwrap();
+    let alice_master = common::Owner::new();
     let phone = DeviceSubkey::generate("phone".into());
     let phone_cert = make_cert(&alice_master, &phone.public_key_hex(), "phone");
-    let alice_token = authenticate_http_with_cert(&hub_a, &phone, Some(&phone_cert)).await;
-    let alice_canonical = alice_master.public_key_hex();
+    let alice_token =
+        authenticate_http_with_cert(&hub_a, &phone, Some(&phone_cert), Some(&alice_master)).await;
+    let alice_canonical = alice_master.id.clone();
 
     let bob = Identity::generate();
     authenticate_http(&hub_b, &bob).await;
+    common::home_here(&hub_b_state.db, &hub_b, &[&bob.public_key_hex()]).await;
 
     // Hub B needs to know Bob's plain pubkey to route to — create the
     // cross-hub conversation from Hub A with Bob's real pubkey.
@@ -514,20 +549,6 @@ async fn federated_dm_with_signer_cert_accepted_and_attributed() {
         .unwrap();
     assert!(resp.status().is_success(), "create conversation failed");
     let conv: ConversationResponse = resp.json().await.unwrap();
-
-    // Hub B learns Alice's canonical→master binding via the local users
-    // row (the simplest binding tier — mirrors how an already-known sender
-    // resolves without a device-registry fetch). Since the canonical
-    // identity IS its own subkey-0/entropy master in this test's setup,
-    // master_pubkey == public_key here.
-    sqlx::query(
-        "INSERT INTO users (public_key, first_seen_at, last_seen_at, master_pubkey)
-         VALUES ($1, 0, 0, $1) ON CONFLICT (public_key) DO UPDATE SET master_pubkey = $1",
-    )
-    .bind(&alice_canonical)
-    .execute(&hub_b_state.db)
-    .await
-    .unwrap();
 
     // Alice's phone sends an encrypted DM signed by its own subkey, cert
     // attached, sender_pubkey = canonical.
@@ -559,7 +580,7 @@ async fn federated_dm_with_signer_cert_accepted_and_attributed() {
 /// The attacker's master signs a cert naming the member as its subkey, serves
 /// it from a "home hub" it controls, and sends a DM as the member through a
 /// peer token. Before the fix the hub wrote that master into
-/// `users.master_pubkey`, and sign-in then seated the attacker's devices as
+/// `users.identity_id`, and sign-in then seated the attacker's devices as
 /// the member.
 #[tokio::test]
 async fn a_federated_dm_cannot_bind_a_master_to_a_local_member() {
@@ -569,22 +590,11 @@ async fn a_federated_dm_cannot_bind_a_master_to_a_local_member() {
     let member = Identity::generate();
     authenticate_http(&hub, &member).await;
 
-    let attacker_identity = Identity::generate();
-    let attacker_master = attacker_identity.master().unwrap();
+    let attacker_master = common::Owner::new();
     let device = DeviceSubkey::generate("evil".into());
     let device_cert = make_cert(&attacker_master, &device.public_key_hex(), "evil");
-    let claim = make_cert(&attacker_master, &member.public_key_hex(), "claim");
 
-    let devices = axum::Router::new().route(
-        "/identity/{master}/devices",
-        axum::routing::get(move || {
-            let claim = claim.clone();
-            async move { axum::Json(vec![claim]) }
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let evil_url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, devices).await.unwrap() });
+    let evil_url = hub.clone();
 
     let peer = Identity::generate();
     let peer_token = {
@@ -642,7 +652,7 @@ async fn a_federated_dm_cannot_bind_a_master_to_a_local_member() {
     assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     let bound: Option<String> =
-        sqlx::query_scalar("SELECT master_pubkey FROM users WHERE public_key = $1")
+        sqlx::query_scalar("SELECT identity_id FROM users WHERE public_key = $1")
             .bind(member.public_key_hex())
             .fetch_one(&state.db)
             .await
