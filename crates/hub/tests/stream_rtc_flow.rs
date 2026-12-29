@@ -111,7 +111,9 @@ async fn next_of_type(ws: &mut Ws, kind: &str) -> Value {
 async fn join_voice(ws: &mut Ws, channel_id: &str) -> String {
     next_of_type(ws, "hello").await;
     ws.send(TsMessage::Text(
-        json!({ "type": "voice_join", "channel_id": channel_id }).to_string(),
+        json!({ "type": "voice_join", "channel_id": channel_id })
+            .to_string()
+            .into(),
     ))
     .await
     .unwrap();
@@ -231,7 +233,9 @@ impl MediaPeer {
 }
 
 async fn send(ws: &mut Ws, value: Value) {
-    ws.send(TsMessage::Text(value.to_string())).await.unwrap();
+    ws.send(TsMessage::Text(value.to_string().into()))
+        .await
+        .unwrap();
 }
 
 async fn start_stream(ws: &mut Ws, channel_id: &str, stream_id: &str) {

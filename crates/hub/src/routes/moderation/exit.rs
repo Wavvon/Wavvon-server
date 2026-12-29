@@ -53,7 +53,7 @@ pub async fn end_membership_records(
             avatar = NULL, bio = NULL, pronouns = NULL, interests = NULL,
             status_message = NULL, activities = NULL, accent_color = NULL,
             cover = NULL, favorite_hubs = NULL, show_hubs = NULL, hidden_badges = NULL,
-            findable_by_allies = FALSE, widget_hidden = FALSE, birthday = NULL,
+            widget_hidden = FALSE, birthday = NULL,
             name_color = NULL, presence_status = NULL, presence_custom = NULL,
             crest_hub_url = NULL, crest_level = NULL, crest_checked_at = NULL,
             crest_verified = FALSE,
@@ -81,6 +81,8 @@ pub async fn end_membership_records(
         "DELETE FROM user_roles WHERE user_public_key = $1",
         "DELETE FROM survey_granted_roles WHERE user_public_key = $1",
         "DELETE FROM channel_visibility WHERE user_public_key = $1",
+        "DELETE FROM allied_channel_visibility WHERE user_public_key = $1",
+        "DELETE FROM allied_notifications WHERE recipient = $1",
         "DELETE FROM alliance_role_holders WHERE user_public_key = $1",
         "DELETE FROM sessions WHERE public_key = $1",
         "DELETE FROM push_subscriptions WHERE user_pubkey = $1",
@@ -173,12 +175,23 @@ pub async fn end_membership(
     by: Option<&str>,
 ) -> Result<(), (StatusCode, String)> {
     let db_err = |e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
+    if crate::allied::members::is_visitor(state, target).await? {
+        sqlx::query("DELETE FROM sessions WHERE public_key = $1")
+            .bind(target)
+            .execute(&state.db)
+            .await
+            .map_err(db_err)?;
+        state.close_sessions_of(target).await;
+        crate::allied::guest::channels_changed(state);
+        return Ok(());
+    }
     let master = crate::routes::dms::master_of(state, target).await;
     end_membership_records(&state.db, target, master.as_deref(), exit, by)
         .await
         .map_err(db_err)?;
     crate::routes::certs::revoke_cert_for(state, target).await?;
     state.close_sessions_of(target).await;
+    state.allied.touch();
 
     let ws_msg = crate::routes::chat_models::WsServerMessage::MemberOffline {
         public_key: target.to_string(),

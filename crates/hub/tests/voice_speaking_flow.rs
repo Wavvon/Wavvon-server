@@ -86,7 +86,9 @@ async fn a_non_participant_cannot_speak_in_a_room() {
     let _ = speaker.next().await;
     watcher
         .send(Message::Text(
-            json!({ "type": "voice_watch", "channel_id": channel_id }).to_string(),
+            json!({ "type": "voice_watch", "channel_id": channel_id })
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();
@@ -95,7 +97,8 @@ async fn a_non_participant_cannot_speak_in_a_room() {
     speaker
         .send(Message::Text(
             json!({ "type": "voice_speaking", "channel_id": channel_id, "speaking": true })
-                .to_string(),
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();
@@ -144,7 +147,9 @@ async fn watching_a_room_does_not_put_you_in_it() {
     let _ = watcher.next().await;
     watcher
         .send(Message::Text(
-            json!({ "type": "voice_watch", "channel_id": channel_id }).to_string(),
+            json!({ "type": "voice_watch", "channel_id": channel_id })
+                .to_string()
+                .into(),
         ))
         .await
         .unwrap();
@@ -156,7 +161,8 @@ async fn watching_a_room_does_not_put_you_in_it() {
                 "name": "arena",
                 "attenuation": {},
             })
-            .to_string(),
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
@@ -166,7 +172,7 @@ async fn watching_a_room_does_not_put_you_in_it() {
             match watcher.next().await {
                 Some(Ok(Message::Text(t))) if t.contains("voice_zone_create") => return t,
                 Some(Ok(_)) => {}
-                _ => return String::new(),
+                _ => return Default::default(),
             }
         }
     })
@@ -202,7 +208,9 @@ async fn a_zone_with_an_unsupported_auth_mode_is_refused() {
     let mut ws = tokio_tungstenite::connect_async(&url).await.unwrap().0;
     let _ = ws.next().await;
     ws.send(Message::Text(
-        json!({ "type": "voice_join", "channel_id": channel_id, "udp_port": 0 }).to_string(),
+        json!({ "type": "voice_join", "channel_id": channel_id, "udp_port": 0 })
+            .to_string()
+            .into(),
     ))
     .await
     .unwrap();
@@ -214,7 +222,8 @@ async fn a_zone_with_an_unsupported_auth_mode_is_refused() {
             "attenuation": {},
             "auth_mode": "session_roster",
         })
-        .to_string(),
+        .to_string()
+        .into(),
     ))
     .await
     .unwrap();
@@ -224,7 +233,7 @@ async fn a_zone_with_an_unsupported_auth_mode_is_refused() {
             match ws.next().await {
                 Some(Ok(Message::Text(t))) if t.contains("voice_zone_create") => return t,
                 Some(Ok(_)) => {}
-                _ => return String::new(),
+                _ => return Default::default(),
             }
         }
     })

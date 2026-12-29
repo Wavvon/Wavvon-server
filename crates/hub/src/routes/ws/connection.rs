@@ -18,7 +18,6 @@ const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2
 /// rather than never.
 const KEEPALIVE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(65);
 use super::handlers::{app, chat, mini_app, screen, stream_rtc, voice};
-use super::voice::get_voice_roster;
 
 pub(super) async fn handle_socket(
     socket: WebSocket,
@@ -205,6 +204,15 @@ pub(super) async fn handle_socket(
         let _ = ws_tx.send(Message::Text(hello.to_string().into())).await;
     }
 
+    let mut allied_changed = state.allied.watch();
+    let allied = if is_mini_app || alliance_voice_channel.is_some() {
+        Default::default()
+    } else {
+        crate::allied::reach(&state, &public_key).await
+    };
+    let mut subscribed = subscribed;
+    subscribed.extend(allied.readable.iter().cloned());
+
     let mut cs = ConnState::new(
         public_key.clone(),
         is_app,
@@ -214,12 +222,13 @@ pub(super) async fn handle_socket(
         subscribed,
         my_conversations,
     );
+    cs.allied = allied;
 
     // Push in-progress screen shares to this client.
     {
         let shares = state.screen_shares.read().await;
         for ((ch_id, _sharer), active) in shares.iter() {
-            if !cs.subscribed.contains(ch_id) {
+            if !cs.sees_streams(ch_id) {
                 continue;
             }
             for (stream_id, meta) in &active.streams {
@@ -243,6 +252,10 @@ pub(super) async fn handle_socket(
                     .insert((ch_id.clone(), stream_id.clone()));
             }
         }
+    }
+    for stream in screen::allied_streams(&cs, &state).await {
+        let json = serde_json::to_string(&stream.started()).unwrap();
+        let _ = ws_tx.send(Message::Text(json.into())).await;
     }
 
     // ── Liveness ─────────────────────────────────────────────────────────────
@@ -290,6 +303,9 @@ pub(super) async fn handle_socket(
                                 to_pubkey,
                             } = &event {
                                 if to_pubkey != &cs.public_key { continue; }
+                            } else if cs.alliance_voice_channel.is_some() {
+                                // Who this hub's members are is not for a visitor.
+                                continue;
                             }
                             let json = pre_json.to_string();
                             if ws_tx.send(Message::Text(json.into())).await.is_err() {
@@ -297,12 +313,17 @@ pub(super) async fn handle_socket(
                             }
                             continue;
                         }
-                        if cs.subscribed.contains(event.channel_id()) {
+                        if cs.hears(&event) {
                             // Typing: filter own events.
                             if let crate::routes::chat_models::ChatEvent::Typing {
                                 public_key: sender_key, ..
                             } = &event {
                                 if sender_key == &cs.public_key { continue; }
+                            }
+                            if let crate::routes::chat_models::ChatEvent::Allied {
+                                actor: Some(actor), ..
+                            } = &event {
+                                if actor == &cs.public_key { continue; }
                             }
                             // New message: ephemeral visibility filter.
                             if let crate::routes::chat_models::ChatEvent::New {
@@ -373,6 +394,29 @@ pub(super) async fn handle_socket(
                 }
             }
 
+            // ── Channels of allied hubs came, went or changed grants ──────
+            Ok(()) = allied_changed.changed(), if !is_mini_app => {
+                if let Some(room) = cs.alliance_voice_channel.clone() {
+                    if !tell(&mut ws_tx, recheck_access(&mut cs, &state).await).await {
+                        break;
+                    }
+                    // Their hub no longer presents them: watching ends too.
+                    if crate::routes::alliances::visitor_context(&state.db, &cs.public_key, &room)
+                        .await
+                        .is_none()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                let reach = crate::allied::reach(&state, &cs.public_key).await;
+                for ch in cs.allied.readable.difference(&reach.readable) {
+                    cs.subscribed.remove(ch);
+                }
+                cs.subscribed.extend(reach.readable.iter().cloned());
+                cs.allied = reach;
+            }
+
             // ── Bot-targeted push messages ────────────────────────────────
             bot_msg = bot_rx.recv() => {
                 match bot_msg {
@@ -392,9 +436,16 @@ pub(super) async fn handle_socket(
                 // Every sender gone means the hub closed this session
                 // (`AppState::close_sessions_of`): ban, kick, leave, or a
                 // recovery that retired the key.
-                let Some(msg) = key_msg else { break };
-                if matches!(msg, WsServerMessage::AccessChanged) {
-                    recheck_access(&mut cs, &state).await;
+                let Some(msg) = key_msg else {
+                    if let Some(channel_id) = cs.voice_channel.clone() {
+                        tell(&mut ws_tx, Some(WsServerMessage::VoiceKicked { channel_id })).await;
+                    }
+                    break;
+                };
+                if matches!(msg, WsServerMessage::AccessChanged)
+                    && !tell(&mut ws_tx, recheck_access(&mut cs, &state).await).await
+                {
+                    break;
                 }
                 if let WsServerMessage::VoiceKicked { channel_id } = &msg {
                     if cs.voice_channel.as_deref() == Some(channel_id.as_str()) {
@@ -426,6 +477,9 @@ pub(super) async fn handle_socket(
                 }
                 if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
                     break;
+                }
+                if let Some(room) = &cs.alliance_voice_channel {
+                    crate::routes::alliances::keep_visit(&state.db, &cs.public_key, room).await;
                 }
             }
 
@@ -500,6 +554,8 @@ pub(super) async fn handle_socket(
                     let in_same_channel = cs.voice_channel.as_deref()
                         == Some(channel_id.as_str())
                         || cs.watched_voice_channel.as_deref() == Some(channel_id.as_str());
+                    let is_roster_event = is_roster_event
+                        && cs.alliance_voice_channel.as_ref().is_none_or(|room| *room == channel_id);
                     if is_roster_event || (in_same_channel && !is_self) {
                         let json = serde_json::to_string(&msg).unwrap();
                         if ws_tx.send(Message::Text(json.into())).await.is_err() {
@@ -596,6 +652,7 @@ pub(super) async fn handle_socket(
         }
     }
 
+    state.allied.watch_room(&session_id, None).await;
     if let Some(ch_id) = cs.voice_channel {
         leave_voice(&state, &public_key, &ch_id).await;
     }
@@ -718,6 +775,21 @@ fn visitor_may_send(msg: &WsClientMessage) -> bool {
             | WsClientMessage::VoiceSelfState { .. }
             | WsClientMessage::VoiceKeyOffer { .. }
             | WsClientMessage::VoiceRtcOffer { .. }
+            | WsClientMessage::VoiceWhisperStart { .. }
+            | WsClientMessage::VoiceWhisperStop
+            | WsClientMessage::VoiceWhisperOptout { .. }
+            | WsClientMessage::VideoEnable { .. }
+            | WsClientMessage::VideoDisable { .. }
+            | WsClientMessage::VideoRequest { .. }
+            | WsClientMessage::VideoOffer { .. }
+            | WsClientMessage::VideoAnswer { .. }
+            | WsClientMessage::VideoIce { .. }
+            | WsClientMessage::ScreenShareStart { .. }
+            | WsClientMessage::ScreenShareStop { .. }
+            | WsClientMessage::StreamList
+            | WsClientMessage::StreamPublishOffer { .. }
+            | WsClientMessage::StreamViewOffer { .. }
+            | WsClientMessage::StreamViewClose { .. }
             | WsClientMessage::Ping { .. }
     )
 }
@@ -729,9 +801,6 @@ fn msg_kind(msg: &WsClientMessage) -> &'static str {
     match msg {
         WsClientMessage::Subscribe { .. } => "subscribe",
         WsClientMessage::Unsubscribe { .. } => "unsubscribe",
-        WsClientMessage::StreamPublishOffer { .. } => "stream_publish_offer",
-        WsClientMessage::StreamViewOffer { .. } => "stream_view_offer",
-        WsClientMessage::StreamViewClose { .. } => "stream_view_close",
         WsClientMessage::Typing { .. } => "typing",
         WsClientMessage::SetStatus { .. } => "set_status",
         WsClientMessage::DmTyping { .. } => "dm_typing",
@@ -784,15 +853,21 @@ async fn dispatch_client_msg(
         WsClientMessage::VoiceWatch { channel_id } => {
             // Watching subscribes to the room's speaking events, so it needs
             // the same visibility the channel list grants: read or join.
-            let visible =
-                crate::permissions::channel_permissions(&state.db, &cs.public_key, &channel_id)
+            let allied = state.allied.knows(&channel_id).await;
+            let visible = if allied {
+                cs.allied.open.contains(&channel_id)
+            } else {
+                cs.channel_permissions(state, &channel_id)
                     .await
                     .map(|p| {
                         p.has(crate::permissions::VOICE_JOIN)
                             || p.has(crate::permissions::MESSAGES_READ)
                     })
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+            };
             if visible {
+                let room = allied.then_some(channel_id.as_str());
+                state.allied.watch_room(&cs.session_id, room).await;
                 cs.watched_voice_channel = Some(channel_id);
             }
             DispatchResult::Continue
@@ -813,6 +888,7 @@ async fn dispatch_client_msg(
             DispatchResult::Continue
         }
         WsClientMessage::VoiceUnwatch => {
+            state.allied.watch_room(&cs.session_id, None).await;
             cs.watched_voice_channel = None;
             DispatchResult::Continue
         }
@@ -846,6 +922,7 @@ async fn dispatch_client_msg(
             voice::handle_video_enable(cs, state, ws_tx, msg).await
         }
         WsClientMessage::VideoDisable { .. } => voice::handle_video_disable(cs, state, msg).await,
+        WsClientMessage::VideoRequest { .. } => voice::handle_video_request(cs, state, msg).await,
         WsClientMessage::VideoOffer { .. } => voice::handle_video_offer(cs, state, msg).await,
         WsClientMessage::VideoAnswer { .. } => voice::handle_video_answer(cs, state, msg).await,
         WsClientMessage::VideoIce { .. } => voice::handle_video_ice(cs, state, msg).await,
@@ -957,7 +1034,7 @@ pub async fn leave_voice(state: &AppState, public_key: &str, channel_id: &str) {
     // announce them leaving either (a Left for someone who toggled invisible
     // mid-call was already emitted by handle_set_status). Same gate as the
     // join broadcast.
-    if !crate::routes::users::is_invisible(&state.db, public_key).await {
+    if !crate::routes::users::is_invisible(state, public_key).await {
         let _ = state.voice_event_tx.send((
             channel_id.to_string(),
             WsServerMessage::VoiceParticipantLeft {
@@ -1074,14 +1151,7 @@ pub async fn leave_voice(state: &AppState, public_key: &str, channel_id: &str) {
     }
 
     // Broadcast updated roster.
-    let roster = get_voice_roster(state, channel_id).await;
-    let _ = state.voice_event_tx.send((
-        channel_id.to_string(),
-        WsServerMessage::VoiceRosterUpdate {
-            channel_id: channel_id.to_string(),
-            participants: roster,
-        },
-    ));
+    super::voice::announce_roster(state, channel_id).await;
 
     // The departing user may be a RECIPIENT in other users' whisper
     // sessions; re-resolve here (not just in the explicit voice-leave
@@ -1090,12 +1160,78 @@ pub async fn leave_voice(state: &AppState, public_key: &str, channel_id: &str) {
     super::voice::re_resolve_whisper_sessions(state).await;
 }
 
+/// `false` when the socket is gone.
+async fn tell(
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    msg: Option<WsServerMessage>,
+) -> bool {
+    let Some(msg) = msg else { return true };
+    let json = serde_json::to_string(&msg).unwrap();
+    ws_tx.send(Message::Text(json.into())).await.is_ok()
+}
+
+/// End what this connection shares or films where it no longer may.
+async fn recheck_media(cs: &ConnState, state: &Arc<AppState>) {
+    use crate::permissions::{VOICE_CAMERA, VOICE_JOIN, VOICE_SCREEN_SHARE};
+    let mine: Vec<(String, String)> = state
+        .screen_shares
+        .read()
+        .await
+        .iter()
+        .filter(|((_, sharer), _)| sharer == &cs.public_key)
+        .flat_map(|((ch, _), share)| {
+            share
+                .streams
+                .iter()
+                .filter(|(_, m)| m.session_id == cs.session_id)
+                .map(|(id, _)| (ch.clone(), id.clone()))
+        })
+        .collect();
+    for (channel_id, stream_id) in mine {
+        let may = cs
+            .channel_permissions(state, &channel_id)
+            .await
+            .is_ok_and(|p| p.has(VOICE_JOIN) && p.has(VOICE_SCREEN_SHARE));
+        if !may {
+            let _ = screen::handle_screen_share_stop(
+                cs,
+                state,
+                WsClientMessage::ScreenShareStop {
+                    channel_id,
+                    stream_id,
+                },
+            )
+            .await;
+        }
+    }
+    let Some(channel_id) = cs.voice_channel.clone() else {
+        return;
+    };
+    let filming = state
+        .video_channels
+        .read()
+        .await
+        .get(&channel_id)
+        .is_some_and(|on| on.contains(&cs.public_key));
+    let may = cs
+        .channel_permissions(state, &channel_id)
+        .await
+        .is_ok_and(|p| p.has(VOICE_CAMERA));
+    if filming && !may {
+        let _ =
+            voice::handle_video_disable(cs, state, WsClientMessage::VideoDisable { channel_id })
+                .await;
+    }
+}
+
 /// Drop the channels this connection can no longer read, and leave voice it
-/// can no longer join. A room it was moved into keeps it there: the move was
-/// the authorization, the same exception the voice-join gate makes.
-async fn recheck_access(cs: &mut ConnState, state: &Arc<AppState>) {
+/// can no longer join: the answer is what to tell the client then. A room it was
+/// moved into keeps it there: the move was the authorization, the same
+/// exception the voice-join gate makes.
+async fn recheck_access(cs: &mut ConnState, state: &Arc<AppState>) -> Option<WsServerMessage> {
+    recheck_media(cs, state).await;
     let mut lost = Vec::new();
-    for ch in cs.subscribed.iter() {
+    for ch in cs.subscribed.difference(&cs.allied.readable) {
         let may_read = crate::permissions::channel_permissions(&state.db, &cs.public_key, ch)
             .await
             .is_ok_and(|p| p.has(crate::permissions::MESSAGES_READ));
@@ -1107,13 +1243,9 @@ async fn recheck_access(cs: &mut ConnState, state: &Arc<AppState>) {
         cs.subscribed.remove(&ch);
     }
 
-    let Some(vc) = cs.voice_channel.clone() else {
-        return;
-    };
-    if cs.alliance_voice_channel.as_deref() == Some(vc.as_str()) {
-        return;
-    }
-    let may_join = crate::permissions::channel_permissions(&state.db, &cs.public_key, &vc)
+    let vc = cs.voice_channel.clone()?;
+    let may_join = cs
+        .channel_permissions(state, &vc)
         .await
         .is_ok_and(|p| p.has(crate::permissions::VOICE_JOIN));
     let granted = state
@@ -1131,8 +1263,11 @@ async fn recheck_access(cs: &mut ConnState, state: &Arc<AppState>) {
             .await
             .unwrap_or(false);
     if muted || (!may_join && !granted) {
-        let _ =
-            voice::handle_voice_leave(cs, state, WsClientMessage::VoiceLeave { channel_id: vc })
-                .await;
+        let leave = WsClientMessage::VoiceLeave {
+            channel_id: vc.clone(),
+        };
+        let _ = voice::handle_voice_leave(cs, state, leave).await;
+        return Some(WsServerMessage::VoiceKicked { channel_id: vc });
     }
+    None
 }

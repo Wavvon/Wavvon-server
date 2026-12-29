@@ -10,7 +10,7 @@
 // in the picture.
 
 import { spawn, execSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -126,6 +126,11 @@ export function teardown() {
   try { execSync("taskkill //IM wavvon-hub.exe //F", { stdio: "ignore" }); } catch {}
   try { execSync("taskkill //IM wavvon-farm.exe //F", { stdio: "ignore" }); } catch {}
   for (const d of tempDirs) {
+    // A hub that is killed leaves its bundled PostgreSQL running.
+    try {
+      const pid = Number(readFileSync(join(d, "pgdata", "postmaster.pid"), "utf8").split("\n")[0]);
+      if (pid) execSync(`taskkill /PID ${pid} /T /F`, { stdio: "ignore" });
+    } catch { /* it had none */ }
     try { rmSync(d, { recursive: true, force: true }); } catch {}
   }
 }
@@ -153,6 +158,19 @@ export function check(cond, msg) {
 export function checkEq(actual, expected, msg) {
   if (actual !== expected) {
     throw new Error(`${msg}\n    expected: ${expected}\n    actual:   ${actual}`);
+  }
+}
+
+/** Runs `fn` until it stops throwing: news between hubs travels over their link. */
+export async function eventually(fn, ms = 20_000) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (Date.now() > deadline) throw e;
+      await new Promise((r) => setTimeout(r, 150));
+    }
   }
 }
 
@@ -360,4 +378,23 @@ export async function farmToken(farmUrl, id) {
   });
   check(v.status === 200, `farm verify: ${v.status} ${JSON.stringify(v.body)}`);
   return v.body.token;
+}
+
+/** A member's socket that remembers what it is told. */
+export async function listen(hubUrl, token, channels = []) {
+  const ws = new WebSocket(`${hubUrl.replace(/^http/, "ws")}/ws?token=${token}`);
+  const got = [];
+  ws.onmessage = (e) => { try { got.push(JSON.parse(e.data)); } catch { /* not JSON */ } };
+  await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = () => no(new Error("the socket was refused")); });
+  const say = (msg) => ws.send(JSON.stringify(msg));
+  for (const channel_id of channels) say({ type: "subscribe", channel_id });
+  return {
+    say,
+    close: () => ws.close(),
+    hears: (type, fits = () => true, ms = 10_000) => eventually(async () => {
+      const m = got.find((x) => x.type === type && fits(x));
+      check(m, `${type} never arrived, only ${[...new Set(got.map((x) => x.type))].join()}`);
+      return m;
+    }, ms),
+  };
 }

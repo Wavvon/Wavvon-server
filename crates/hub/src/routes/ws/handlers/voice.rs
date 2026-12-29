@@ -9,8 +9,8 @@ use crate::state::{AppState, PendingVoiceBind};
 
 use crate::routes::ws::conn_state::{ConnState, DispatchResult};
 use crate::routes::ws::voice::{
-    apply_pending_voice_move_assignment, get_voice_participants, get_voice_roster,
-    re_resolve_whisper_sessions, resolve_whisper_target_pubkeys, send_whisper_notification,
+    apply_pending_voice_move_assignment, get_voice_participants, re_resolve_whisper_sessions,
+    resolve_whisper_target_pubkeys, send_whisper_notification,
 };
 
 use super::{send_error, WsTx};
@@ -121,21 +121,7 @@ pub(in crate::routes::ws) async fn handle_voice_join(
     // somebody with the authority to move people put this one here, and that
     // move is the authorization. Still the single enforcement point that
     // bypasses the gate; the grant is never consulted anywhere else.
-    //
-    // A visitor holds no role here: what the channel grants the alliance's
-    // roles, from the visit's own record, is the whole answer.
-    let gate = if cs.alliance_voice_channel.is_some() {
-        match crate::routes::alliances::visitor_context(&state.db, &cs.public_key).await {
-            Some(ctx) => ctx.permissions(&state.db).await,
-            None => Err((
-                axum::http::StatusCode::FORBIDDEN,
-                "no live visit".to_string(),
-            )),
-        }
-    } else {
-        crate::permissions::channel_permissions(&state.db, &cs.public_key, &channel_id).await
-    };
-    match gate {
+    match cs.channel_permissions(state, &channel_id).await {
         Ok(perms) if !perms.has(crate::permissions::VOICE_JOIN) => {
             let has_grant = state
                 .staging_voice_grants
@@ -505,7 +491,7 @@ pub(in crate::routes::ws) async fn handle_voice_join(
     // An invisible joiner is announced to no one (decisions.md 2026-07-12:
     // shown offline to everyone else). Their own client already got the
     // VoiceJoined reply above, which includes their entry.
-    if !crate::routes::users::is_invisible(&state.db, &cs.public_key).await {
+    if !crate::routes::users::is_invisible(state, &cs.public_key).await {
         let _ = state.voice_event_tx.send((
             channel_id.clone(),
             WsServerMessage::VoiceParticipantJoined {
@@ -517,6 +503,7 @@ pub(in crate::routes::ws) async fn handle_voice_join(
                     visiting_from,
                     muted: false,
                     deafened: false,
+                    camera: false,
                     device_record: device_record.clone(),
                     device_chain: device_chain.clone(),
                 },
@@ -524,14 +511,7 @@ pub(in crate::routes::ws) async fn handle_voice_join(
         ));
     }
 
-    let roster = get_voice_roster(state, &channel_id).await;
-    let _ = state.voice_event_tx.send((
-        channel_id.clone(),
-        WsServerMessage::VoiceRosterUpdate {
-            channel_id: channel_id.clone(),
-            participants: roster,
-        },
-    ));
+    super::super::voice::announce_roster(state, &channel_id).await;
 
     re_resolve_whisper_sessions(state).await;
 
@@ -706,7 +686,7 @@ pub(in crate::routes::ws) async fn handle_voice_speaking(
     );
     // A speaking indicator for a hidden participant would out them — same
     // gate as the join/leave broadcasts. Their audio still relays.
-    if crate::routes::users::is_invisible(&state.db, &cs.public_key).await {
+    if crate::routes::users::is_invisible(state, &cs.public_key).await {
         return DispatchResult::Continue;
     }
     let _ = state.voice_event_tx.send((
@@ -748,20 +728,40 @@ pub(in crate::routes::ws) async fn handle_voice_self_state(
         .write()
         .await
         .insert(cs.public_key.clone(), (muted, deafened));
+    announce_self_state(state, channel_id, &cs.public_key).await;
+    DispatchResult::Continue
+}
+
+/// Microphone, sound and camera of one participant, to whoever has the room
+/// open.
+async fn announce_self_state(state: &AppState, channel_id: String, public_key: &str) {
     // Same gate as speaking: an invisible participant is not announced.
-    if crate::routes::users::is_invisible(&state.db, &cs.public_key).await {
-        return DispatchResult::Continue;
+    if crate::routes::users::is_invisible(state, public_key).await {
+        return;
     }
+    let (muted, deafened) = state
+        .voice_self_state
+        .read()
+        .await
+        .get(public_key)
+        .copied()
+        .unwrap_or_default();
+    let camera = state
+        .video_channels
+        .read()
+        .await
+        .get(&channel_id)
+        .is_some_and(|on| on.contains(public_key));
     let _ = state.voice_event_tx.send((
         channel_id.clone(),
         WsServerMessage::VoiceParticipantSelfState {
             channel_id,
-            public_key: cs.public_key.clone(),
+            public_key: public_key.to_string(),
             muted,
             deafened,
+            camera,
         },
     ));
-    DispatchResult::Continue
 }
 
 pub(in crate::routes::ws) async fn handle_voice_whisper_start(
@@ -1344,12 +1344,10 @@ pub(in crate::routes::ws) async fn handle_video_enable(
     }
 
     // Being in the call is not enough: the camera is its own grant (#277).
-    let may_camera =
-        match crate::permissions::channel_permissions(&state.db, &cs.public_key, &channel_id).await
-        {
-            Ok(perms) => perms.has(crate::permissions::VOICE_CAMERA),
-            Err(_) => false,
-        };
+    let may_camera = match cs.channel_permissions(state, &channel_id).await {
+        Ok(perms) => perms.has(crate::permissions::VOICE_CAMERA),
+        Err(_) => false,
+    };
     if !may_camera {
         return send_error(
             ws_tx,
@@ -1367,6 +1365,7 @@ pub(in crate::routes::ws) async fn handle_video_enable(
         .or_default()
         .insert(cs.public_key.clone());
 
+    announce_self_state(state, channel_id.clone(), &cs.public_key).await;
     let reply = WsServerMessage::VideoParticipantEnabled {
         channel_id: channel_id.clone(),
         pubkey: cs.public_key.clone(),
@@ -1398,6 +1397,7 @@ pub(in crate::routes::ws) async fn handle_video_disable(
         }
     }
 
+    announce_self_state(state, channel_id.clone(), &cs.public_key).await;
     let reply = WsServerMessage::VideoParticipantDisabled {
         channel_id: channel_id.clone(),
         pubkey: cs.public_key.clone(),
@@ -1445,6 +1445,43 @@ async fn may_signal_video(
         CameraOn::Target => on(to),
         CameraOn::Either => on(from) || on(to),
     }
+}
+
+pub(in crate::routes::ws) async fn handle_video_request(
+    cs: &ConnState,
+    state: &Arc<AppState>,
+    msg: WsClientMessage,
+) -> DispatchResult {
+    let WsClientMessage::VideoRequest {
+        channel_id,
+        to_pubkey,
+        watch,
+    } = msg
+    else {
+        return DispatchResult::Continue;
+    };
+    if !may_signal_video(
+        state,
+        &channel_id,
+        &cs.public_key,
+        &to_pubkey,
+        CameraOn::Target,
+    )
+    .await
+    {
+        return DispatchResult::Continue;
+    }
+    let reply = WsServerMessage::VideoRequestIn {
+        channel_id: channel_id.clone(),
+        from_pubkey: cs.public_key.clone(),
+        to_pubkey,
+        watch,
+    };
+    let ev = crate::routes::chat_models::ChatEvent::Video { channel_id };
+    let json: std::sync::Arc<str> =
+        std::sync::Arc::from(serde_json::to_string(&reply).unwrap().as_str());
+    let _ = state.chat_tx.send((ev, json));
+    DispatchResult::Continue
 }
 
 pub(in crate::routes::ws) async fn handle_video_offer(

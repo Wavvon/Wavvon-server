@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::middleware::AuthUser;
+use crate::auth::channel_caller::ChannelCaller;
 use crate::state::AppState;
 
 #[derive(Deserialize)]
@@ -32,7 +32,7 @@ pub struct SearchResult {
 
 pub async fn search_messages(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Query(params): Query<SearchQuery>,
 ) -> Result<Json<Vec<SearchResult>>, (StatusCode, String)> {
     if params.q.trim().len() < 2 {
@@ -42,12 +42,7 @@ pub async fn search_messages(
     let limit = params.limit.clamp(1, 100);
 
     // Text channels the caller can read (§3.5) and is not banned from.
-    let readable = crate::permissions::channels_with_permission(
-        &state.db,
-        &user.public_key,
-        crate::permissions::MESSAGES_READ,
-    )
-    .await?;
+    let readable = user.readable_channels(&state.db).await?;
     let visible_channels: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM channels
          WHERE is_category = false
@@ -64,20 +59,60 @@ pub async fn search_messages(
     .filter(|id: &String| readable.contains(id))
     .collect();
 
+    let theirs = allied_results(&state, &user, &params.q, limit);
+    let ours = search_here(&state, visible_channels, params.q.trim(), limit);
+    let (theirs, mut found) = tokio::join!(theirs, ours);
+    found.extend(theirs);
+    // Each hub ranks its own, and two rankings do not compare.
+    if user.visitor.is_none() && !state.allied.is_empty().await {
+        found.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+        found.truncate(limit as usize);
+    }
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|r| seen.insert(r.message_id.clone()));
+    Ok(Json(found))
+}
+
+async fn allied_results(
+    state: &AppState,
+    user: &ChannelCaller,
+    q: &str,
+    limit: i64,
+) -> Vec<SearchResult> {
+    if user.visitor.is_some() {
+        return Vec::new();
+    }
+    let query: String = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("q", q)
+        .append_pair("limit", &limit.to_string())
+        .finish();
+    crate::allied::ask_all(state, &user.public_key, &format!("/search?{query}"))
+        .await
+        .into_iter()
+        .flat_map(|v| serde_json::from_value::<Vec<SearchResult>>(v).unwrap_or_default())
+        .collect()
+}
+
+async fn search_here(
+    state: &AppState,
+    visible_channels: Vec<String>,
+    q: &str,
+    limit: i64,
+) -> Vec<SearchResult> {
     if visible_channels.is_empty() {
-        return Ok(Json(vec![]));
+        return Vec::new();
     }
 
     // Query Tantivy with visibility filter.
     let search_params = crate::search::SearchParams {
-        q: params.q.trim().to_string(),
+        q: q.to_string(),
         channel_ids: visible_channels,
         limit: limit as usize,
     };
     let hits = state.search.query(&search_params).await.unwrap_or_default();
 
     if hits.is_empty() {
-        return Ok(Json(vec![]));
+        return Vec::new();
     }
 
     // Fetch channel name and sender display name for each hit from the DB.
@@ -108,8 +143,7 @@ pub async fn search_messages(
         .map(|(id, channel_name, sender_name)| (id, (channel_name, sender_name)))
         .collect();
 
-    let results: Vec<SearchResult> = hits
-        .into_iter()
+    hits.into_iter()
         .filter_map(|hit| {
             let (channel_name, sender_name) = meta_map.get(&hit.message_id)?.clone();
             Some(SearchResult {
@@ -122,7 +156,5 @@ pub async fn search_messages(
                 created_at: hit.timestamp,
             })
         })
-        .collect();
-
-    Ok(Json(results))
+        .collect()
 }

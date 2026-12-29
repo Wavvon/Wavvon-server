@@ -905,13 +905,13 @@ async fn hub_base(state: &AppState, headers: &HeaderMap) -> String {
 /// reports them: what a public face of the hub (invite preview, hub card) shows.
 pub async fn public_counts(state: &AppState) -> Result<(i64, i64), (StatusCode, String)> {
     let db_err = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"));
-    let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+    let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE is_member")
         .fetch_one(&state.db)
         .await
         .map_err(db_err)?;
     let connected: Vec<String> = state.online_users.read().await.keys().cloned().collect();
     let online: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM users WHERE public_key = ANY($1)
+        "SELECT COUNT(*) FROM users WHERE public_key = ANY($1) AND is_member
          AND presence_status IS DISTINCT FROM 'invisible'",
     )
     .bind(&connected)

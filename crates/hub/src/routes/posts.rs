@@ -1,20 +1,20 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use uuid::Uuid;
 
+use crate::auth::channel_caller::ChannelCaller;
 use crate::auth::handlers::unix_timestamp;
-use crate::auth::middleware::{AuthUser, PeerHub};
+use crate::auth::middleware::AuthUser;
 use crate::permissions;
 use crate::routes::chat_models::ChatEvent;
 use crate::routes::post_models::{
     post_to_summary, reply_to_view, CreatePostRequest, CreateReplyRequest, CreateTagRequest,
-    EditPostRequest, EditReplyRequest, EditTagRequest, FederatedCreatePostRequest,
-    FederatedCreateReplyRequest, FederatedReactionRequest, FederatedRetractRequest, ForumTag,
-    PostDetail, PostListParams, PostRow, PostSearchHit, PostSummary, ReactionCount,
-    ReplyListParams, ReplyRow, ReplyView, SearchParams, TagRef,
+    EditPostRequest, EditReplyRequest, EditTagRequest, ForumTag, PostDetail, PostListParams,
+    PostRow, PostSearchHit, PostSummary, ReactionCount, ReplyListParams, ReplyRow, ReplyView,
+    SearchParams, TagRef,
 };
 use crate::state::AppState;
 
@@ -45,11 +45,11 @@ async fn require_forum_channel(
 /// markers and reactions all expose or act on a forum's content.
 async fn require_forum_read(
     db: &sqlx::PgPool,
-    public_key: &str,
+    user: &ChannelCaller,
     channel_id: &str,
 ) -> Result<(), (StatusCode, String)> {
     require_forum_channel(db, channel_id).await?;
-    permissions::channel_permissions(db, public_key, channel_id)
+    user.channel_permissions(db, channel_id)
         .await?
         .require(permissions::MESSAGES_READ)
 }
@@ -306,11 +306,11 @@ async fn validate_post_tags(
 
 pub async fn list_posts(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(channel_id): Path<String>,
     Query(params): Query<PostListParams>,
 ) -> Result<Json<Vec<PostSummary>>, (StatusCode, String)> {
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
     list_posts_with(state, user, channel_id, params, perms).await
 }
 
@@ -318,7 +318,7 @@ pub async fn list_posts(
 /// holds no role here, so the alliance route passes the `everyone` floor.
 pub async fn list_posts_with(
     state: Arc<AppState>,
-    user: AuthUser,
+    user: ChannelCaller,
     channel_id: String,
     params: PostListParams,
     perms: permissions::UserPermissions,
@@ -432,7 +432,7 @@ async fn created_post(
 
 pub async fn create_post(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(channel_id): Path<String>,
     Json(req): Json<CreatePostRequest>,
 ) -> Result<(StatusCode, Json<PostDetail>), (StatusCode, String)> {
@@ -443,14 +443,14 @@ pub async fn create_post(
 
 async fn store_post(
     state: Arc<AppState>,
-    user: AuthUser,
+    user: ChannelCaller,
     channel_id: String,
     req: CreatePostRequest,
     id: String,
 ) -> Result<(StatusCode, Json<PostDetail>), (StatusCode, String)> {
     require_forum_channel(&state.db, &channel_id).await?;
 
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
     perms.require(permissions::FORUM_POSTS_CREATE)?;
     let stored = sqlx::query_as("SELECT author_pubkey, channel_id FROM posts WHERE id = $1")
         .bind(&id)
@@ -460,7 +460,7 @@ async fn store_post(
     if crate::idempotent::is_repeat(stored, &user.public_key, &channel_id)? {
         return created_post(&state, &channel_id, &id, &user.public_key, &perms).await;
     }
-    crate::routes::messages::require_may_post(&state, &user.public_key, &channel_id).await?;
+    crate::routes::messages::require_may_post(&state, &user, &channel_id).await?;
 
     let title = req.title.trim().to_string();
     let body = req.body.trim().to_string();
@@ -499,8 +499,8 @@ async fn store_post(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     sqlx::query(
-        "INSERT INTO posts (id, channel_id, author_pubkey, title, body, created_at, last_activity_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        "INSERT INTO posts (id, channel_id, author_pubkey, title, body, created_at, last_activity_at, author_hub)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(&id)
     .bind(&channel_id)
@@ -509,6 +509,7 @@ async fn store_post(
     .bind(&body)
     .bind(now)
     .bind(now)
+    .bind(user.origin_hub())
     .execute(&mut *tx)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -540,6 +541,7 @@ async fn store_post(
             "type": "post_created",
             "channel_id": channel_id,
             "post_id": id,
+            "author_pubkey": user.public_key,
         }),
     );
 
@@ -550,18 +552,18 @@ async fn store_post(
 
 pub async fn get_post(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, post_id)): Path<(String, String)>,
     Query(params): Query<ReplyListParams>,
 ) -> Result<Json<PostDetail>, (StatusCode, String)> {
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
     get_post_with(state, user, channel_id, post_id, params, perms).await
 }
 
 /// `get_post` with the caller's permissions supplied; see `list_posts_with`.
 pub async fn get_post_with(
     state: Arc<AppState>,
-    user: AuthUser,
+    user: ChannelCaller,
     channel_id: String,
     post_id: String,
     params: ReplyListParams,
@@ -664,7 +666,7 @@ pub async fn get_post_with(
 
 pub async fn edit_post(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, post_id)): Path<(String, String)>,
     Json(req): Json<EditPostRequest>,
 ) -> Result<Json<PostDetail>, (StatusCode, String)> {
@@ -675,9 +677,12 @@ pub async fn edit_post(
         return Err((StatusCode::GONE, "post_deleted".to_string()));
     }
 
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
     let can_moderate = perms.has(permissions::FORUM_POSTS_MANAGE);
-    if row.author_pubkey != user.public_key && !can_moderate {
+    if user.visitor.is_some() {
+        perms.require(permissions::MESSAGES_READ)?;
+    }
+    if !user.wrote(&row.author_pubkey, row.author_hub.as_deref()) && !can_moderate {
         return Err((StatusCode::FORBIDDEN, "forbidden".to_string()));
     }
 
@@ -774,7 +779,7 @@ pub async fn edit_post(
 
 pub async fn delete_post(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, post_id)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     require_forum_channel(&state.db, &channel_id).await?;
@@ -784,8 +789,13 @@ pub async fn delete_post(
         return Ok(StatusCode::NO_CONTENT);
     }
 
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
-    if row.author_pubkey != user.public_key && !perms.has(permissions::FORUM_POSTS_MANAGE) {
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
+    if user.visitor.is_some() {
+        perms.require(permissions::MESSAGES_READ)?;
+    }
+    if !user.wrote(&row.author_pubkey, row.author_hub.as_deref())
+        && !perms.has(permissions::FORUM_POSTS_MANAGE)
+    {
         return Err((StatusCode::FORBIDDEN, "forbidden".to_string()));
     }
 
@@ -831,7 +841,7 @@ async fn created_reply(
 
 pub async fn create_reply(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, post_id)): Path<(String, String)>,
     Json(req): Json<CreateReplyRequest>,
 ) -> Result<(StatusCode, Json<crate::routes::post_models::ReplyView>), (StatusCode, String)> {
@@ -842,7 +852,7 @@ pub async fn create_reply(
 
 async fn store_reply(
     state: Arc<AppState>,
-    user: AuthUser,
+    user: ChannelCaller,
     (channel_id, post_id): (String, String),
     req: CreateReplyRequest,
     id: String,
@@ -853,7 +863,7 @@ async fn store_reply(
     // check below, and FORUM_POSTS_MANAGE must be channel-scoped, so resolve
     // once through channel_permissions rather than splitting the two
     // checks across two resolvers.
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
     perms.require(permissions::MESSAGES_SEND)?;
     let stored = sqlx::query_as("SELECT author_pubkey, post_id FROM post_replies WHERE id = $1")
         .bind(&id)
@@ -863,7 +873,7 @@ async fn store_reply(
     if crate::idempotent::is_repeat(stored, &user.public_key, &post_id)? {
         return created_reply(&state, &post_id, &id, &user.public_key, &perms).await;
     }
-    crate::routes::messages::require_may_post(&state, &user.public_key, &channel_id).await?;
+    crate::routes::messages::require_may_post(&state, &user, &channel_id).await?;
 
     let row = require_post(&state.db, &channel_id, &post_id).await?;
     if row.deleted_at.is_some() {
@@ -909,8 +919,8 @@ async fn store_reply(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     sqlx::query(
-        "INSERT INTO post_replies (id, post_id, author_pubkey, body, created_at, reply_to_id)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO post_replies (id, post_id, author_pubkey, body, created_at, reply_to_id, author_hub)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
     .bind(&id)
     .bind(&post_id)
@@ -918,6 +928,7 @@ async fn store_reply(
     .bind(&body)
     .bind(now)
     .bind(&req.reply_to_id)
+    .bind(user.origin_hub())
     .execute(&mut *tx)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -950,6 +961,7 @@ async fn store_reply(
             "channel_id": channel_id,
             "post_id": post_id,
             "reply_id": id,
+            "author_pubkey": user.public_key,
         }),
     );
 
@@ -960,7 +972,7 @@ async fn store_reply(
 
 pub async fn edit_reply(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, post_id, reply_id)): Path<(String, String, String)>,
     Json(req): Json<EditReplyRequest>,
 ) -> Result<Json<crate::routes::post_models::ReplyView>, (StatusCode, String)> {
@@ -972,9 +984,12 @@ pub async fn edit_reply(
         return Err((StatusCode::GONE, "reply_deleted".to_string()));
     }
 
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
     let can_moderate = perms.has(permissions::FORUM_POSTS_MANAGE);
-    if reply.author_pubkey != user.public_key && !can_moderate {
+    if user.visitor.is_some() {
+        perms.require(permissions::MESSAGES_READ)?;
+    }
+    if !user.wrote(&reply.author_pubkey, reply.author_hub.as_deref()) && !can_moderate {
         return Err((StatusCode::FORBIDDEN, "forbidden".to_string()));
     }
 
@@ -1017,7 +1032,7 @@ pub async fn edit_reply(
 
 pub async fn delete_reply(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, post_id, reply_id)): Path<(String, String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     require_forum_channel(&state.db, &channel_id).await?;
@@ -1028,8 +1043,13 @@ pub async fn delete_reply(
         return Ok(StatusCode::NO_CONTENT);
     }
 
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
-    if reply.author_pubkey != user.public_key && !perms.has(permissions::FORUM_POSTS_MANAGE) {
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
+    if user.visitor.is_some() {
+        perms.require(permissions::MESSAGES_READ)?;
+    }
+    if !user.wrote(&reply.author_pubkey, reply.author_hub.as_deref())
+        && !perms.has(permissions::FORUM_POSTS_MANAGE)
+    {
         return Err((StatusCode::FORBIDDEN, "forbidden".to_string()));
     }
 
@@ -1068,12 +1088,12 @@ pub async fn delete_reply(
 
 pub async fn pin_post(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, post_id)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     require_forum_channel(&state.db, &channel_id).await?;
 
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
     perms.require(permissions::FORUM_POSTS_MANAGE)?;
 
     let row = require_post(&state.db, &channel_id, &post_id).await?;
@@ -1104,12 +1124,12 @@ pub async fn pin_post(
 
 pub async fn unpin_post(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, post_id)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     require_forum_channel(&state.db, &channel_id).await?;
 
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
     perms.require(permissions::FORUM_POSTS_MANAGE)?;
 
     let row = require_post(&state.db, &channel_id, &post_id).await?;
@@ -1140,12 +1160,12 @@ pub async fn unpin_post(
 
 pub async fn lock_post(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, post_id)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     require_forum_channel(&state.db, &channel_id).await?;
 
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
     perms.require(permissions::FORUM_POSTS_MANAGE)?;
 
     let row = require_post(&state.db, &channel_id, &post_id).await?;
@@ -1176,12 +1196,12 @@ pub async fn lock_post(
 
 pub async fn unlock_post(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, post_id)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     require_forum_channel(&state.db, &channel_id).await?;
 
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
     perms.require(permissions::FORUM_POSTS_MANAGE)?;
 
     let row = require_post(&state.db, &channel_id, &post_id).await?;
@@ -1212,10 +1232,10 @@ pub async fn unlock_post(
 
 pub async fn mark_post_read(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, post_id)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    require_forum_read(&state.db, &user.public_key, &channel_id).await?;
+    require_forum_read(&state.db, &user, &channel_id).await?;
     // Ensure the post exists and belongs to this channel.
     let _ = require_post(&state.db, &channel_id, &post_id).await?;
 
@@ -1243,11 +1263,11 @@ pub struct ReactionRequest {
 
 pub async fn add_post_reaction(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, post_id)): Path<(String, String)>,
     Json(req): Json<ReactionRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    require_forum_read(&state.db, &user.public_key, &channel_id).await?;
+    require_forum_read(&state.db, &user, &channel_id).await?;
     let _ = require_post(&state.db, &channel_id, &post_id).await?;
 
     let emoji = req.emoji.trim();
@@ -1288,10 +1308,10 @@ pub async fn add_post_reaction(
 
 pub async fn remove_post_reaction(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, post_id, emoji)): Path<(String, String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    require_forum_read(&state.db, &user.public_key, &channel_id).await?;
+    require_forum_read(&state.db, &user, &channel_id).await?;
     let _ = require_post(&state.db, &channel_id, &post_id).await?;
 
     sqlx::query("DELETE FROM post_reactions WHERE post_id = $1 AND emoji = $2 AND user_key = $3")
@@ -1320,11 +1340,11 @@ pub async fn remove_post_reaction(
 
 pub async fn add_reply_reaction(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, post_id, reply_id)): Path<(String, String, String)>,
     Json(req): Json<ReactionRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    require_forum_read(&state.db, &user.public_key, &channel_id).await?;
+    require_forum_read(&state.db, &user, &channel_id).await?;
     let _ = require_post(&state.db, &channel_id, &post_id).await?;
     let _ = require_reply(&state.db, &post_id, &reply_id).await?;
 
@@ -1367,10 +1387,10 @@ pub async fn add_reply_reaction(
 
 pub async fn remove_reply_reaction(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path((channel_id, post_id, reply_id, emoji)): Path<(String, String, String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    require_forum_read(&state.db, &user.public_key, &channel_id).await?;
+    require_forum_read(&state.db, &user, &channel_id).await?;
     let _ = require_post(&state.db, &channel_id, &post_id).await?;
     let _ = require_reply(&state.db, &post_id, &reply_id).await?;
 
@@ -1400,11 +1420,11 @@ pub async fn remove_reply_reaction(
 
 pub async fn search_posts(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(channel_id): Path<String>,
     Query(params): Query<SearchParams>,
 ) -> Result<Json<Vec<PostSearchHit>>, (StatusCode, String)> {
-    require_forum_read(&state.db, &user.public_key, &channel_id).await?;
+    require_forum_read(&state.db, &user, &channel_id).await?;
 
     let q = params
         .q
@@ -1471,10 +1491,10 @@ pub async fn search_posts(
 
 pub async fn list_tags(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(channel_id): Path<String>,
 ) -> Result<Json<Vec<ForumTag>>, (StatusCode, String)> {
-    require_forum_read(&state.db, &user.public_key, &channel_id).await?;
+    require_forum_read(&state.db, &user, &channel_id).await?;
 
     let rows = sqlx::query_as::<_, ForumTag>(
         "SELECT id, channel_id, label, color, position, created_at
@@ -1629,676 +1649,6 @@ pub async fn delete_tag(
         .execute(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-    Ok(StatusCode::NO_CONTENT)
-}
-
-// ── Federation: proxied writes (forum.md §9 phase 2) ────────────────────────
-//
-// Hit only by an allied hub over `/federation/forum/...`, never by an end
-// user directly. `PeerHub` (not `AuthUser`) gates entry, mirroring
-// `receive_federated_dm`. Crucially, the CALLER's own local
-// `create_posts`/`send_messages`/`manage_posts` permissions do NOT apply
-// here -- the caller authenticates as itself (its hub identity), which
-// doesn't map to a member of this hub, so the only gate that matters is
-// alliance membership (does the channel's alliance share include this peer?)
-// plus what the channel grants the alliance roles the peer vouches for. Content is attributed to
-// the asserted `author_pubkey` with `author_hub` set to the caller's own
-// public key -- never a client-supplied value, so a peer cannot claim to be
-// forwarding on behalf of a different hub.
-
-/// What a visitor relayed by `peer` may do in `channel_id`: the base role of
-/// the alliance it names (or of every alliance sharing the channel with it, when
-/// it names none) plus the roles it vouches for, from this channel's overwrites.
-/// Not shared with the caller at all is a 403, so an ally cannot tell "you are
-/// not allied here" from "this channel does not exist".
-pub(crate) async fn federated_visitor_permissions(
-    state: &AppState,
-    peer: &PeerHub,
-    headers: &HeaderMap,
-    channel_id: &str,
-) -> Result<permissions::UserPermissions, (StatusCode, String)> {
-    let mut candidates =
-        crate::routes::alliances::alliances_sharing(&state.db, channel_id, &peer.public_key)
-            .await?;
-    if let Some(named) = crate::routes::alliances::vouched_alliance(headers) {
-        candidates.retain(|c| *c == named);
-    }
-    if candidates.is_empty() {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "channel_not_shared_with_caller".to_string(),
-        ));
-    }
-    let roles = crate::routes::alliances::vouched_roles(headers);
-    let mut effective = std::collections::HashSet::new();
-    for alliance_id in candidates {
-        effective.extend(
-            permissions::visitor_channel_permissions(&state.db, &alliance_id, &roles, channel_id)
-                .await?
-                .effective,
-        );
-    }
-    Ok(permissions::UserPermissions {
-        roles: Vec::new(),
-        effective,
-        max_priority: 0,
-        is_owner: false,
-    })
-}
-
-/// Enforce the per-origin-hub federated forum write limiter. Mirrors the
-/// `badge_offer` limiter in `federation/handlers.rs` (fixed window, same
-/// eviction policy) — see `RateLimiters::forum_federated_write`.
-pub(crate) fn check_forum_federated_rate_limit(
-    state: &AppState,
-    origin_hub_pubkey: &str,
-) -> Result<(), (StatusCode, String)> {
-    const LIMIT: u32 = 30;
-    const WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
-    const EVICTION_THRESHOLD: usize = 2_000;
-
-    let mut map = state
-        .rate_limiters
-        .forum_federated_write
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let now = std::time::Instant::now();
-    if map.len() >= EVICTION_THRESHOLD {
-        map.retain(|_, (_, ts)| now.duration_since(*ts) <= WINDOW);
-    }
-    let entry = map.entry(origin_hub_pubkey.to_string()).or_insert((0, now));
-    if now.duration_since(entry.1) > WINDOW {
-        *entry = (0, now);
-    }
-    if entry.0 >= LIMIT {
-        return Err((StatusCode::TOO_MANY_REQUESTS, "rate_limited".to_string()));
-    }
-    entry.0 += 1;
-    Ok(())
-}
-
-// ── POST /federation/forum/channels/:cid/posts ──────────────────────────────
-
-/// A peer speaks for its own members. A post, reply or reaction filed here
-/// under one of *ours* would read as theirs, with nothing to tell it apart.
-pub(crate) async fn refuse_local_author(
-    state: &AppState,
-    author_pubkey: &str,
-) -> Result<(), (StatusCode, String)> {
-    let local_member: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM users WHERE public_key = $1 AND is_member)",
-    )
-    .bind(author_pubkey)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    if local_member {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "author is a member of this hub".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-async fn created_federated_post(
-    state: &AppState,
-    channel_id: &str,
-    id: &str,
-) -> Result<(StatusCode, Json<PostDetail>), (StatusCode, String)> {
-    let row = require_post(&state.db, channel_id, id).await?;
-    // A freshly-created post is never a moderation-hidden tombstone, so the
-    // viewer_can_moderate flag has no effect here. No tags -- forum.md §10.4:
-    // `FederatedCreatePostRequest` carries no tag field, so a remote-hub
-    // create can never assign the owner's tags. The owner's own
-    // `manage_posts` mods can tag it locally afterward.
-    let summary = post_to_summary(&row, false, Vec::new(), Vec::new(), Vec::new());
-    let detail = PostDetail {
-        body: Some(row.body.clone()),
-        replies: Vec::new(),
-        reply_cursor: None,
-        summary,
-    };
-    Ok((StatusCode::CREATED, Json(detail)))
-}
-
-pub async fn federated_create_post(
-    State(state): State<Arc<AppState>>,
-    peer: PeerHub,
-    headers: HeaderMap,
-    Path(channel_id): Path<String>,
-    Json(req): Json<FederatedCreatePostRequest>,
-) -> Result<(StatusCode, Json<PostDetail>), (StatusCode, String)> {
-    let id = crate::idempotent::id_or_new(req.id.as_deref())?;
-    let store = store_federated_post(state.clone(), peer, headers, channel_id, req, id.clone());
-    crate::idempotent::once(&state.sends, &id, store).await
-}
-
-async fn store_federated_post(
-    state: Arc<AppState>,
-    peer: PeerHub,
-    headers: HeaderMap,
-    channel_id: String,
-    req: FederatedCreatePostRequest,
-    id: String,
-) -> Result<(StatusCode, Json<PostDetail>), (StatusCode, String)> {
-    require_forum_channel(&state.db, &channel_id).await?;
-
-    federated_visitor_permissions(&state, &peer, &headers, &channel_id)
-        .await?
-        .require(permissions::FORUM_POSTS_CREATE)?;
-    let stored = sqlx::query_as("SELECT author_pubkey, channel_id FROM posts WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    if crate::idempotent::is_repeat(stored, req.author_pubkey.trim(), &channel_id)? {
-        return created_federated_post(&state, &channel_id, &id).await;
-    }
-    check_forum_federated_rate_limit(&state, &peer.public_key)?;
-
-    let author_pubkey = req.author_pubkey.trim().to_string();
-    let title = req.title.trim().to_string();
-    let body = req.body.trim().to_string();
-    if author_pubkey.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "author_pubkey_required".to_string(),
-        ));
-    }
-    refuse_local_author(&state, &author_pubkey).await?;
-    if title.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "title_required".to_string()));
-    }
-    if body.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "body_required".to_string()));
-    }
-
-    let now = unix_timestamp();
-
-    sqlx::query(
-        "INSERT INTO posts (id, channel_id, author_pubkey, author_hub, title, body, created_at, last_activity_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-    )
-    .bind(&id)
-    .bind(&channel_id)
-    .bind(&author_pubkey)
-    .bind(&peer.public_key)
-    .bind(&title)
-    .bind(&body)
-    .bind(now)
-    .bind(now)
-    .execute(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-    broadcast_forum_event(
-        &state,
-        &channel_id,
-        serde_json::json!({
-            "type": "post_created",
-            "channel_id": channel_id,
-            "post_id": id,
-        }),
-    );
-
-    created_federated_post(&state, &channel_id, &id).await
-}
-
-// ── POST /federation/forum/channels/:cid/posts/:pid/replies ─────────────────
-
-async fn created_federated_reply(
-    state: &AppState,
-    post_id: &str,
-    id: &str,
-) -> Result<(StatusCode, Json<ReplyView>), (StatusCode, String)> {
-    let reply_row = require_reply(&state.db, post_id, id).await?;
-    let view = reply_to_view(&reply_row, false, Vec::new(), Vec::new());
-    Ok((StatusCode::CREATED, Json(view)))
-}
-
-pub async fn federated_create_reply(
-    State(state): State<Arc<AppState>>,
-    peer: PeerHub,
-    headers: HeaderMap,
-    Path((channel_id, post_id)): Path<(String, String)>,
-    Json(req): Json<FederatedCreateReplyRequest>,
-) -> Result<(StatusCode, Json<ReplyView>), (StatusCode, String)> {
-    let id = crate::idempotent::id_or_new(req.id.as_deref())?;
-    let store = store_federated_reply(
-        state.clone(),
-        peer,
-        headers,
-        (channel_id, post_id),
-        req,
-        id.clone(),
-    );
-    crate::idempotent::once(&state.sends, &id, store).await
-}
-
-async fn store_federated_reply(
-    state: Arc<AppState>,
-    peer: PeerHub,
-    headers: HeaderMap,
-    (channel_id, post_id): (String, String),
-    req: FederatedCreateReplyRequest,
-    id: String,
-) -> Result<(StatusCode, Json<ReplyView>), (StatusCode, String)> {
-    require_forum_channel(&state.db, &channel_id).await?;
-
-    federated_visitor_permissions(&state, &peer, &headers, &channel_id)
-        .await?
-        .require(permissions::MESSAGES_SEND)?;
-    let stored = sqlx::query_as("SELECT author_pubkey, post_id FROM post_replies WHERE id = $1")
-        .bind(&id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    if crate::idempotent::is_repeat(stored, req.author_pubkey.trim(), &post_id)? {
-        return created_federated_reply(&state, &post_id, &id).await;
-    }
-    check_forum_federated_rate_limit(&state, &peer.public_key)?;
-
-    let post_row = require_post(&state.db, &channel_id, &post_id).await?;
-    if post_row.deleted_at.is_some() {
-        return Err((StatusCode::GONE, "post_deleted".to_string()));
-    }
-    if post_row.is_locked {
-        return Err((StatusCode::FORBIDDEN, "post_locked".to_string()));
-    }
-
-    let author_pubkey = req.author_pubkey.trim().to_string();
-    let body = req.body.trim().to_string();
-    if author_pubkey.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "author_pubkey_required".to_string(),
-        ));
-    }
-    refuse_local_author(&state, &author_pubkey).await?;
-    if body.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "body_required".to_string()));
-    }
-
-    if let Some(ref rto) = req.reply_to_id {
-        let belongs: Option<String> =
-            sqlx::query_scalar("SELECT id FROM post_replies WHERE id = $1 AND post_id = $2")
-                .bind(rto)
-                .bind(&post_id)
-                .fetch_optional(&state.db)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-        if belongs.is_none() {
-            return Err((StatusCode::NOT_FOUND, "reply_to_not_found".to_string()));
-        }
-    }
-
-    let now = unix_timestamp();
-
-    sqlx::query(
-        "INSERT INTO post_replies (id, post_id, author_pubkey, author_hub, body, created_at, reply_to_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
-    )
-    .bind(&id)
-    .bind(&post_id)
-    .bind(&author_pubkey)
-    .bind(&peer.public_key)
-    .bind(&body)
-    .bind(now)
-    .bind(&req.reply_to_id)
-    .execute(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-    sqlx::query(
-        "UPDATE posts SET reply_count = reply_count + 1, last_activity_at = $1 WHERE id = $2",
-    )
-    .bind(now)
-    .bind(&post_id)
-    .execute(&state.db)
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-    broadcast_forum_event(
-        &state,
-        &channel_id,
-        serde_json::json!({
-            "type": "reply_created",
-            "channel_id": channel_id,
-            "post_id": post_id,
-            "reply_id": id,
-        }),
-    );
-
-    created_federated_reply(&state, &post_id, &id).await
-}
-
-// ── Federated reactions: add/remove, on a post or a reply ──────────────────
-//
-// The ally asserts which of its members reacts. Adding is gated like any
-// federated write; a removal touches only a row this same peer placed for
-// that same member (`author_hub`), so one ally cannot take back another's.
-
-pub async fn federated_add_post_reaction(
-    State(state): State<Arc<AppState>>,
-    peer: PeerHub,
-    headers: HeaderMap,
-    Path((channel_id, post_id)): Path<(String, String)>,
-    Json(req): Json<FederatedReactionRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    federated_react(
-        &state,
-        &peer,
-        &headers,
-        &channel_id,
-        &post_id,
-        None,
-        &req.author_pubkey,
-        &req.emoji,
-        true,
-    )
-    .await
-}
-
-pub async fn federated_remove_post_reaction(
-    State(state): State<Arc<AppState>>,
-    peer: PeerHub,
-    headers: HeaderMap,
-    Path((channel_id, post_id, emoji)): Path<(String, String, String)>,
-    Json(req): Json<FederatedRetractRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    federated_react(
-        &state,
-        &peer,
-        &headers,
-        &channel_id,
-        &post_id,
-        None,
-        &req.author_pubkey,
-        &emoji,
-        false,
-    )
-    .await
-}
-
-pub async fn federated_add_reply_reaction(
-    State(state): State<Arc<AppState>>,
-    peer: PeerHub,
-    headers: HeaderMap,
-    Path((channel_id, post_id, reply_id)): Path<(String, String, String)>,
-    Json(req): Json<FederatedReactionRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    federated_react(
-        &state,
-        &peer,
-        &headers,
-        &channel_id,
-        &post_id,
-        Some(&reply_id),
-        &req.author_pubkey,
-        &req.emoji,
-        true,
-    )
-    .await
-}
-
-pub async fn federated_remove_reply_reaction(
-    State(state): State<Arc<AppState>>,
-    peer: PeerHub,
-    headers: HeaderMap,
-    Path((channel_id, post_id, reply_id, emoji)): Path<(String, String, String, String)>,
-    Json(req): Json<FederatedRetractRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    federated_react(
-        &state,
-        &peer,
-        &headers,
-        &channel_id,
-        &post_id,
-        Some(&reply_id),
-        &req.author_pubkey,
-        &emoji,
-        false,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn federated_react(
-    state: &Arc<AppState>,
-    peer: &PeerHub,
-    headers: &HeaderMap,
-    channel_id: &str,
-    post_id: &str,
-    reply_id: Option<&str>,
-    author_pubkey: &str,
-    emoji: &str,
-    add: bool,
-) -> Result<StatusCode, (StatusCode, String)> {
-    require_forum_channel(&state.db, channel_id).await?;
-    let perms = federated_visitor_permissions(state, peer, headers, channel_id).await?;
-    if add {
-        perms.require(permissions::MESSAGES_SEND)?;
-    }
-    check_forum_federated_rate_limit(state, &peer.public_key)?;
-
-    let _ = require_post(&state.db, channel_id, post_id).await?;
-    if let Some(reply_id) = reply_id {
-        let _ = require_reply(&state.db, post_id, reply_id).await?;
-    }
-
-    let author_pubkey = author_pubkey.trim();
-    if author_pubkey.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "author_pubkey_required".to_string(),
-        ));
-    }
-    refuse_local_author(state, author_pubkey).await?;
-    let emoji = emoji.trim();
-    if emoji.is_empty() || emoji.chars().count() > 8 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "emoji must be 1..8 chars".to_string(),
-        ));
-    }
-
-    let (table, key) = match reply_id {
-        Some(_) => ("reply_reactions", "reply_id"),
-        None => ("post_reactions", "post_id"),
-    };
-    let target = reply_id.unwrap_or(post_id);
-    let sql = if add {
-        format!(
-            "INSERT INTO {table} ({key}, emoji, user_key, created_at, author_hub)
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT ({key}, emoji, user_key) DO NOTHING"
-        )
-    } else {
-        format!(
-            "DELETE FROM {table}
-             WHERE {key} = $1 AND emoji = $2 AND user_key = $3 AND author_hub = $4"
-        )
-    };
-    let query = if add {
-        sqlx::query(&sql)
-            .bind(target)
-            .bind(emoji)
-            .bind(author_pubkey)
-            .bind(unix_timestamp())
-            .bind(&peer.public_key)
-    } else {
-        sqlx::query(&sql)
-            .bind(target)
-            .bind(emoji)
-            .bind(author_pubkey)
-            .bind(&peer.public_key)
-    };
-    query
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-    let event = match reply_id {
-        Some(reply_id) => serde_json::json!({
-            "type": "reply_updated",
-            "channel_id": channel_id,
-            "post_id": post_id,
-            "reply_id": reply_id,
-        }),
-        None => serde_json::json!({
-            "type": "post_updated",
-            "channel_id": channel_id,
-            "post_id": post_id,
-        }),
-    };
-    broadcast_forum_event(state, channel_id, event);
-
-    Ok(if add {
-        StatusCode::CREATED
-    } else {
-        StatusCode::NO_CONTENT
-    })
-}
-
-// ── Federation: origin-hub retraction (forum.md §9 phase 3) ────────────────
-//
-// Hit only by an allied hub over `/federation/forum/...`, gated by `PeerHub`
-// like the phase-2 write endpoints above. Unlike creates, retraction is not
-// gated by the channel's permissions for creating -- those control whether NEW
-// content is accepted, not whether a hub may withdraw content it already
-// placed. The authorization that matters here is narrower and stricter: the
-// target row's `author_hub` must be this exact calling hub AND its
-// `author_pubkey` must match the asserted author, so a hub can only retract its
-// own users' content (locally-authored rows have `author_hub = NULL` and so can
-// never match a federated caller) -- unless the channel grants
-// `forum.posts.manage` to the visitor's alliance roles, which makes it a
-// moderation act and is recorded with the visitor's hub. Pin/lock stay with the
-// owning hub.
-
-// ── DELETE /federation/forum/channels/:cid/posts/:pid ───────────────────────
-
-pub async fn federated_delete_post(
-    State(state): State<Arc<AppState>>,
-    peer: PeerHub,
-    headers: HeaderMap,
-    Path((channel_id, post_id)): Path<(String, String)>,
-    Json(req): Json<FederatedRetractRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    require_forum_channel(&state.db, &channel_id).await?;
-    check_forum_federated_rate_limit(&state, &peer.public_key)?;
-
-    let row = require_post(&state.db, &channel_id, &post_id).await?;
-    if row.deleted_at.is_some() {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    let own = row.author_hub.as_deref() == Some(peer.public_key.as_str())
-        && row.author_pubkey == req.author_pubkey;
-    if !own {
-        if !federated_visitor_permissions(&state, &peer, &headers, &channel_id)
-            .await?
-            .has(permissions::FORUM_POSTS_MANAGE)
-        {
-            return Err((StatusCode::FORBIDDEN, "not_your_content".to_string()));
-        }
-        crate::apps::events::publish_hub_event_from(
-            &state,
-            "forum.post_deleted_by_visitor",
-            None,
-            Some(&row.author_pubkey),
-            Some(&channel_id),
-            Some(&peer.public_key),
-            serde_json::json!({ "post_id": post_id, "visitor": req.author_pubkey }),
-        )
-        .await;
-    }
-
-    let now = unix_timestamp();
-    sqlx::query("UPDATE posts SET deleted_at = $1 WHERE id = $2")
-        .bind(now)
-        .bind(&post_id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    crate::attachments::remove_owned(&state.db, crate::attachments::Owner::Post, &post_id).await?;
-
-    broadcast_forum_event(
-        &state,
-        &channel_id,
-        serde_json::json!({
-            "type": "post_deleted",
-            "channel_id": channel_id,
-            "post_id": post_id,
-        }),
-    );
-
-    Ok(StatusCode::NO_CONTENT)
-}
-
-// ── DELETE /federation/forum/channels/:cid/posts/:pid/replies/:rid ─────────
-
-pub async fn federated_delete_reply(
-    State(state): State<Arc<AppState>>,
-    peer: PeerHub,
-    headers: HeaderMap,
-    Path((channel_id, post_id, reply_id)): Path<(String, String, String)>,
-    Json(req): Json<FederatedRetractRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    require_forum_channel(&state.db, &channel_id).await?;
-    check_forum_federated_rate_limit(&state, &peer.public_key)?;
-
-    let _post = require_post(&state.db, &channel_id, &post_id).await?;
-    let reply = require_reply(&state.db, &post_id, &reply_id).await?;
-    if reply.deleted_at.is_some() {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    let own = reply.author_hub.as_deref() == Some(peer.public_key.as_str())
-        && reply.author_pubkey == req.author_pubkey;
-    if !own {
-        if !federated_visitor_permissions(&state, &peer, &headers, &channel_id)
-            .await?
-            .has(permissions::FORUM_POSTS_MANAGE)
-        {
-            return Err((StatusCode::FORBIDDEN, "not_your_content".to_string()));
-        }
-        crate::apps::events::publish_hub_event_from(
-            &state,
-            "forum.reply_deleted_by_visitor",
-            None,
-            Some(&reply.author_pubkey),
-            Some(&channel_id),
-            Some(&peer.public_key),
-            serde_json::json!({ "post_id": post_id, "reply_id": reply_id, "visitor": req.author_pubkey }),
-        )
-        .await;
-    }
-
-    let now = unix_timestamp();
-    sqlx::query("UPDATE post_replies SET deleted_at = $1 WHERE id = $2")
-        .bind(now)
-        .bind(&reply_id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-    crate::attachments::remove_owned(&state.db, crate::attachments::Owner::Reply, &reply_id)
-        .await?;
-
-    sqlx::query("UPDATE posts SET reply_count = GREATEST(0, reply_count - 1) WHERE id = $1")
-        .bind(&post_id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
-    broadcast_forum_event(
-        &state,
-        &channel_id,
-        serde_json::json!({
-            "type": "reply_deleted",
-            "channel_id": channel_id,
-            "post_id": post_id,
-            "reply_id": reply_id,
-        }),
-    );
 
     Ok(StatusCode::NO_CONTENT)
 }

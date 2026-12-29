@@ -6,6 +6,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use uuid::Uuid;
 
+use crate::auth::channel_caller::ChannelCaller;
 use crate::auth::middleware::AuthUser;
 use crate::permissions;
 use crate::routes::chat_models::{
@@ -37,7 +38,7 @@ pub async fn voice_channel_participants(
         }
     }
     let key_vec: Vec<String> = all_keys.iter().cloned().collect();
-    let invisible = crate::routes::users::invisible_subset(&state.db, &key_vec).await;
+    let invisible = crate::routes::users::invisible_subset(&state, &key_vec).await;
 
     struct UserInfo {
         display_name: Option<String>,
@@ -64,6 +65,7 @@ pub async fn voice_channel_participants(
     }
 
     let self_state = state.voice_self_state.read().await.clone();
+    let cameras = state.video_channels.read().await.clone();
     let records = state.voice_device_records.read().await.clone();
     let chains = state.voice_device_chains.read().await.clone();
     let mut out: HashMap<String, Vec<VoiceParticipantInfo>> = HashMap::new();
@@ -79,6 +81,7 @@ pub async fn voice_channel_participants(
                     visiting_from: info.and_then(|i| i.visiting_from.clone()),
                     muted: self_state.get(pk).is_some_and(|s| s.0),
                     deafened: self_state.get(pk).is_some_and(|s| s.1),
+                    camera: cameras.get(channel_id).is_some_and(|on| on.contains(pk)),
                     device_record: records.get(pk).cloned(),
                     device_chain: chains.get(pk).cloned(),
                 }
@@ -87,6 +90,27 @@ pub async fn voice_channel_participants(
         if !participants.is_empty() {
             out.insert(channel_id.clone(), participants);
         }
+    }
+    let reach = crate::allied::reach(&state, &user.public_key).await;
+    for (channel_id, room) in state.allied.rooms().await {
+        if !reach.open.contains(&channel_id) || room.participants.is_empty() {
+            continue;
+        }
+        let people = room
+            .participants
+            .into_iter()
+            .map(|p| VoiceParticipantInfo {
+                public_key: p.public_key,
+                display_name: p.display_name,
+                visiting_from: p.visiting_from,
+                muted: p.muted,
+                deafened: p.deafened,
+                camera: p.camera,
+                device_record: None,
+                device_chain: None,
+            })
+            .collect();
+        out.insert(channel_id, people);
     }
     Ok(Json(out))
 }
@@ -100,6 +124,8 @@ pub struct VoiceParticipantInfo {
     pub visiting_from: Option<String>,
     pub muted: bool,
     pub deafened: bool,
+    /// Whether their camera is on, for whoever looks from outside the room.
+    pub camera: bool,
     /// The device record the participant joined with, when it joined with one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_record: Option<wavvon_identity::DeviceKeyRecord>,
@@ -1094,7 +1120,7 @@ pub(crate) async fn read_max_depth(db: &sqlx::PgPool) -> u32 {
 // Unread counts (Feature 2)
 // ---------------------------------------------------------------------------
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct UnreadCount {
     pub channel_id: String,
     pub unread_count: i64,
@@ -1104,22 +1130,21 @@ pub struct UnreadCount {
     /// channel is still reported, so Browse channels can mark new activity,
     /// but it adds nothing to the hub's total.
     pub shown: bool,
+    /// Up to where they read (unix ms, 0 = never): an allied hub counts its own
+    /// member's mentions from there.
+    #[serde(default)]
+    pub last_read_at: i64,
 }
 
 /// GET /channels/unread — returns [{channel_id, unread_count}] for every
 /// non-category channel the authenticated user can read.
 pub async fn get_unread_counts(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
 ) -> Result<Json<Vec<UnreadCount>>, (StatusCode, String)> {
     // A channel the caller cannot read is not reported at all: its id and
     // its activity are the hub's to keep.
-    let readable = permissions::channels_with_permission(
-        &state.db,
-        &user.public_key,
-        permissions::MESSAGES_READ,
-    )
-    .await?;
+    let readable = user.readable_channels(&state.db).await?;
     let channel_ids: Vec<String> =
         sqlx::query_scalar("SELECT id FROM channels WHERE is_category = false")
             .fetch_all(&state.db)
@@ -1149,11 +1174,21 @@ pub async fn get_unread_counts(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
         .unwrap_or(0);
 
+        // A forum's posts and replies are news as messages are; they are dated
+        // in seconds, the marker in milliseconds.
         let unread_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM messages WHERE channel_id = $1 AND created_at > $2",
+            "SELECT (SELECT COUNT(*) FROM messages WHERE channel_id = $1 AND created_at > $2)
+                  + (SELECT COUNT(*) FROM posts
+                      WHERE channel_id = $1 AND created_at * 1000 > $2
+                        AND deleted_at IS NULL AND author_pubkey <> $3)
+                  + (SELECT COUNT(*) FROM post_replies r JOIN posts p ON p.id = r.post_id
+                      WHERE p.channel_id = $1 AND r.created_at * 1000 > $2
+                        AND r.deleted_at IS NULL AND p.deleted_at IS NULL
+                        AND r.author_pubkey <> $3)",
         )
         .bind(&channel_id)
         .bind(last_read_at)
+        .bind(&user.public_key)
         .fetch_one(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -1164,9 +1199,13 @@ pub async fn get_unread_counts(
             channel_id,
             unread_count,
             mention_count,
+            last_read_at,
         });
     }
 
+    if user.visitor.is_none() {
+        result.extend(crate::allied::unread(&state, &user.public_key).await?);
+    }
     Ok(Json(result))
 }
 
@@ -1188,7 +1227,7 @@ pub struct MarkReadResponse {
 /// ("mark unread"); without, it moves to now.
 pub async fn mark_channel_read(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(channel_id): Path<String>,
     body: Option<Json<MarkReadRequest>>,
 ) -> Result<Json<MarkReadResponse>, (StatusCode, String)> {
@@ -1200,6 +1239,11 @@ pub async fn mark_channel_read(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
     if exists.is_none() {
         return Err((StatusCode::NOT_FOUND, "Channel not found".to_string()));
+    }
+    if user.visitor.is_some() {
+        user.channel_permissions(&state.db, &channel_id)
+            .await?
+            .require(permissions::MESSAGES_READ)?;
     }
 
     let previous_last_read_at: i64 = sqlx::query_scalar(

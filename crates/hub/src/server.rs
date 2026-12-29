@@ -169,6 +169,7 @@ pub fn create_router_full(
 ) -> Router {
     let auth_limiter = RateLimiter::new(Config::auth(), trusted_proxy);
     let write_limiter = RateLimiter::new(Config::WRITE, trusted_proxy);
+    let relay_state = state.clone();
     // Anyone may open a recovery request, and each one is a row and a notice
     // to the owner's devices: it costs what a sign-in costs.
     let recovery_open_limiter = RateLimiter::new(Config::auth(), trusted_proxy);
@@ -227,9 +228,17 @@ pub fn create_router_full(
             post(routes::dms::send_dm)
                 .layer(DefaultBodyLimit::max(routes::hub::MESSAGE_BODY_LIMIT)),
         )
-        .layer(from_fn(move |req, next| {
+        .layer(from_fn(move |req: Request, next: Next| {
             let l = write_limiter.clone();
-            async move { rate_limit::enforce(l, req, next).await }
+            let state = relay_state.clone();
+            async move {
+                if crate::allied::forward::is_relayed(&state, req.headers()).await {
+                    return next.run(req).await;
+                }
+                rate_limit::enforce(l, req, next)
+                    .await
+                    .unwrap_or_else(axum::response::IntoResponse::into_response)
+            }
         }));
 
     let inbox_limiter = RateLimiter::new(Config::INBOX, trusted_proxy);
@@ -426,6 +435,11 @@ pub fn create_router_full(
                 .delete(routes::channel_permissions::delete_channel_permissions),
         )
         .route(
+            "/channels/{channel_id}/members",
+            get(crate::allied::members::list_channel_members),
+        )
+        .route("/federation/link", get(crate::allied::owner::link))
+        .route(
             "/channels/{channel_id}/my-permissions",
             get(routes::channel_permissions::get_my_channel_permissions),
         )
@@ -435,7 +449,8 @@ pub fn create_router_full(
         )
         .route(
             "/channels/{channel_id}/messages/{message_id}",
-            axum::routing::patch(routes::messages::edit_message)
+            get(routes::messages::get_message)
+                .patch(routes::messages::edit_message)
                 .delete(routes::messages::delete_message),
         )
         .route(
@@ -526,6 +541,10 @@ pub fn create_router_full(
             get(routes::users::get_user_profile),
         )
         .route(
+            "/federation/members/{pubkey}/profile",
+            get(routes::users::get_member_profile_for_ally),
+        )
+        .route(
             "/voice/participants",
             get(routes::channels::voice_channel_participants),
         )
@@ -541,7 +560,10 @@ pub fn create_router_full(
             get(routes::dms::list_dm_messages),
         )
         .route("/federation/dm", post(routes::dms::receive_federated_dm))
-        .route("/federation/friends", post(routes::friends::receive_friend_op))
+        .route(
+            "/federation/friends",
+            post(routes::friends::receive_friend_op),
+        )
         .route(
             "/federation/badge-revocations",
             get(routes::badges::federation_badge_revocations),
@@ -783,14 +805,6 @@ pub fn create_router_full(
             get(routes::alliances::list_shared_channels).post(routes::alliances::share_channel),
         )
         .route(
-            "/alliances/{alliance_id}/people",
-            get(routes::alliances::get_alliance_people),
-        )
-        .route(
-            "/alliances/{alliance_id}/people-visibility",
-            axum::routing::put(routes::alliances::set_people_visibility),
-        )
-        .route(
             "/alliances/{alliance_id}/voice-grant",
             post(routes::alliances::mint_voice_grant),
         )
@@ -821,122 +835,6 @@ pub fn create_router_full(
         .route(
             "/alliances/{alliance_id}/channels/{channel_id}",
             axum::routing::delete(routes::alliances::unshare_channel),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/messages",
-            get(routes::alliances::get_alliance_channel_messages)
-                .post(routes::alliances::post_alliance_channel_message),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/stickers",
-            post(routes::alliances::ensure_alliance_sticker),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/attachments",
-            post(routes::alliances::upload_alliance_attachment)
-                .layer(DefaultBodyLimit::max(routes::uploads::UPLOAD_BODY_LIMIT)),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/messages/{message_id}",
-            axum::routing::delete(routes::alliances::delete_alliance_message),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/posts",
-            get(routes::alliances::get_alliance_forum_posts)
-                .post(routes::alliances::post_alliance_forum_post),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}",
-            get(routes::alliances::get_alliance_forum_post)
-                .delete(routes::alliances::delete_alliance_forum_post),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/replies",
-            post(routes::alliances::post_alliance_forum_reply),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/replies/{reply_id}",
-            delete(routes::alliances::delete_alliance_forum_reply),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/reactions",
-            post(routes::alliances::react_alliance_forum),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/reactions/{emoji}",
-            delete(routes::alliances::unreact_alliance_forum),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/replies/{reply_id}/reactions",
-            post(routes::alliances::react_alliance_forum_reply),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/posts/{post_id}/replies/{reply_id}/reactions/{emoji}",
-            delete(routes::alliances::unreact_alliance_forum_reply),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/polls",
-            get(routes::alliances::list_alliance_polls).post(routes::alliances::create_alliance_poll),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/polls/{poll_id}/vote",
-            post(routes::alliances::vote_alliance_poll),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/events",
-            get(routes::alliances::list_alliance_events).post(routes::alliances::create_alliance_event),
-        )
-        .route(
-            "/alliances/{alliance_id}/channels/{channel_id}/events/{event_id}/rsvp",
-            post(routes::alliances::rsvp_alliance_event),
-        )
-        .route(
-            "/federation/events/channels/{channel_id}",
-            post(routes::alliances::federated_create_event),
-        )
-        .route(
-            "/federation/events/{event_id}/rsvp",
-            post(routes::alliances::federated_rsvp_event),
-        )
-        .route(
-            "/federation/polls/channels/{channel_id}",
-            post(routes::alliances::federated_create_poll),
-        )
-        .route(
-            "/federation/polls/{poll_id}/vote",
-            post(routes::alliances::federated_vote_poll),
-        )
-        .route(
-            "/federation/forum/channels/{channel_id}/posts",
-            post(routes::posts::federated_create_post),
-        )
-        .route(
-            "/federation/forum/channels/{channel_id}/posts/{post_id}",
-            delete(routes::posts::federated_delete_post),
-        )
-        .route(
-            "/federation/forum/channels/{channel_id}/posts/{post_id}/replies",
-            post(routes::posts::federated_create_reply),
-        )
-        .route(
-            "/federation/forum/channels/{channel_id}/posts/{post_id}/replies/{reply_id}",
-            delete(routes::posts::federated_delete_reply),
-        )
-        .route(
-            "/federation/forum/channels/{channel_id}/posts/{post_id}/reactions",
-            post(routes::posts::federated_add_post_reaction),
-        )
-        .route(
-            "/federation/forum/channels/{channel_id}/posts/{post_id}/reactions/{emoji}",
-            delete(routes::posts::federated_remove_post_reaction),
-        )
-        .route(
-            "/federation/forum/channels/{channel_id}/posts/{post_id}/replies/{reply_id}/reactions",
-            post(routes::posts::federated_add_reply_reaction),
-        )
-        .route(
-            "/federation/forum/channels/{channel_id}/posts/{post_id}/replies/{reply_id}/reactions/{emoji}",
-            delete(routes::posts::federated_remove_reply_reaction),
         )
         .route(
             "/federation/alliance-member",
@@ -1047,8 +945,7 @@ pub fn create_router_full(
         )
         .route(
             "/recovery/passkey/lookups/{token}",
-            get(routes::recovery_passkey::get_lookup)
-                .post(routes::recovery_passkey::post_lookup),
+            get(routes::recovery_passkey::get_lookup).post(routes::recovery_passkey::post_lookup),
         )
         .route(
             "/recovery/passkey/registrations/{token}",
@@ -1091,7 +988,7 @@ pub fn create_router_full(
             "/identity/{pubkey}/prefs",
             get(routes::identity::get_prefs).put(routes::identity::put_prefs),
         )
-                .route(
+        .route(
             "/identity/{pubkey}/device-keys",
             get(routes::device_keys::get_device_keys).put(routes::device_keys::put_device_key),
         )
@@ -1401,6 +1298,14 @@ pub fn create_router_full(
             "/alliances/{alliance_id}/stickers/{sha256}",
             get(routes::alliances::get_alliance_sticker),
         )
+        .route(
+            "/alliances/{alliance_id}/emojis",
+            get(routes::emojis::list_alliance_emojis),
+        )
+        .route(
+            "/alliances/{alliance_id}/emojis/{id}/image",
+            get(routes::alliances::get_alliance_emoji),
+        )
         // ---- Soundboard (soundboard.md §1) ----
         .route(
             "/soundboard",
@@ -1491,6 +1396,10 @@ pub fn create_router_full(
             "/preview/image/{id}",
             get(routes::preview::get_preview_image),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::allied::forward::layer,
+        ))
         .layer(build_cors_layer(cors_origins))
         .layer(TraceLayer::new_for_http())
         .layer(from_fn(attach_request_id))

@@ -939,6 +939,7 @@ pub async fn receive_alliance_member_left(
         .execute(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    crate::allied::members::left_alliance(&state, &peer.public_key, &req.alliance_id).await;
 
     tracing::info!(
         "Alliance {}: hub {} left",
@@ -1003,7 +1004,7 @@ pub(super) async fn announce_departure(state: &Arc<AppState>, alliance_id: &str)
 /// vouches for a member, which is the same standing the announcement requires.
 /// A peer's own call does not reconcile, which is what keeps two hubs from
 /// asking each other about each other forever.
-pub(super) async fn reconcile_members(state: &Arc<AppState>, alliance_id: &str) {
+pub(crate) async fn reconcile_members(state: &Arc<AppState>, alliance_id: &str) {
     let known = sqlx::query_as::<_, MemberRow>(
         "SELECT hub_public_key, hub_name, hub_url, joined_at FROM alliance_members WHERE alliance_id = $1 AND hub_public_key != $2",
     )

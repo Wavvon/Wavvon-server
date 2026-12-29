@@ -255,16 +255,16 @@ pub async fn verify(
     //
     // Handled here, before every gate below it, because a visitor is not a
     // member and none of those gates are about them: no invite, no PoW, no
-    // cert admission, no approval queue, no roles, and above all **no `users`
-    // row**. Falling through would either create one or refuse them.
+    // cert admission, no approval queue, no roles, no
+    // membership. Falling through would either make them one or refuse them.
     //
-    // Skipped entirely if they already have a row here. A member holds a
+    // Skipped entirely for a member. A member holds a
     // strictly better session than a visitor one, and silently downgrading
     // someone to a voice-only scope because their client sent a grant would be
     // a confusing way to lose your own hub.
     if let Some(grant) = req.alliance_voice_grant.as_ref() {
         let already_member: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM users WHERE public_key = $1")
+            sqlx::query_scalar("SELECT 1 FROM users WHERE public_key = $1 AND is_member")
                 .bind(&canonical_pubkey)
                 .fetch_optional(&state.db)
                 .await
@@ -273,9 +273,8 @@ pub async fn verify(
         if already_member.is_none() {
             let visitor =
                 crate::routes::alliances::verify_grant(&state, grant, &canonical_pubkey).await?;
-            // The visit row *is* the session — `sessions.public_key` references
-            // `users`, and a visitor has no user row, so there is nothing to
-            // insert there. The token and its expiry live on the visit.
+            // The visit row *is* the session: the token and its expiry live
+            // there, and nothing that reads `sessions` takes it for a member's.
             let token =
                 crate::routes::alliances::record_visit(&state, &canonical_pubkey, &visitor).await?;
 
@@ -475,12 +474,7 @@ pub async fn verify(
     });
     let ban_match = match &ip_hash {
         Some(hash) if existing_users > 0 && req.is_hub != Some(true) => {
-            let seated: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE public_key = $1)")
-                    .bind(&canonical_pubkey)
-                    .fetch_one(&state.db)
-                    .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+            let seated: bool = crate::permissions::has_met(&state.db, &canonical_pubkey).await?;
             if seated {
                 None
             } else {

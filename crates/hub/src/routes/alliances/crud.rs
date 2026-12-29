@@ -153,13 +153,6 @@ pub async fn get_alliance(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
     .ok_or((StatusCode::NOT_FOUND, "Alliance not found".to_string()))?;
 
-    let people_visible: bool =
-        sqlx::query_scalar("SELECT people_visible FROM alliances WHERE id = $1")
-            .bind(&alliance_id)
-            .fetch_one(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
-
     let members = sqlx::query_as::<_, MemberRow>(
         "SELECT hub_public_key, hub_name, hub_url, joined_at FROM alliance_members WHERE alliance_id = $1",
     )
@@ -182,7 +175,6 @@ pub async fn get_alliance(
                 joined_at: m.joined_at,
             })
             .collect(),
-        people_visible,
     }))
 }
 
@@ -198,6 +190,10 @@ pub async fn leave_alliance(
 
     // Tell the partners first: afterwards the rows that name them are gone.
     super::membership::announce_departure(&state, &alliance_id).await;
+
+    let shared = super::effective_shared_channels(&state.db, &alliance_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     // Remove shared channels
     sqlx::query(
@@ -239,6 +235,7 @@ pub async fn leave_alliance(
         .execute(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    crate::allied::members::members_changed(&state, shared.into_iter().map(|c| c.id));
 
     Ok(StatusCode::NO_CONTENT)
 }

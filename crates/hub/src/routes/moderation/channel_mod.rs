@@ -194,6 +194,9 @@ pub async fn channel_ban(
     state
         .recheck_access_of(Some(vec![req.pubkey.clone()]))
         .await;
+    if crate::allied::members::is_visitor(&state, &req.pubkey).await? {
+        crate::allied::guest::channels_changed(&state);
+    }
 
     Ok((
         StatusCode::CREATED,
@@ -221,6 +224,9 @@ pub async fn channel_unban(
         .execute(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+    if crate::allied::members::is_visitor(&state, &pubkey).await? {
+        crate::allied::guest::channels_changed(&state);
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -393,6 +399,7 @@ pub async fn raise_hand(
     user: AuthUser,
     Path(channel_id): Path<String>,
 ) -> Result<(StatusCode, Json<RaiseHandResponse>), (StatusCode, String)> {
+    acting_visitor(&state, &user, &channel_id).await?;
     let id = Uuid::new_v4().to_string();
     let now = crate::auth::handlers::unix_timestamp();
 
@@ -437,7 +444,10 @@ pub async fn grant_talk(
     user: AuthUser,
     Path((channel_id, pubkey)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    require_can_moderate(&state, &user.public_key, &pubkey, MODERATION_MUTE).await?;
+    match acting_visitor(&state, &user, &channel_id).await? {
+        Some(ctx) => require_visitor_can(&state, &ctx, MODERATION_MUTE, Some(&pubkey)).await?,
+        None => require_can_moderate(&state, &user.public_key, &pubkey, MODERATION_MUTE).await?,
+    }
 
     // The floor is permission to speak *now*: granted to someone who is not in
     // the room it would have nowhere to live and nothing to mean.
@@ -480,10 +490,15 @@ pub async fn lower_hand(
     user: AuthUser,
     Path((channel_id, pubkey)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    // User can lower their own hand; admin can lower anyone's
+    // Their own hand is theirs to lower; anyone else's takes the permission.
+    let visitor = acting_visitor(&state, &user, &channel_id).await?;
     if pubkey != user.public_key {
-        let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-        perms.require(MODERATION_MUTE)?;
+        match &visitor {
+            Some(ctx) => require_visitor_can(&state, ctx, MODERATION_MUTE, None).await?,
+            None => permissions::user_permissions(&state.db, &user.public_key)
+                .await?
+                .require(MODERATION_MUTE)?,
+        }
     }
 
     sqlx::query("DELETE FROM raise_hand_requests WHERE channel_id = $1 AND pubkey = $2")
@@ -607,6 +622,19 @@ pub async fn list_voice_pins(
     }))
 }
 
+async fn require_stage(
+    state: &AppState,
+    user: &AuthUser,
+    channel_id: &str,
+) -> Result<(), (StatusCode, String)> {
+    match acting_visitor(state, user, channel_id).await? {
+        Some(ctx) => require_visitor_can(state, &ctx, permissions::VOICE_STAGE, None).await,
+        None => permissions::channel_permissions(&state.db, &user.public_key, channel_id)
+            .await?
+            .require(permissions::VOICE_STAGE),
+    }
+}
+
 /// POST /channels/{channel_id}/voice-pins/{pubkey}
 ///
 /// Puts a member on the room's stage for everyone. Needs `voice.stage` in
@@ -617,8 +645,7 @@ pub async fn pin_voice(
     user: AuthUser,
     Path((channel_id, pubkey)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
-    perms.require(permissions::VOICE_STAGE)?;
+    require_stage(&state, &user, &channel_id).await?;
 
     let present = {
         let vc = state.voice_channels.read().await;
@@ -717,10 +744,10 @@ pub async fn unpin_voice(
     user: AuthUser,
     Path((channel_id, pubkey)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    if pubkey != user.public_key {
-        let perms =
-            permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
-        perms.require(permissions::VOICE_STAGE)?;
+    if pubkey == user.public_key {
+        acting_visitor(&state, &user, &channel_id).await?;
+    } else {
+        require_stage(&state, &user, &channel_id).await?;
     }
     let removed = {
         let mut pins = state.voice_pins.write().await;

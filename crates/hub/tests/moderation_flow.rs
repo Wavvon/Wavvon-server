@@ -370,7 +370,9 @@ async fn ws_voice_join_inner(
     assert_eq!(hello["type"], "hello", "first frame should be hello");
 
     tx.send(WsMessage::Text(
-        json!({ "type": "voice_join", "channel_id": channel_id, "udp_port": 12345 }).to_string(),
+        json!({ "type": "voice_join", "channel_id": channel_id, "udp_port": 12345 })
+            .to_string()
+            .into(),
     ))
     .await
     .unwrap();

@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::auth::channel_caller::ChannelCaller;
 use crate::auth::middleware::AuthUser;
 use crate::permissions::{self, STICKERS_EXTERNAL, STICKERS_PACKS_MANAGE};
 use crate::routes::hub::{read_setting, upsert_setting};
@@ -611,11 +612,11 @@ fn normalize_origin(raw: &str) -> Result<String, ApiErr> {
 
 pub async fn ensure_sticker(
     State(state): State<Arc<AppState>>,
-    user: AuthUser,
+    user: ChannelCaller,
     Path(channel_id): Path<String>,
     Json(req): Json<EnsureRequest>,
 ) -> Result<(StatusCode, Json<StickerRef>), ApiErr> {
-    let perms = permissions::channel_permissions(&state.db, &user.public_key, &channel_id).await?;
+    let perms = user.channel_permissions(&state.db, &channel_id).await?;
     ensure_sticker_with(&state, &user.public_key, &perms, req).await
 }
 

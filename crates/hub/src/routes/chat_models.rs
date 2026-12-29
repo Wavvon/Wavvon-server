@@ -425,6 +425,15 @@ pub enum ChatEvent {
     /// Returns "" from channel_id() so the subscription filter never matches; the WS
     /// dispatch loop handles it as a special broadcast-to-all case.
     ChannelsUpdated,
+    /// Something in an ally's channel, already in the form clients receive.
+    /// `actor` is who caused it, where they must not hear it back.
+    Allied {
+        channel_id: String,
+        actor: Option<String>,
+        kind: AlliedKind,
+    },
+    /// Who can read a shared channel changed, or how they look.
+    ChannelMembers { channel_id: String },
     /// Hub-wide notification that hub branding/settings changed (PATCH /hub).
     /// Payload-free — clients just refetch /info. Same broadcast-to-all handling
     /// as `ChannelsUpdated`.
@@ -473,6 +482,8 @@ impl ChatEvent {
             | ChatEvent::MessageUnpinned { channel_id }
             | ChatEvent::WhisperSignal { channel_id, .. }
             | ChatEvent::AppModal { channel_id }
+            | ChatEvent::Allied { channel_id, .. }
+            | ChatEvent::ChannelMembers { channel_id }
             | ChatEvent::Soundboard { channel_id } => channel_id,
             // ChannelsUpdated, HubUpdated, MemberOnline, MemberOffline,
             // WebhookDisabled are hub-wide; "" is never in any subscription
@@ -630,6 +641,15 @@ pub enum WsClientMessage {
 
     #[serde(rename = "video_disable")]
     VideoDisable { channel_id: String },
+
+    /// Asks someone with the camera on for their video, or says it is no
+    /// longer watched. They answer with a `video_offer`.
+    #[serde(rename = "video_request")]
+    VideoRequest {
+        channel_id: String,
+        to_pubkey: String,
+        watch: bool,
+    },
 
     #[serde(rename = "video_offer")]
     VideoOffer {
@@ -848,6 +868,7 @@ pub enum WsServerMessage {
         public_key: String,
         muted: bool,
         deafened: bool,
+        camera: bool,
     },
     /// Echo of a client `ping`. Carries the nonce back untouched — the hub
     /// still does no timing of its own.
@@ -968,6 +989,15 @@ pub enum WsServerMessage {
     VideoParticipants {
         channel_id: String,
         pubkeys: Vec<String>,
+    },
+
+    /// `from_pubkey` opened (or closed) the target's camera.
+    #[serde(rename = "video_request_in")]
+    VideoRequestIn {
+        channel_id: String,
+        from_pubkey: String,
+        to_pubkey: String,
+        watch: bool,
     },
 
     /// SDP offer forwarded to the target peer (from_pubkey = offerer).
@@ -1167,6 +1197,13 @@ pub enum WsServerMessage {
         public_key: String,
     },
 
+    /// `GET /channels/{id}/members` has a different answer now.
+    #[serde(rename = "channel_members_changed")]
+    ChannelMembersChanged { channel_id: String },
+    /// Events of this channel were missed: read it again.
+    #[serde(rename = "channel_resync")]
+    ChannelResync { channel_id: String },
+
     /// Sent when the hub dropped messages destined for this connection because
     /// it was consuming the broadcast channel too slowly. The client should
     /// re-fetch recent messages for any subscribed channels it cares about.
@@ -1294,7 +1331,7 @@ pub enum WsServerMessage {
     },
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
 pub struct VoiceParticipantInfo {
     pub public_key: String,
     pub display_name: Option<String>,
@@ -1316,6 +1353,9 @@ pub struct VoiceParticipantInfo {
     pub muted: bool,
     #[serde(default)]
     pub deafened: bool,
+    /// Whether their camera is on, for whoever looks from outside the room.
+    #[serde(default)]
+    pub camera: bool,
     /// The device record this participant joined with: what a peer wraps the
     /// voice key to. Absent for a keyless join.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1398,7 +1438,7 @@ pub struct VoiceKeyBundle {
 }
 
 /// One active stream entry returned by `HubStreams`.
-#[derive(Serialize, Clone)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
 pub struct HubStreamInfo {
     pub channel_id: String,
     pub stream_id: String,
@@ -1406,4 +1446,28 @@ pub struct HubStreamInfo {
     pub kind: String,
     pub mime: String,
     pub has_audio: bool,
+}
+
+impl HubStreamInfo {
+    pub fn started(&self) -> WsServerMessage {
+        WsServerMessage::ScreenShareStarted {
+            channel_id: self.channel_id.clone(),
+            stream_id: self.stream_id.clone(),
+            sharer_pubkey: self.sharer_pubkey.clone(),
+            kind: self.kind.clone(),
+            mime: self.mime.clone(),
+            has_audio: self.has_audio,
+        }
+    }
+}
+
+/// Who an ally's event is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AlliedKind {
+    /// The channel's readers.
+    Channel,
+    /// Whoever sees the voice room listed.
+    Room,
+    /// Whoever has the voice room open.
+    Speaking,
 }

@@ -90,15 +90,12 @@ pub(super) async fn acting_visitor(
     if user.scope != "alliance_voice" {
         return Ok(None);
     }
-    let ctx = crate::routes::alliances::visitor_context(&state.db, &user.public_key)
+    let ctx = crate::routes::alliances::visitor_context(&state.db, &user.public_key, channel_id)
         .await
-        .ok_or((StatusCode::FORBIDDEN, "no live visit".to_string()))?;
-    if ctx.channel_id != channel_id {
-        return Err((
+        .ok_or((
             StatusCode::FORBIDDEN,
             "This visit is scoped to one channel.".to_string(),
-        ));
-    }
+        ))?;
     Ok(Some(ctx))
 }
 

@@ -521,9 +521,12 @@ pub async fn mark_played(
     Path(id): Path<String>,
     Json(req): Json<PlayedRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let perms =
-        permissions::channel_permissions(&state.db, &user.public_key, &req.channel_id).await?;
-    perms.require(VOICE_SOUNDBOARD_USE)?;
+    let allied = state.allied.knows(&req.channel_id).await;
+    if !allied {
+        permissions::channel_permissions(&state.db, &user.public_key, &req.channel_id)
+            .await?
+            .require(VOICE_SOUNDBOARD_USE)?;
+    }
 
     let clip: Option<(String, Option<String>)> =
         sqlx::query_as("SELECT name, emoji FROM soundboard_clips WHERE id = $1")
@@ -534,22 +537,48 @@ pub async fn mark_played(
     let (clip_name, emoji) =
         clip.ok_or_else(|| (StatusCode::NOT_FOUND, "Clip not found".to_string()))?;
 
+    if allied {
+        crate::allied::soundboard(
+            &state,
+            &user.public_key,
+            &req.channel_id,
+            id,
+            clip_name,
+            emoji,
+        )
+        .await?;
+    } else {
+        announce_played(
+            &state,
+            req.channel_id,
+            id,
+            clip_name,
+            emoji,
+            user.public_key,
+        );
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) fn announce_played(
+    state: &AppState,
+    channel_id: String,
+    clip_id: String,
+    clip_name: String,
+    emoji: Option<String>,
+    public_key: String,
+) {
     let ws_msg = WsServerMessage::SoundboardPlayed {
-        channel_id: req.channel_id.clone(),
-        clip_id: id,
+        channel_id: channel_id.clone(),
+        clip_id,
         clip_name,
         emoji,
-        public_key: user.public_key,
+        public_key,
     };
     let json: Arc<str> = Arc::from(serde_json::to_string(&ws_msg).unwrap().as_str());
-    let _ = state.chat_tx.send((
-        ChatEvent::Soundboard {
-            channel_id: req.channel_id,
-        },
-        json,
-    ));
-
-    Ok(StatusCode::NO_CONTENT)
+    let _ = state
+        .chat_tx
+        .send((ChatEvent::Soundboard { channel_id }, json));
 }
 
 // ---------------------------------------------------------------------------

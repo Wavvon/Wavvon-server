@@ -111,7 +111,9 @@ async fn send_text(
     >,
     msg: Value,
 ) {
-    tx.send(TsMessage::Text(msg.to_string())).await.unwrap();
+    tx.send(TsMessage::Text(msg.to_string().into()))
+        .await
+        .unwrap();
 }
 
 async fn next_text(

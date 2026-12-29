@@ -96,14 +96,6 @@
     "template": "A recovery that used every guardian is running: no new home hub list until it ends"
   },
   {
-    "code": "the_control_chain_does_not_carry_policy",
-    "template": "The control chain does not carry that policy: transfer to a new controller key that does"
-  },
-  {
-    "code": "the_control_chain_does_not_carry_guardians",
-    "template": "The control chain does not carry the recovery policy: save the guardians again"
-  },
-  {
     "code": "a_signed_plaintext_dm_needs_message",
     "template": "a signed plaintext DM needs message_id and created_at (federated-dm v2)"
   },
@@ -160,16 +152,8 @@
     "template": "align must be left or center"
   },
   {
-    "code": "alliance_channel_not_found",
-    "template": "Alliance channel not found"
-  },
-  {
     "code": "alliance_channel_not_found_2",
     "template": "alliance_channel_not_found"
-  },
-  {
-    "code": "alliance_channel_not_found_on_any",
-    "template": "Alliance channel not found on any member hub"
   },
   {
     "code": "alliance_not_found",
@@ -180,20 +164,16 @@
     "template": "alliance_not_found"
   },
   {
-    "code": "alliance_owner_unreachable",
-    "template": "The hub that owns this alliance channel did not answer"
-  },
-  {
-    "code": "alliance_read_not_granted",
-    "template": "alliance_read_not_granted"
-  },
-  {
     "code": "alliance_role_not_found",
     "template": "Alliance role not found"
   },
   {
     "code": "alliance_voice_scope",
     "template": "alliance_voice_scope"
+  },
+  {
+    "code": "allied_hub_unreachable",
+    "template": "allied_hub_unreachable"
   },
   {
     "code": "already_a_member",
@@ -224,12 +204,20 @@
     "template": "an editor crest needs a text or an icon"
   },
   {
+    "code": "an_identity_has_at_most_home_hubs",
+    "template": "An identity has at most {} home hubs"
+  },
+  {
     "code": "an_image_crest_needs_alt_text",
     "template": "an image crest needs alt text of up to 120 characters"
   },
   {
     "code": "an_image_crest_needs_an_image",
     "template": "an image crest needs an image"
+  },
+  {
+    "code": "answer_too_large",
+    "template": "Answer too large"
   },
   {
     "code": "application_already_submitted",
@@ -278,14 +266,6 @@
   {
     "code": "attachments_must_be_encrypted",
     "template": "attachments_must_be_encrypted"
-  },
-  {
-    "code": "author_is_a_member_of_this",
-    "template": "author is a member of this hub"
-  },
-  {
-    "code": "author_pubkey_required",
-    "template": "author_pubkey_required"
   },
   {
     "code": "bad_cancel",
@@ -648,16 +628,8 @@
     "template": "channel_not_found"
   },
   {
-    "code": "channel_not_shared_with_caller",
-    "template": "channel_not_shared_with_caller"
-  },
-  {
     "code": "channel_type_can_only_switch_between",
     "template": "channel_type can only switch between text and voice"
-  },
-  {
-    "code": "channel_type_does_not_accept_alliance",
-    "template": "channel type '{}' does not accept alliance messages"
   },
   {
     "code": "choice_id_is_already_used",
@@ -944,6 +916,10 @@
     "template": "freeze_minutes must be 0-1440 and raid_join_threshold 0-10000"
   },
   {
+    "code": "friend_home_hubs_unknown",
+    "template": "Could not find this person's home hubs from the hub where you met them"
+  },
+  {
     "code": "friend_hubs_is_too_long",
     "template": "friend_hubs is too long"
   },
@@ -958,10 +934,6 @@
   {
     "code": "friend_sender_unreachable",
     "template": "Could not reach the sending hub to check it"
-  },
-  {
-    "code": "friend_home_hubs_unknown",
-    "template": "Could not find this person's home hubs from the hub where you met them"
   },
   {
     "code": "from_hub_name_is_too_long",
@@ -992,10 +964,6 @@
     "template": "hub is not a hub this one knows"
   },
   {
-    "code": "hub_not_in_this_alliance",
-    "template": "Hub not in this alliance"
-  },
-  {
     "code": "hub_url_must_be_an_http",
     "template": "hub_url must be an http(s) URL without query or fragment"
   },
@@ -1014,6 +982,14 @@
   {
     "code": "icon_not_found",
     "template": "Icon not found"
+  },
+  {
+    "code": "id_must_be_a_uuid",
+    "template": "id must be a UUID"
+  },
+  {
+    "code": "id_taken",
+    "template": "id_taken"
   },
   {
     "code": "identity_id_mismatch_between_url_and",
@@ -1320,20 +1296,20 @@
     "template": "member_hub_names is too long"
   },
   {
+    "code": "member_of_allied_hub",
+    "template": "member_of_allied_hub"
+  },
+  {
+    "code": "member_of_owning_hub",
+    "template": "member_of_owning_hub"
+  },
+  {
     "code": "message_id_must_be_a_uuid",
     "template": "message_id must be a UUID"
   },
   {
     "code": "message_id_must_be_the_sender",
     "template": "message_id must be the sender's fresh UUID"
-  },
-  {
-    "code": "id_must_be_a_uuid",
-    "template": "id must be a UUID"
-  },
-  {
-    "code": "id_taken",
-    "template": "id_taken"
   },
   {
     "code": "message_is_not_in_this_channel",
@@ -1496,10 +1472,6 @@
     "template": "No landing image"
   },
   {
-    "code": "no_live_visit",
-    "template": "no live visit"
-  },
-  {
     "code": "no_passkey_of_this_identity_is",
     "template": "No passkey of this identity is registered at this hub"
   },
@@ -1592,6 +1564,10 @@
     "template": "not_a_voice_space"
   },
   {
+    "code": "not_allied",
+    "template": "not_allied"
+  },
+  {
     "code": "not_found",
     "template": "Not found"
   },
@@ -1606,10 +1582,6 @@
   {
     "code": "not_this_program_s_badge",
     "template": "Not this program's badge"
-  },
-  {
-    "code": "not_your_content",
-    "template": "not_your_content"
   },
   {
     "code": "offer_already_in_state",
@@ -1738,14 +1710,6 @@
   {
     "code": "peer_scope_confined",
     "template": "peer_scope_confined"
-  },
-  {
-    "code": "peer_unreachable",
-    "template": "peer_unreachable"
-  },
-  {
-    "code": "peer_unsupported",
-    "template": "peer_unsupported"
   },
   {
     "code": "pending_badge_offer_not_found",
@@ -2136,6 +2100,18 @@
     "template": "The ceremony was not run for this registration"
   },
   {
+    "code": "the_code_is_not_signed_by",
+    "template": "The code is not signed by the device that opened the request"
+  },
+  {
+    "code": "the_control_chain_does_not_carry_guardians",
+    "template": "The control chain does not carry the recovery policy: save the guardians again"
+  },
+  {
+    "code": "the_control_chain_does_not_carry_policy",
+    "template": "The control chain does not carry that policy: transfer to a new controller key that does"
+  },
+  {
     "code": "the_device_is_not_linked",
     "template": "The device is not linked: {}"
   },
@@ -2226,6 +2202,10 @@
   {
     "code": "the_signing_device_has_been_revoked",
     "template": "The signing device has been revoked"
+  },
+  {
+    "code": "the_wait_is_at_most_days",
+    "template": "The wait is at most {} days"
   },
   {
     "code": "the_webhook_s_creator_can_no",
@@ -2330,18 +2310,6 @@
   {
     "code": "this_recovery_uses_the_guardians_from",
     "template": "This recovery uses the guardians from before the last change and cannot be cancelled"
-  },
-  {
-    "code": "the_code_is_not_signed_by",
-    "template": "The code is not signed by the device that opened the request"
-  },
-  {
-    "code": "the_wait_is_at_most_days",
-    "template": "The wait is at most {} days"
-  },
-  {
-    "code": "an_identity_has_at_most_home_hubs",
-    "template": "An identity has at most {} home hubs"
   },
   {
     "code": "this_version_of_the_app",
@@ -2466,6 +2434,10 @@
   {
     "code": "unknown_token",
     "template": "Unknown token"
+  },
+  {
+    "code": "unreadable_body",
+    "template": "Unreadable body"
   },
   {
     "code": "unsafe_or_invalid_svg",

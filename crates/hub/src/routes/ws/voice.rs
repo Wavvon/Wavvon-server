@@ -44,14 +44,13 @@ pub(super) fn send_whisper_notification(
 /// bot flag, and — for an alliance-voice visitor — the hub that vouched for
 /// them (alliances.md).
 ///
-/// A visitor has no `users` row here by design, so the plain lookup returns
-/// nothing and, before this, they appeared as a bare key. Their name is
+/// A visitor is not a member here, whatever `users` keeps of them. Their name is
 /// hub-asserted rather than proven, which is why it never travels without the
 /// hub that asserted it: a client renders "name · HubName", never a name that
 /// could pass for a local member's.
 pub async fn voice_identity(state: &AppState, pubkey: &str) -> (Option<String>, Option<String>) {
     let member: Option<Option<String>> =
-        sqlx::query_scalar("SELECT display_name FROM users WHERE public_key = $1")
+        sqlx::query_scalar("SELECT display_name FROM users WHERE public_key = $1 AND is_member")
             .bind(pubkey)
             .fetch_optional(&state.db)
             .await
@@ -65,7 +64,8 @@ pub async fn voice_identity(state: &AppState, pubkey: &str) -> (Option<String>, 
         "SELECT v.display_name, m.hub_name
          FROM alliance_voice_visitors v
          LEFT JOIN alliance_members m ON m.hub_public_key = v.origin_hub_pubkey
-         WHERE v.subject_pubkey = $1",
+         WHERE v.subject_pubkey = $1
+         ORDER BY v.admitted_at DESC LIMIT 1",
     )
     .bind(pubkey)
     .fetch_optional(&state.db)
@@ -95,7 +95,7 @@ pub async fn get_voice_participants(
         };
         participants.keys().cloned().collect()
     };
-    let invisible = crate::routes::users::invisible_subset(&state.db, &keys).await;
+    let invisible = crate::routes::users::invisible_subset(state, &keys).await;
     let sender_ids: HashMap<String, u16> = state
         .voice_sender_ids
         .read()
@@ -104,6 +104,13 @@ pub async fn get_voice_participants(
         .cloned()
         .unwrap_or_default();
 
+    let cameras = state
+        .video_channels
+        .read()
+        .await
+        .get(channel_id)
+        .cloned()
+        .unwrap_or_default();
     let records = state.voice_device_records.read().await.clone();
     let chains = state.voice_device_chains.read().await.clone();
     let mut result = Vec::new();
@@ -127,6 +134,7 @@ pub async fn get_voice_participants(
             visiting_from,
             muted,
             deafened,
+            camera: cameras.contains(pk),
             device_record: records.get(pk).cloned(),
             device_chain: chains.get(pk).cloned(),
         });
@@ -197,6 +205,12 @@ pub(super) async fn resolve_whisper_target_pubkeys(
         }
     }
     pks.remove(exclude_pubkey);
+    // A visitor came to one room, and whispers within it.
+    if voice_identity(state, exclude_pubkey).await.1.is_some() {
+        let rooms = state.voice_channels.read().await;
+        let theirs = rooms.values().find(|r| r.contains_key(exclude_pubkey));
+        pks.retain(|pk| theirs.is_some_and(|r| r.contains_key(pk)));
+    }
     pks
 }
 
@@ -402,12 +416,28 @@ pub async fn push_event_move(
     );
 }
 
+/// Tells everyone who is in a room. One at a time: when several people leave
+/// together, a list read earlier and sent later would be the last one heard,
+/// and keep someone who is gone.
+pub(crate) async fn announce_roster(state: &AppState, channel_id: &str) {
+    static ORDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = ORDER.lock().await;
+    let participants = get_voice_roster(state, channel_id).await;
+    let _ = state.voice_event_tx.send((
+        channel_id.to_string(),
+        WsServerMessage::VoiceRosterUpdate {
+            channel_id: channel_id.to_string(),
+            participants,
+        },
+    ));
+}
+
 /// Roster (sender_id ↔ pubkey map) for `VoiceRosterUpdate` broadcasts.
 /// Invisible members are omitted unconditionally — the broadcast is one
 /// payload for all recipients, so there is no per-viewer exemption here.
 /// Audio stays functional: clients play frames from unmapped sender_ids at
 /// default gain, so a hidden participant is still heard.
-pub async fn get_voice_roster(state: &AppState, channel_id: &str) -> Vec<VoiceRosterEntry> {
+async fn get_voice_roster(state: &AppState, channel_id: &str) -> Vec<VoiceRosterEntry> {
     let sender_ids = state.voice_sender_ids.read().await;
     let ch_map = match sender_ids.get(channel_id) {
         Some(m) => m.clone(),
@@ -416,7 +446,7 @@ pub async fn get_voice_roster(state: &AppState, channel_id: &str) -> Vec<VoiceRo
     drop(sender_ids);
 
     let keys: Vec<String> = ch_map.keys().cloned().collect();
-    let invisible = crate::routes::users::invisible_subset(&state.db, &keys).await;
+    let invisible = crate::routes::users::invisible_subset(state, &keys).await;
     let records = state.voice_device_records.read().await.clone();
     let chains = state.voice_device_chains.read().await.clone();
 
@@ -441,4 +471,65 @@ pub async fn get_voice_roster(state: &AppState, channel_id: &str) -> Vec<VoiceRo
         });
     }
     result
+}
+
+/// Someone in a room became invisible, or stopped being: to the others they
+/// leave it or enter it, as presence goes offline and online.
+pub(crate) async fn hide_from_room(state: &AppState, public_key: &str, hidden: bool) {
+    let voice_channel: Option<String> = {
+        let vc = state.voice_channels.read().await;
+        vc.iter()
+            .find(|(_, members)| members.contains_key(public_key))
+            .map(|(ch, _)| ch.clone())
+    };
+    if let Some(ch) = voice_channel {
+        if hidden {
+            let _ = state.voice_event_tx.send((
+                ch.clone(),
+                WsServerMessage::VoiceParticipantLeft {
+                    channel_id: ch.clone(),
+                    public_key: public_key.to_string(),
+                },
+            ));
+        } else {
+            let (display_name, visiting_from) =
+                crate::routes::ws::voice_identity(state, public_key).await;
+            let _ = state.voice_event_tx.send((
+                ch.clone(),
+                WsServerMessage::VoiceParticipantJoined {
+                    channel_id: ch.clone(),
+                    participant: crate::routes::chat_models::VoiceParticipantInfo {
+                        public_key: public_key.to_string(),
+                        display_name,
+                        sender_id: state
+                            .voice_sender_ids
+                            .read()
+                            .await
+                            .get(&ch)
+                            .and_then(|m| m.get(public_key))
+                            .copied(),
+                        visiting_from,
+                        muted: false,
+                        deafened: false,
+                        camera: false,
+                        device_record: state
+                            .voice_device_records
+                            .read()
+                            .await
+                            .get(public_key)
+                            .cloned(),
+                        device_chain: state
+                            .voice_device_chains
+                            .read()
+                            .await
+                            .get(public_key)
+                            .cloned(),
+                    },
+                },
+            ));
+        }
+        // Refresh the sender_id roster too — it is filtered by the same
+        // gate (get_voice_roster), and the DB status is already updated.
+        announce_roster(state, &ch).await;
+    }
 }

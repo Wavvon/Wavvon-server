@@ -213,19 +213,11 @@ pub struct RateLimiters {
     /// Per-hub-pubkey rate limiter for /federation/badge-offer (20 offers/3600 s).
     /// Keyed by the sender's hub public key hex.
     pub badge_offer: Mutex<HashMap<String, (u32, Instant)>>,
-    /// Per-origin-hub rate limiter for federated forum writes
-    /// (`/federation/forum/...`, forum.md §9 "Threat-model deltas": "Add a
-    /// per-origin-hub rate limiter on federated forum writes"). Keyed by the
-    /// calling hub's public key hex. 30 writes/60 s -- mirrors `badge_offer`'s
-    /// shape (fixed window, same eviction policy) at a cadence sized for
-    /// chat-like content rather than the much rarer badge handshake.
-    pub forum_federated_write: Mutex<HashMap<String, (u32, Instant)>>,
+    /// What each allied hub's members write here, counted per hub: the hub
+    /// names the authors, so a limit per author stops nothing it wants to send.
+    pub allied_write: Mutex<HashMap<String, (u32, Instant)>>,
     /// Web pushes per recipient identity (push.rs, 30/60 s).
     pub push: Mutex<HashMap<String, (u32, Instant)>>,
-    /// Per-caller limiter for `GET /alliances/{id}/people` (60 requests/60 s).
-    /// Keyed by the asking member on the hub that proxies, and by the asking hub
-    /// on the hub that answers -- the same route, one key space.
-    pub alliance_people: Mutex<HashMap<String, (u32, Instant)>>,
     /// Slash-command cooldowns: (app pubkey, command, invoker) -> when the
     /// invoker last ran it. Per user, so one person's use never blocks another.
     pub app_cooldowns: Mutex<HashMap<(String, String, String), Instant>>,
@@ -279,9 +271,8 @@ impl Default for RateLimiters {
             slowmode: Mutex::new(HashMap::new()),
             preview: Mutex::new(HashMap::new()),
             badge_offer: Mutex::new(HashMap::new()),
-            forum_federated_write: Mutex::new(HashMap::new()),
+            allied_write: Mutex::new(HashMap::new()),
             push: Mutex::new(HashMap::new()),
-            alliance_people: Mutex::new(HashMap::new()),
             app_cooldowns: Mutex::new(HashMap::new()),
             program_badge_calls: Mutex::new(HashMap::new()),
         }
@@ -313,9 +304,16 @@ pub struct AppState {
     pub chat_tx: broadcast::Sender<(ChatEvent, Arc<str>)>,
     pub federation_client: FederationClient,
     pub peer_tokens: RwLock<HashMap<String, String>>,
+    /// Held per hub URL while logging in there, see `federation::peer_token`.
+    pub peer_logins: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Plain HTTP client for outbound requests that don't go through the
     /// federation protocol (e.g. sending push invites to foreign hubs).
     pub http_client: reqwest::Client,
+    /// Opens the links to allied hubs. HTTP/1.1 only: a WebSocket upgrade does
+    /// not exist in HTTP/2, and no overall timeout, since a link stays open.
+    pub link_client: reqwest::Client,
+    /// Channels shared with allied hubs, both ways.
+    pub allied: crate::allied::Allied,
     // Voice (voice-transport-v3.md): channel_id → {public_key → transport
     // session}. `None` means the pubkey has joined voice over WS but hasn't
     // (yet, or no longer) bound a live transport session.
@@ -732,4 +730,13 @@ pub struct PendingChallenge {
     pub public_key: String,
     pub challenge_bytes: Vec<u8>,
     pub expires_at: Instant,
+}
+
+/// See [`AppState::link_client`].
+pub fn link_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .http1_only()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap_or_default()
 }

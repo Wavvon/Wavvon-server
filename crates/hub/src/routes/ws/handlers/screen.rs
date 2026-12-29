@@ -25,6 +25,14 @@ pub(in crate::routes::ws) async fn handle_subscribe(
     // ws/connection.rs -- a channel the caller can't effectively
     // MESSAGES_READ must never be inserted into `subscribed`, or its live
     // messages/edits/typing/reactions/pins would leak over this connection.
+    // An ally's channel is unknown to the permission tables here, and its own
+    // grants decided already.
+    if state.allied.knows(&channel_id).await {
+        if cs.allied.readable.contains(&channel_id) {
+            cs.subscribed.insert(channel_id);
+        }
+        return DispatchResult::Continue;
+    }
     let can_read =
         match crate::permissions::channel_permissions(&state.db, &cs.public_key, &channel_id).await
         {
@@ -128,7 +136,7 @@ pub(in crate::routes::ws) async fn handle_screen_share_start(
     // labelled. There is no label now, and the rule was never about one.
     // On top of that, `voice.screen_share` (#277): talking and streaming are
     // separate grants, so a hub can let everyone in and only some share.
-    match crate::permissions::channel_permissions(&state.db, &cs.public_key, &channel_id).await {
+    match cs.channel_permissions(state, &channel_id).await {
         Ok(perms)
             if perms.has(crate::permissions::VOICE_JOIN)
                 && perms.has(crate::permissions::VOICE_SCREEN_SHARE) => {}
@@ -240,6 +248,21 @@ pub(in crate::routes::ws) fn announce_stopped(
     let _ = state.chat_tx.send((ev, json));
 }
 
+/// What is being shared in the allies' voice rooms this member sees.
+pub(in crate::routes::ws) async fn allied_streams(
+    cs: &ConnState,
+    state: &AppState,
+) -> Vec<HubStreamInfo> {
+    state
+        .allied
+        .rooms()
+        .await
+        .into_iter()
+        .filter(|(id, _)| cs.allied.open.contains(id))
+        .flat_map(|(_, room)| room.streams)
+        .collect()
+}
+
 pub(in crate::routes::ws) async fn handle_stream_list(
     cs: &ConnState,
     state: &Arc<AppState>,
@@ -248,7 +271,7 @@ pub(in crate::routes::ws) async fn handle_stream_list(
     let shares = state.screen_shares.read().await;
     let mut stream_list: Vec<HubStreamInfo> = Vec::new();
     for ((ch_id, _sharer), active) in shares.iter() {
-        if !cs.subscribed.contains(ch_id) {
+        if !cs.sees_streams(ch_id) {
             continue;
         }
         for (sid, meta) in &active.streams {
@@ -265,6 +288,7 @@ pub(in crate::routes::ws) async fn handle_stream_list(
             });
         }
     }
+    stream_list.extend(allied_streams(cs, state).await);
     let msg = WsServerMessage::HubStreams {
         streams: stream_list,
     };

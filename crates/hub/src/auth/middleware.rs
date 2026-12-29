@@ -154,8 +154,10 @@ fn alliance_voice_prefix_allowed(path: &str) -> bool {
         ["channels", _, "voice-kick", _]
             | ["channels", _, "voice-mutes"]
             | ["channels", _, "voice-mutes", _]
-            | ["channels", _, "raise-hands"]
+            | ["channels", _, "raise-hands" | "raise-hand"]
+            | ["channels", _, "raise-hand" | "talk-grants", _]
             | ["channels", _, "voice-pins"]
+            | ["channels", _, "voice-pins", _]
     )
 }
 
@@ -177,13 +179,8 @@ fn peer_path_allowed(method: &axum::http::Method, path: &str) -> bool {
         (&Method::GET, ["alliances", _, "channels"]) => true,
         (&Method::GET, ["alliances", _, "roles"]) => true,
         (&Method::GET | &Method::POST, ["federation", "alliance-roles"]) => true,
-        (&Method::DELETE, ["alliances", _, "channels", _, "messages", _]) => true,
-        (&Method::GET, ["alliances", _, "people"]) => true,
-        (&Method::GET | &Method::POST, ["alliances", _, "channels", _, "messages"]) => true,
-        (&Method::POST, ["alliances", _, "channels", _, "attachments"]) => true,
-        (&Method::POST, ["alliances", _, "channels", _, "stickers"]) => true,
-        (&Method::GET, ["alliances", _, "channels", _, "posts"]) => true,
-        (&Method::GET, ["alliances", _, "channels", _, "posts", _]) => true,
+        (&Method::GET, ["federation", "link"]) => true,
+        (&Method::GET, ["federation", "members", _, "profile"]) => true,
         (&Method::POST, ["federation", "dm"]) => true,
         (&Method::POST, ["federation", "friends"]) => true,
         (&Method::GET, ["federation", "device-seen", _]) => true,
@@ -192,13 +189,18 @@ fn peer_path_allowed(method: &axum::http::Method, path: &str) -> bool {
         (&Method::POST, ["federation", "recovery-approval-request"]) => true,
         (&Method::POST | &Method::DELETE, ["federation", "alliance-member"]) => true,
         (&Method::POST, ["federation", "alliance-invite"]) => true,
-        (&Method::GET, ["alliances", _, "channels", _, "polls"]) => true,
-        (&Method::POST, ["federation", "polls", ..]) => true,
-        (&Method::GET, ["alliances", _, "channels", _, "events"]) => true,
-        (&Method::POST, ["federation", "events", ..]) => true,
-        (_, ["federation", "forum", ..]) => true,
         _ => false,
     }
+}
+
+/// Whether `token` is the session of a peer hub.
+pub(crate) async fn is_peer_token(state: &AppState, token: &str) -> bool {
+    let scope: Result<Option<String>, _> =
+        sqlx::query_scalar("SELECT scope FROM sessions WHERE token = $1")
+            .bind(token)
+            .fetch_optional(&state.db)
+            .await;
+    matches!(scope, Ok(Some(s)) if s == "peer")
 }
 
 /// Minimum seconds between farm pubkey re-fetch attempts (handles key rotation
@@ -453,253 +455,262 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        let header = parts
-            .headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .ok_or((
-                StatusCode::UNAUTHORIZED,
-                "Missing Authorization header".to_string(),
-            ))?;
+        let user = authenticate(parts, state).await?;
+        // Peer-hub confinement: see `peer_path_allowed`. A call forwarded for a
+        // visitor goes through `ChannelCaller`, not through here.
+        if user.scope == "peer" && !peer_path_allowed(&parts.method, parts.uri.path()) {
+            return Err((StatusCode::FORBIDDEN, "peer_scope_confined".to_string()));
+        }
+        Ok(user)
+    }
+}
 
-        let token = header.strip_prefix("Bearer ").ok_or((
+/// Resolves the bearer token to a session, with every check but the peer
+/// confinement, which depends on who the handler accepts.
+pub(crate) async fn authenticate(
+    parts: &mut Parts,
+    state: &Arc<AppState>,
+) -> Result<AuthUser, (StatusCode, String)> {
+    let header = parts
+        .headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .ok_or((
             StatusCode::UNAUTHORIZED,
-            "Invalid Authorization format".to_string(),
+            "Missing Authorization header".to_string(),
         ))?;
 
-        // Session scope (lobby-survey.md Feature 1). Defaults to
-        // "member" for every path except the legacy hub-token session
-        // lookup below, which reads the actual value persisted on the
-        // session row at `/auth/verify` time. Farm-token
-        // sessions are never lobby-confined.
-        let mut scope = "member".to_string();
+    let token = header.strip_prefix("Bearer ").ok_or((
+        StatusCode::UNAUTHORIZED,
+        "Invalid Authorization format".to_string(),
+    ))?;
 
-        // -----------------------------------------------------------------
-        // Dispatch: farm token (contains '.') vs legacy opaque hub token.
-        // -----------------------------------------------------------------
-        let public_key = if token.contains('.') {
-            // --- Farm token path (shared with the WebSocket handshake) ---
-            resolve_farm_token(state, token).await?
-        } else {
-            // --- Legacy opaque hub-token path (unchanged) ---
-            // Try sessions first.
-            let row: Option<(String, String, Option<i64>, String)> = sqlx::query_as(
-                "SELECT s.public_key, u.approval_status, s.expires_at, s.scope
+    // Session scope (lobby-survey.md Feature 1). Defaults to
+    // "member" for every path except the legacy hub-token session
+    // lookup below, which reads the actual value persisted on the
+    // session row at `/auth/verify` time. Farm-token
+    // sessions are never lobby-confined.
+    let mut scope = "member".to_string();
+
+    // -----------------------------------------------------------------
+    // Dispatch: farm token (contains '.') vs legacy opaque hub token.
+    // -----------------------------------------------------------------
+    let public_key = if token.contains('.') {
+        // --- Farm token path (shared with the WebSocket handshake) ---
+        resolve_farm_token(state, token).await?
+    } else {
+        // --- Legacy opaque hub-token path (unchanged) ---
+        // Try sessions first.
+        let row: Option<(String, String, Option<i64>, String)> = sqlx::query_as(
+            "SELECT s.public_key, u.approval_status, s.expires_at, s.scope
                  FROM sessions s
                  INNER JOIN users u ON s.public_key = u.public_key
                  WHERE s.token = $1",
-            )
-            .bind(token)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        )
+        .bind(token)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-            let (pk, approval_status) = if let Some((pk, status, expires_at, sess_scope)) = row {
-                // Enforce session expiry, sliding it forward on use (see
-                // SESSION_TTL_SECS). NULL never expires; nothing writes it now.
-                if let Some(exp) = expires_at {
-                    let now_ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs() as i64;
-                    if exp < now_ts {
-                        return Err((
-                            StatusCode::UNAUTHORIZED,
-                            r#"{"error":"token_expired"}"#.to_string(),
-                        ));
-                    }
-                    crate::auth::handlers::extend_session_if_due(&state.db, token, exp).await;
-                }
-                scope = sess_scope;
-                (pk, status)
-            } else if let Some((visitor_pk, _channel)) =
-                crate::routes::alliances::resolve_visitor_token(&state.db, token).await
-            {
-                // Voice in alliance channels (alliances.md): a visitor holds no
-                // `sessions` row, because that table's `public_key` references
-                // `users` and a visitor has no user row by design. Their token
-                // lives on the visit itself, which also carries its expiry —
-                // `resolve_visitor_token` only returns live ones.
-                //
-                // Deliberately *after* the sessions lookup: a member who
-                // happens to also hold a visit somewhere never loses their
-                // member session to this branch.
-                scope = "alliance_voice".to_string();
-                (visitor_pk, "approved".to_string())
-            } else {
-                // Sessions and visits are the only token stores. There used to
-                // be a `bot_tokens` fallback here, dead in both directions: no
-                // code path ever inserted a row, and a program authenticates
-                // through the normal session flow (decisions.md, "A bot is a
-                // client like any other"). A table that grants authentication
-                // and that nothing populates is auth surface with no
-                // purpose.
-                return Err((
-                    StatusCode::UNAUTHORIZED,
-                    "Invalid or expired token".to_string(),
-                ));
-            };
-
-            if crate::auth::handlers::session_is_revoked(&state.db, token, &pk).await? {
-                return Err((StatusCode::UNAUTHORIZED, "Key has been revoked".to_string()));
-            }
-
-            if approval_status == "pending" {
-                let path = parts.uri.path();
-                if !PENDING_ALLOWED_PATHS.contains(&path) {
+        let (pk, approval_status) = if let Some((pk, status, expires_at, sess_scope)) = row {
+            // Enforce session expiry, sliding it forward on use (see
+            // SESSION_TTL_SECS). NULL never expires; nothing writes it now.
+            if let Some(exp) = expires_at {
+                let now_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
+                if exp < now_ts {
                     return Err((
-                        StatusCode::FORBIDDEN,
-                        "Account is pending admin approval".to_string(),
+                        StatusCode::UNAUTHORIZED,
+                        r#"{"error":"token_expired"}"#.to_string(),
                     ));
                 }
+                crate::auth::handlers::extend_session_if_due(&state.db, token, exp).await;
             }
-
-            pk
+            scope = sess_scope;
+            (pk, status)
+        } else if let Some((visitor_pk, _channel)) =
+            crate::routes::alliances::resolve_visitor_token(&state.db, token).await
+        {
+            // Voice in alliance channels (alliances.md): a visitor holds no
+            // `sessions` row, because that table's `public_key` references
+            // `users` and a visitor has no user row by design. Their token
+            // lives on the visit itself, which also carries its expiry —
+            // `resolve_visitor_token` only returns live ones.
+            //
+            // Deliberately *after* the sessions lookup: a member who
+            // happens to also hold a visit somewhere never loses their
+            // member session to this branch.
+            scope = "alliance_voice".to_string();
+            (visitor_pk, "approved".to_string())
+        } else {
+            // Sessions and visits are the only token stores. There used to
+            // be a `bot_tokens` fallback here, dead in both directions: no
+            // code path ever inserted a row, and a program authenticates
+            // through the normal session flow (decisions.md, "A bot is a
+            // client like any other"). A table that grants authentication
+            // and that nothing populates is auth surface with no
+            // purpose.
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "Invalid or expired token".to_string(),
+            ));
         };
 
-        // -----------------------------------------------------------------
-        // Per-hub admission checks common to both token paths.
-        // -----------------------------------------------------------------
-        // For farm-token users the users row may not exist yet (first visit).
-        // We do a lazy upsert here so the rest of the hub code can safely
-        // assume a users row exists.
-        // The approval flow, role assignment, ban checks etc. are preserved.
-        // -----------------------------------------------------------------
+        if crate::auth::handlers::session_is_revoked(&state.db, token, &pk).await? {
+            return Err((StatusCode::UNAUTHORIZED, "Key has been revoked".to_string()));
+        }
 
-        // Only do the upsert on the farm-token path — legacy hub tokens go
-        // through verify() which already handles this. We detect farm-token
-        // path by the presence of '.' in the original bearer token.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        if token.contains('.') {
-            // Lazy upsert: insert if not present, update last_seen otherwise.
-            sqlx::query(
-                "INSERT INTO users (public_key, first_seen_at, last_seen_at, approval_status)
+        if approval_status == "pending" {
+            let path = parts.uri.path();
+            if !PENDING_ALLOWED_PATHS.contains(&path) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Account is pending admin approval".to_string(),
+                ));
+            }
+        }
+
+        pk
+    };
+
+    // -----------------------------------------------------------------
+    // Per-hub admission checks common to both token paths.
+    // -----------------------------------------------------------------
+    // For farm-token users the users row may not exist yet (first visit).
+    // We do a lazy upsert here so the rest of the hub code can safely
+    // assume a users row exists.
+    // The approval flow, role assignment, ban checks etc. are preserved.
+    // -----------------------------------------------------------------
+
+    // Only do the upsert on the farm-token path — legacy hub tokens go
+    // through verify() which already handles this. We detect farm-token
+    // path by the presence of '.' in the original bearer token.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    if token.contains('.') {
+        // Lazy upsert: insert if not present, update last_seen otherwise.
+        sqlx::query(
+            "INSERT INTO users (public_key, first_seen_at, last_seen_at, approval_status)
                  VALUES ($1, $2, $3, 'approved')
                  ON CONFLICT(public_key) DO UPDATE SET last_seen_at = excluded.last_seen_at",
-            )
-            .bind(&public_key)
-            .bind(now)
-            .bind(now)
-            .execute(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        )
+        .bind(&public_key)
+        .bind(now)
+        .bind(now)
+        .execute(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-            // One combined query collects most of what the admission checks
-            // below need (is_member, ban, approval_status) in a single
-            // round-trip. The federated-ban decision is NOT inlined here: it
-            // has override + per-source-policy rules that live in
-            // moderation::is_federated_banned — duplicating them as SQL once
-            // let the overrides drift out of this path.
-            let checks: FarmTokenChecks = sqlx::query_as(
-                "SELECT
+        // One combined query collects most of what the admission checks
+        // below need (is_member, ban, approval_status) in a single
+        // round-trip. The federated-ban decision is NOT inlined here: it
+        // has override + per-source-policy rules that live in
+        // moderation::is_federated_banned — duplicating them as SQL once
+        // let the overrides drift out of this path.
+        let checks: FarmTokenChecks = sqlx::query_as(
+            "SELECT
                      u.approval_status,
                      u.is_member,
                      (SELECT COUNT(*) FROM bans            WHERE target_public_key = $1
                           AND (expires_at IS NULL OR expires_at > $2)) AS ban_count
                  FROM users u WHERE u.public_key = $1",
-            )
-            .bind(&public_key)
-            .bind(now)
-            .fetch_one(&state.db)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        )
+        .bind(&public_key)
+        .bind(now)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
-            if checks.ban_count > 0 {
-                return Err((StatusCode::FORBIDDEN, "User is banned".to_string()));
-            }
+        if checks.ban_count > 0 {
+            return Err((StatusCode::FORBIDDEN, "User is banned".to_string()));
+        }
 
-            if crate::routes::moderation::is_federated_banned(&state.db, &public_key).await? {
-                return Err((StatusCode::FORBIDDEN, "Access denied".to_string()));
-            }
+        if crate::routes::moderation::is_federated_banned(&state.db, &public_key).await? {
+            return Err((StatusCode::FORBIDDEN, "Access denied".to_string()));
+        }
 
-            // After the ban checks: admitting first would hand a banned key the
-            // everyone floor in the same breath as refusing it.
-            // The same gate `/auth/verify` applies to a first-contact identity.
-            // The farm token carries no invite, so a closed hub is entered by
-            // redeeming one at `POST /join/{code}`, which admits after
-            // validating it — that one route is let through here.
-            if !checks.is_member {
-                let redeeming = parts.method == axum::http::Method::POST
-                    && parts.uri.path().starts_with("/join/");
-                if !redeeming {
-                    crate::routes::invites::refuse_if_invite_only(&state.db).await?;
-                    crate::auth::handlers::admit_member(state, &public_key).await?;
-                }
-            }
-
-            if checks.approval_status == "pending" {
-                let path = parts.uri.path();
-                if !PENDING_ALLOWED_PATHS.contains(&path) {
-                    return Err((
-                        StatusCode::FORBIDDEN,
-                        "Account is pending admin approval".to_string(),
-                    ));
-                }
+        // After the ban checks: admitting first would hand a banned key the
+        // everyone floor in the same breath as refusing it.
+        // The same gate `/auth/verify` applies to a first-contact identity.
+        // The farm token carries no invite, so a closed hub is entered by
+        // redeeming one at `POST /join/{code}`, which admits after
+        // validating it — that one route is let through here.
+        if !checks.is_member {
+            let redeeming =
+                parts.method == axum::http::Method::POST && parts.uri.path().starts_with("/join/");
+            if !redeeming {
+                crate::routes::invites::refuse_if_invite_only(&state.db).await?;
+                crate::auth::handlers::admit_member(state, &public_key).await?;
             }
         }
 
-        // Lobby confinement (lobby-survey.md Feature 1): a lobby-scoped
-        // session may only reach the small allowlist above — every other
-        // route 403s, regardless of any roles the underlying user holds.
-        // Checked last so it composes with (rather than replaces) the
-        // pending-approval, ban, and revocation gates above.
-        if scope == "lobby" {
+        if checks.approval_status == "pending" {
             let path = parts.uri.path();
-            if !LOBBY_ALLOWED_PATHS.contains(&path) {
-                return Err((StatusCode::FORBIDDEN, "lobby_scope_confined".to_string()));
+            if !PENDING_ALLOWED_PATHS.contains(&path) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Account is pending admin approval".to_string(),
+                ));
             }
         }
-
-        // Mini-app confinement (mini-apps.md "Scoped session token"): a
-        // `app_join`-minted session is bound to one channel over `/ws`
-        // and must not reach admin, federation, or any other REST route —
-        // see `MINI_APP_ALLOWED_PATHS`'s doc comment for why that's empty.
-        if scope == "mini_app" {
-            let path = parts.uri.path();
-            if !MINI_APP_ALLOWED_PATHS.contains(&path) {
-                return Err((StatusCode::FORBIDDEN, "mini_app_scope_confined".to_string()));
-            }
-        }
-
-        // Peer-hub confinement: see `peer_path_allowed`.
-        if scope == "peer" && !peer_path_allowed(&parts.method, parts.uri.path()) {
-            return Err((StatusCode::FORBIDDEN, "peer_scope_confined".to_string()));
-        }
-
-        // Alliance-voice confinement (alliances.md). A visitor is not a member
-        // of this hub, so "everything a member may do, minus a denylist" would
-        // be the wrong shape entirely — this is the small set of things a
-        // voice-only guest legitimately needs.
-        if scope == "alliance_voice" {
-            let path = parts.uri.path();
-            if !ALLIANCE_VOICE_ALLOWED_PATHS.contains(&path) && !alliance_voice_prefix_allowed(path)
-            {
-                return Err((StatusCode::FORBIDDEN, "alliance_voice_scope".to_string()));
-            }
-        }
-
-        // Single indexed (primary-key) lookup for the master binding used by
-        // cert-chained DM attribution. Cheap enough to do unconditionally
-        // rather than threading an extra flag through every token path
-        // above (farm token, session).
-        let identity_id: Option<String> =
-            sqlx::query_scalar("SELECT identity_id FROM users WHERE public_key = $1")
-                .bind(&public_key)
-                .fetch_optional(&state.db)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
-                .flatten();
-
-        Ok(AuthUser {
-            public_key,
-            identity_id,
-            scope,
-            session: crate::state::session_tag(token),
-        })
     }
+
+    // Lobby confinement (lobby-survey.md Feature 1): a lobby-scoped
+    // session may only reach the small allowlist above — every other
+    // route 403s, regardless of any roles the underlying user holds.
+    // Checked last so it composes with (rather than replaces) the
+    // pending-approval, ban, and revocation gates above.
+    if scope == "lobby" {
+        let path = parts.uri.path();
+        if !LOBBY_ALLOWED_PATHS.contains(&path) {
+            return Err((StatusCode::FORBIDDEN, "lobby_scope_confined".to_string()));
+        }
+    }
+
+    // Mini-app confinement (mini-apps.md "Scoped session token"): a
+    // `app_join`-minted session is bound to one channel over `/ws`
+    // and must not reach admin, federation, or any other REST route —
+    // see `MINI_APP_ALLOWED_PATHS`'s doc comment for why that's empty.
+    if scope == "mini_app" {
+        let path = parts.uri.path();
+        if !MINI_APP_ALLOWED_PATHS.contains(&path) {
+            return Err((StatusCode::FORBIDDEN, "mini_app_scope_confined".to_string()));
+        }
+    }
+
+    // Alliance-voice confinement (alliances.md). A visitor is not a member
+    // of this hub, so "everything a member may do, minus a denylist" would
+    // be the wrong shape entirely — this is the small set of things a
+    // voice-only guest legitimately needs.
+    if scope == "alliance_voice" {
+        let path = parts.uri.path();
+        if !ALLIANCE_VOICE_ALLOWED_PATHS.contains(&path) && !alliance_voice_prefix_allowed(path) {
+            return Err((StatusCode::FORBIDDEN, "alliance_voice_scope".to_string()));
+        }
+    }
+
+    // Single indexed (primary-key) lookup for the master binding used by
+    // cert-chained DM attribution. Cheap enough to do unconditionally
+    // rather than threading an extra flag through every token path
+    // above (farm token, session).
+    let identity_id: Option<String> =
+        sqlx::query_scalar("SELECT identity_id FROM users WHERE public_key = $1")
+            .bind(&public_key)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
+            .flatten();
+
+    Ok(AuthUser {
+        public_key,
+        identity_id,
+        scope,
+        session: crate::state::session_tag(token),
+    })
 }
 
 #[derive(sqlx::FromRow)]

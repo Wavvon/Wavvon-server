@@ -140,9 +140,12 @@ async fn an_allied_peer_reaches_only_what_the_alliance_shares() {
         .await
         .assert_status_ok();
 
+    let member = Identity::generate().public_key_hex();
     let read = h
-        .get(&format!("/alliances/{aid}/channels/{shared}/messages"))
+        .get(&format!("/channels/{shared}/messages"))
         .authorization_bearer(&token)
+        .add_header("x-wavvon-alliance", aid.clone())
+        .add_header("x-wavvon-alliance-member", member.clone())
         .await;
     read.assert_status_ok();
     assert_eq!(
@@ -150,22 +153,51 @@ async fn an_allied_peer_reaches_only_what_the_alliance_shares() {
         1
     );
 
-    h.post(&format!("/alliances/{aid}/channels/{shared}/messages"))
+    h.post(&format!("/channels/{shared}/messages"))
         .authorization_bearer(&token)
+        .add_header("x-wavvon-alliance", aid.clone())
+        .add_header("x-wavvon-alliance-member", member.clone())
         .json(&json!({ "content": "from the ally" }))
         .await
         .assert_status(axum::http::StatusCode::CREATED);
 
+    // One hub's writes are limited together, whoever it says wrote them.
+    let limit = wavvon_hub::auth::channel_caller::ALLIED_WRITES_PER_MINUTE;
+    let count = |n: u32| {
+        h.state()
+            .rate_limiters
+            .allied_write
+            .lock()
+            .unwrap()
+            .insert(hub.public_key_hex(), (n, std::time::Instant::now()));
+    };
+    count(limit);
+    h.post(&format!("/channels/{shared}/messages"))
+        .authorization_bearer(&token)
+        .add_header("x-wavvon-alliance", aid.clone())
+        .add_header(
+            "x-wavvon-alliance-member",
+            Identity::generate().public_key_hex(),
+        )
+        .json(&json!({ "content": "one too many" }))
+        .await
+        .assert_status(axum::http::StatusCode::TOO_MANY_REQUESTS);
+    count(0);
+
     // A channel the alliance does not share is not reachable by any route.
     let r = h
-        .post(&format!("/alliances/{aid}/channels/{private}/messages"))
+        .post(&format!("/channels/{private}/messages"))
         .authorization_bearer(&token)
+        .add_header("x-wavvon-alliance", aid.clone())
+        .add_header("x-wavvon-alliance-member", member.clone())
         .json(&json!({ "content": "nope" }))
         .await;
     assert!(r.status_code().is_client_error(), "got {}", r.status_code());
     let r = h
-        .get(&format!("/alliances/{aid}/channels/{private}/messages"))
+        .get(&format!("/channels/{private}/messages"))
         .authorization_bearer(&token)
+        .add_header("x-wavvon-alliance", aid.clone())
+        .add_header("x-wavvon-alliance-member", member.clone())
         .await;
     assert!(r.status_code().is_client_error(), "got {}", r.status_code());
     let r = h
@@ -214,13 +246,16 @@ async fn a_shared_channel_locked_for_the_alliance_base_role_stops_reading_throug
     .await
     .unwrap();
 
+    let member = Identity::generate().public_key_hex();
     let reads = [
-        format!("/alliances/{aid}/channels/{text}/messages"),
-        format!("/alliances/{aid}/channels/{forum}/posts"),
+        format!("/channels/{text}/messages"),
+        format!("/channels/{forum}/posts"),
     ];
     for path in &reads {
         h.get(path)
             .authorization_bearer(&token)
+            .add_header("x-wavvon-alliance", aid.clone())
+            .add_header("x-wavvon-alliance-member", member.clone())
             .await
             .assert_status_ok();
     }
@@ -235,6 +270,8 @@ async fn a_shared_channel_locked_for_the_alliance_base_role_stops_reading_throug
     for path in &reads {
         h.get(path)
             .authorization_bearer(&token)
+            .add_header("x-wavvon-alliance", aid.clone())
+            .add_header("x-wavvon-alliance-member", member.clone())
             .await
             .assert_status_ok();
     }
@@ -247,7 +284,12 @@ async fn a_shared_channel_locked_for_the_alliance_base_role_stops_reading_throug
             .assert_status_success();
     }
     for path in &reads {
-        let r = h.get(path).authorization_bearer(&token).await;
+        let r = h
+            .get(path)
+            .authorization_bearer(&token)
+            .add_header("x-wavvon-alliance", aid.clone())
+            .add_header("x-wavvon-alliance-member", member.clone())
+            .await;
         assert!(
             r.status_code().is_client_error(),
             "{path} -> {}",

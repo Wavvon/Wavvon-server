@@ -2,6 +2,7 @@ mod conn_state;
 mod connection;
 mod handlers;
 mod voice;
+pub(crate) use voice::hide_from_room;
 
 use std::sync::Arc;
 
@@ -19,7 +20,6 @@ pub use connection::leave_voice;
 pub use connection::leave_voice_for_test;
 pub use voice::apply_pending_voice_move_assignment;
 pub use voice::get_voice_participants;
-pub use voice::get_voice_roster;
 pub use voice::push_event_move;
 pub use voice::voice_identity;
 
@@ -114,7 +114,9 @@ pub async fn ws_handler(
     // expired visit then reads as "not a visitor and not a member", which the
     // dispatch confinement turns into a socket that can do nothing.
     let alliance_voice_channel = if auth.scope == "alliance_voice" {
-        crate::routes::alliances::admitted_channel(&state, &public_key).await
+        crate::routes::alliances::resolve_visitor_token(&state.db, &token)
+            .await
+            .map(|(_, channel)| channel)
     } else {
         None
     };

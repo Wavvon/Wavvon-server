@@ -51,7 +51,9 @@ async fn join_voice(base: &str, token: &str, channel_id: &str) -> (Tx, Rx) {
     let (ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
     let (mut tx, mut rx) = ws.split();
     tx.send(TsMessage::Text(
-        json!({ "type": "voice_join", "channel_id": channel_id, "udp_port": 0 }).to_string(),
+        json!({ "type": "voice_join", "channel_id": channel_id, "udp_port": 0 })
+            .to_string()
+            .into(),
     ))
     .await
     .unwrap();
@@ -105,7 +107,7 @@ async fn self_mute_reaches_the_room_and_the_roster() {
 
     member_tx
         .send(TsMessage::Text(
-            json!({ "type": "voice_self_state", "channel_id": channel_id, "muted": true, "deafened": false }).to_string(),
+            json!({ "type": "voice_self_state", "channel_id": channel_id, "muted": true, "deafened": false }).to_string().into(),
         ))
         .await
         .unwrap();
