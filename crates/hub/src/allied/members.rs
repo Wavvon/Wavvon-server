@@ -560,9 +560,15 @@ async fn ask_profile(
 /// What an allied hub says about its members.
 pub(super) async fn receive(state: &Arc<AppState>, peer: &str, frame: GuestFrame) {
     match frame {
-        GuestFrame::People { reset, people } => {
+        GuestFrame::People {
+            reset,
+            people,
+            last,
+        } => {
             if let Err((_, e)) = take_people(state, peer, reset, people).await {
                 tracing::warn!("could not keep an ally's people: {e}");
+            } else if last {
+                follow_visits(state, peer).await;
             }
         }
         GuestFrame::PersonGone { public_key } => {
@@ -570,6 +576,7 @@ pub(super) async fn receive(state: &Arc<AppState>, peer: &str, frame: GuestFrame
                 people.remove(&public_key);
             }
             forget(state, peer, Some(&public_key)).await;
+            follow_visits(state, peer).await;
         }
         // Kept by the link itself.
         GuestFrame::Watching { .. } => return,
@@ -803,6 +810,64 @@ pub(crate) async fn invisible(state: &AppState) -> HashSet<String> {
         .collect()
 }
 
+/// Who is in a voice room here stays in it as what their hub says of them now,
+/// not as what it said when they came in.
+async fn follow_visits(state: &AppState, peer: &str) {
+    let visits: Vec<(String, String, String)> = match sqlx::query_as(
+        "SELECT DISTINCT subject_pubkey, alliance_id, alliance_role_ids
+         FROM alliance_voice_visitors WHERE origin_hub_pubkey = $1",
+    )
+    .bind(peer)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return tracing::warn!("could not read the voice visits of an ally: {e}"),
+    };
+    let mut changed = false;
+    for (person, alliance_id, was) in visits {
+        let now = {
+            let guests = state.allied.guests.read().await;
+            let people = guests.get(peer);
+            // Past the cap nobody is told apart from someone who left.
+            if people.is_some_and(|l| l.len() >= MAX_PEOPLE && !l.contains_key(&person)) {
+                continue;
+            }
+            people
+                .and_then(|l| l.get(&person))
+                .and_then(|p| p.alliances.get(&alliance_id))
+                .map(|roles| roles.join(","))
+        };
+        if now.as_deref() == Some(was.as_str()) {
+            continue;
+        }
+        let done = sqlx::query(match now {
+            Some(_) => {
+                "UPDATE alliance_voice_visitors SET alliance_role_ids = $4
+                 WHERE origin_hub_pubkey = $1 AND subject_pubkey = $2 AND alliance_id = $3"
+            }
+            None => {
+                "DELETE FROM alliance_voice_visitors
+                 WHERE origin_hub_pubkey = $1 AND subject_pubkey = $2 AND alliance_id = $3
+                   AND $4::TEXT IS NULL"
+            }
+        })
+        .bind(peer)
+        .bind(&person)
+        .bind(&alliance_id)
+        .bind(now)
+        .execute(&state.db)
+        .await;
+        match done {
+            Ok(_) => changed = true,
+            Err(e) => tracing::warn!("could not follow a voice visit: {e}"),
+        }
+    }
+    if changed {
+        state.allied.touch();
+    }
+}
+
 /// The link to `peer` ended: its members can still read once it is back, so
 /// they stay listed, as offline.
 pub(super) async fn guest_gone(state: &Arc<AppState>, peer: &str) {
@@ -829,6 +894,9 @@ pub(super) async fn guest_gone(state: &Arc<AppState>, peer: &str) {
         } else {
             guests.remove(peer);
         }
+    }
+    if !allied {
+        follow_visits(state, peer).await;
     }
     announce(state);
 }

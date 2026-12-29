@@ -32,6 +32,6 @@ pub use roles::{
     VOUCH_NAME_HEADER, VOUCH_ROLES_HEADER,
 };
 pub use voice::{
-    mint_voice_grant, record_visit, resolve_visitor_token, verify_grant, visitor_context,
-    AllianceVoiceGrant, VisitorContext, GRANT_TTL_SECS, VISIT_TTL_SECS,
+    keep_visit, mint_voice_grant, record_visit, resolve_visitor_token, verify_grant,
+    visitor_context, AllianceVoiceGrant, VisitorContext, GRANT_TTL_SECS, VISIT_TTL_SECS,
 };

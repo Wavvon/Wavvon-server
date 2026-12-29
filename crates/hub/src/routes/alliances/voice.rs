@@ -34,9 +34,8 @@ use crate::state::AppState;
 /// short enough that a leaked grant is worthless before anyone can use it.
 pub const GRANT_TTL_SECS: i64 = 300;
 
-/// How long an admitted visitor's row lives. Bounded independently of the
-/// grant, because the grant is spent at admission and this is what limits how
-/// long the visit itself can last.
+/// How long an admitted visitor's row outlives its connection, which renews it
+/// (`keep_visit`): what is left of a visit nobody closed ends by itself.
 pub const VISIT_TTL_SECS: i64 = 60 * 60 * 4;
 
 /// The signed assertion, minted by the origin hub and presented to the owner.
@@ -416,6 +415,24 @@ pub async fn record_visit(
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB: {e}")))?;
     Ok(token)
+}
+
+/// A visit lasts as long as its connection: what it may do follows the
+/// visitor's own hub all along, so there is no old answer to run out.
+pub async fn keep_visit(db: &sqlx::PgPool, subject_pubkey: &str, channel_id: &str) {
+    let until = crate::auth::handlers::unix_timestamp() + VISIT_TTL_SECS;
+    let kept = sqlx::query(
+        "UPDATE alliance_voice_visitors SET expires_at = $3
+         WHERE subject_pubkey = $1 AND channel_id = $2 AND expires_at < $3 - 600",
+    )
+    .bind(subject_pubkey)
+    .bind(channel_id)
+    .bind(until)
+    .execute(db)
+    .await;
+    if let Err(e) = kept {
+        tracing::warn!("could not extend a voice visit: {e}");
+    }
 }
 
 /// Resolve a bearer token to a live visit. `None` for anything that is not a

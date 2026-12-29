@@ -397,8 +397,15 @@ pub(super) async fn handle_socket(
 
             // ── Channels of allied hubs came, went or changed grants ──────
             Ok(()) = allied_changed.changed(), if !is_mini_app => {
-                if cs.alliance_voice_channel.is_some() {
+                if let Some(room) = cs.alliance_voice_channel.clone() {
                     if !tell(&mut ws_tx, recheck_access(&mut cs, &state).await).await {
+                        break;
+                    }
+                    // Their hub no longer presents them: watching ends too.
+                    if crate::routes::alliances::visitor_context(&state.db, &cs.public_key, &room)
+                        .await
+                        .is_none()
+                    {
                         break;
                     }
                     continue;
@@ -471,6 +478,9 @@ pub(super) async fn handle_socket(
                 }
                 if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
                     break;
+                }
+                if let Some(room) = &cs.alliance_voice_channel {
+                    crate::routes::alliances::keep_visit(&state.db, &cs.public_key, room).await;
                 }
             }
 

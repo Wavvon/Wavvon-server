@@ -1017,6 +1017,16 @@ async fn a_channel_taken_back_says_its_list_changed() {
     .await;
     let list = names(&a, &a.owner, &ch).await;
     assert!(list.iter().all(|m| m.0 != "Bea"), "{list:?}");
+
+    // Shared again while it is open: the list is told too.
+    let path = format!("/alliances/{alliance}/channels");
+    let body = json!({ "channel_id": ch });
+    let (s, _) = call(&a.url, &a.owner, "POST", &path, body).await;
+    assert_eq!(s, 200);
+    wait_for(&mut on_a, "channel_members_changed", |e| {
+        e["channel_id"] == *ch
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1778,4 +1788,88 @@ async fn a_lost_session_with_an_ally_is_replaced_once_and_nobody_notices() {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
     assert_eq!(sessions().await, 1, "twelve at once log in once");
+}
+
+#[tokio::test]
+async fn a_visitor_in_voice_is_what_their_hub_says_now() {
+    let (a, b) = tokio::join!(hub("alfa"), hub("bravo"));
+    let (alliance, room) = ally(&a, &[&b], "voice").await;
+    let base = format!("alleati-{alliance}");
+    let bea = Identity::generate();
+    let bea_key = bea.public_key_hex();
+    let bea_home = join_as(&b.url, &bea, "Bea").await;
+    let (_, role) = call(
+        &a.url,
+        &a.owner,
+        "POST",
+        &format!("/alliances/{alliance}/roles"),
+        json!({ "name": "Ufficiali" }),
+    )
+    .await;
+    let role = role["id"].as_str().unwrap().to_string();
+    let holder = format!("/alliances/{alliance}/roles/{role}/holders/{bea_key}");
+    eventually("the role reaches the other hub", || async {
+        call(&b.url, &b.owner, "PUT", &holder, Value::Null)
+            .await
+            .0
+            .is_success()
+    })
+    .await;
+    // Only officers may talk; everyone still reads.
+    grant(&a, &room, &role, &["messages.read", "voice.join"]).await;
+    grant(&a, &room, &base, &["messages.read"]).await;
+
+    let path = format!("/alliances/{alliance}/voice-grant");
+    let body = json!({ "channel_id": room });
+    eventually("the role opens the room", || async {
+        call(&b.url, &bea_home, "POST", &path, body.clone()).await.0 == 200
+    })
+    .await;
+    let mut ws = visit(&b, &a, &alliance, &room, &bea).await;
+    let enter = json!({ "type": "voice_join", "channel_id": room });
+    say(&mut ws, enter.clone()).await;
+    wait_for(&mut ws, "voice_joined", |_| true).await;
+
+    // An old visit is renewed by being there.
+    sqlx::query("UPDATE alliance_voice_visitors SET expires_at = expires_at - 7200")
+        .execute(&a.state.db)
+        .await
+        .unwrap();
+    wavvon_hub::routes::alliances::keep_visit(&a.state.db, &bea_key, &room).await;
+    let left: i64 = sqlx::query_scalar("SELECT expires_at FROM alliance_voice_visitors")
+        .fetch_one(&a.state.db)
+        .await
+        .unwrap();
+    assert!(left > wavvon_hub::auth::handlers::unix_timestamp() + 7300);
+
+    // The role goes: out of the room, still a reader.
+    let (s, e) = call(&b.url, &b.owner, "DELETE", &holder, Value::Null).await;
+    assert!(s.is_success(), "{e}");
+    wait_for(&mut ws, "voice_kicked", |_| true).await;
+    let inside = || async {
+        let (_, rooms) = get(&a.url, &a.owner, "/voice/participants").await;
+        rooms.to_string().contains(&bea_key)
+    };
+    assert!(!inside().await);
+
+    // Back with the role, and expelled by their own hub.
+    call(&b.url, &b.owner, "PUT", &holder, Value::Null).await;
+    for _ in 0..40 {
+        say(&mut ws, enter.clone()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if inside().await {
+            break;
+        }
+    }
+    assert!(inside().await);
+    let kick = json!({ "target_public_key": bea_key });
+    let (s, e) = call(&b.url, &b.owner, "POST", "/moderation/kick", kick).await;
+    assert!(s.is_success(), "{e}");
+    wait_for(&mut ws, "voice_kicked", |_| true).await;
+    assert!(!inside().await);
+    let visits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alliance_voice_visitors")
+        .fetch_one(&a.state.db)
+        .await
+        .unwrap();
+    assert_eq!(visits, 0);
 }

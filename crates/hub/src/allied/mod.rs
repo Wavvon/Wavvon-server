@@ -122,10 +122,12 @@ pub enum OwnerFrame {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GuestFrame {
-    /// Members who can read something shared here. `reset` starts a new list.
+    /// Members who can read something shared here. `reset` starts a new list;
+    /// a long one comes in several frames, and only `last` completes it.
     People {
         reset: bool,
         people: Vec<LinkedPerson>,
+        last: bool,
     },
     /// Someone no longer on the list.
     PersonGone { public_key: String },

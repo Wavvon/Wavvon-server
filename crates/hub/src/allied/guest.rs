@@ -300,17 +300,18 @@ async fn run(state: &Arc<AppState>, key: &str, url: &str) -> anyhow::Result<()> 
                 let mut batch = Vec::new();
                 let mut size = 0;
                 let mut reset = first;
+                let mut unfinished = first;
                 for p in now.values().filter(|p| sent.get(&p.public_key) != Some(*p)) {
                     size += 256 + p.avatar.as_ref().map_or(0, String::len)
                         + p.crest.as_ref().map_or(0, |_| 512);
                     batch.push(p.clone());
                     if size > PEOPLE_FRAME {
-                        send(&mut tx, &GuestFrame::People { reset, people: std::mem::take(&mut batch) }).await?;
-                        (size, reset) = (0, false);
+                        send(&mut tx, &GuestFrame::People { reset, people: std::mem::take(&mut batch), last: false }).await?;
+                        (size, reset, unfinished) = (0, false, true);
                     }
                 }
-                if reset || !batch.is_empty() {
-                    send(&mut tx, &GuestFrame::People { reset, people: batch }).await?;
+                if unfinished || !batch.is_empty() {
+                    send(&mut tx, &GuestFrame::People { reset, people: batch, last: true }).await?;
                 }
                 for public_key in sent.keys().filter(|k| !now.contains_key(*k)) {
                     send(&mut tx, &GuestFrame::PersonGone { public_key: public_key.clone() }).await?;

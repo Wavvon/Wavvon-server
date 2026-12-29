@@ -158,6 +158,11 @@ pub async fn share_channel(
         .execute(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        // Whoever has it open gets the allies in the list.
+        let shared = effective_shared_channels(&state.db, &alliance_id)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        crate::allied::members::members_changed(&state, shared.into_iter().map(|c| c.id));
     }
 
     Ok(StatusCode::OK)
