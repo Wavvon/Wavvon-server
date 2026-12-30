@@ -127,19 +127,21 @@ async fn delete_factor(state: &AppState, identity_id: &str, factor_id: &str) -> 
 }
 
 /// Drops the confirmed factors no policy has named for a day.
-async fn drop_unused(state: &AppState, identity_id: &str) -> Result<(), ApiErr> {
-    let old: Vec<String> = sqlx::query_scalar(
-        "SELECT factor_id FROM recovery_totp
-          WHERE identity_id = $1 AND state = 'active' AND created_at < $2",
+pub async fn drop_unused(state: &AppState, now: i64) -> Result<(), ApiErr> {
+    let old: Vec<(String, String)> = sqlx::query_as(
+        "SELECT identity_id, factor_id FROM recovery_totp t
+          WHERE state = 'active' AND created_at < $1
+            AND NOT EXISTS (SELECT 1 FROM recovery_policies p
+                             WHERE p.identity_id = t.identity_id
+                               AND strpos(p.policy_json, t.factor_id) > 0)",
     )
-    .bind(identity_id)
-    .bind(unix_timestamp() - UNUSED_TTL_SECS)
+    .bind(now - UNUSED_TTL_SECS)
     .fetch_all(&state.db)
     .await
     .map_err(db_err)?;
-    for factor in old {
-        if !in_use(state, identity_id, &factor).await? {
-            delete_factor(state, identity_id, &factor).await?;
+    for (identity_id, factor) in old {
+        if !in_use(state, &identity_id, &factor).await? {
+            delete_factor(state, &identity_id, &factor).await?;
         }
     }
     Ok(())
@@ -180,7 +182,6 @@ pub async fn post_enrol(
         .execute(&state.db)
         .await
         .map_err(db_err)?;
-    drop_unused(&state, &identity_id).await?;
     let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recovery_totp WHERE identity_id = $1")
         .bind(&identity_id)
         .fetch_one(&state.db)

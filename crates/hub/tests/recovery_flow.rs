@@ -1865,13 +1865,16 @@ mod factors {
             .execute(&t.server.state().db)
             .await
             .unwrap();
-        t.enrol_totp().await;
+        let (fresh, _) = t.enrol_totp().await;
+        wavvon_hub::recovery_worker::tick(&t.server.state_arc(), unix_timestamp()).await;
         let held: Vec<String> = sqlx::query_scalar("SELECT factor_id FROM recovery_totp")
             .fetch_all(&t.server.state().db)
             .await
             .unwrap();
-        assert!(held.contains(&id) && !held.contains(&lost), "{held:?}");
-        assert_eq!(held.len(), 2);
+        assert!(
+            held.contains(&id) && held.contains(&fresh) && !held.contains(&lost),
+            "{held:?}"
+        );
     }
 
     #[tokio::test]

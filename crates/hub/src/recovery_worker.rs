@@ -90,6 +90,10 @@ async fn clock(state: &Arc<AppState>, now: i64) {
         tracing::warn!("recovery_worker: {e}");
     }
 
+    if let Err((_, e)) = crate::routes::recovery_totp::drop_unused(state, now).await {
+        tracing::warn!("recovery_worker: {e}");
+    }
+
     let due: Vec<String> = sqlx::query_scalar(
         "SELECT r.request_hash FROM recovery_requests r
           WHERE r.state = 'open' AND r.running_hub = $1 AND r.clock_started_at IS NOT NULL
