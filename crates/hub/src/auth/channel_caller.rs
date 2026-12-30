@@ -213,14 +213,17 @@ fn limit_writes(state: &AppState, hub: &str) -> Result<(), ApiErr> {
 /// Gives a visitor the `users` row that messages, reactions and votes refer to.
 /// Not a member: `is_member` stays false, so no roster, role or permission here
 /// comes with it, and `left` is the status of someone the hub knows but does not
-/// hold as a member. A row that is already there is left alone.
+/// hold as a member. The name comes with each call: the list of people their hub
+/// sends may be a moment behind it. A member of this hub is left alone.
 pub async fn seat_visitor(db: &PgPool, member: &str, name: Option<&str>) -> Result<(), ApiErr> {
     let now = crate::auth::handlers::unix_timestamp();
     sqlx::query(
         "INSERT INTO users (public_key, display_name, first_seen_at, last_seen_at,
                             approval_status, is_member)
          VALUES ($1, $2, $3, $3, 'left', FALSE)
-         ON CONFLICT (public_key) DO NOTHING",
+         ON CONFLICT (public_key) DO UPDATE SET display_name = excluded.display_name
+          WHERE NOT users.is_member AND excluded.display_name IS NOT NULL
+            AND users.display_name IS DISTINCT FROM excluded.display_name",
     )
     .bind(member)
     .bind(name)
