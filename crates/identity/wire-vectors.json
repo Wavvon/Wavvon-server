@@ -550,6 +550,234 @@
       "signature": "b8e2c65418bdb687abd119d92750c7c7c7c9f50f91e4cf3a1d1ac14fbaa7ce9ccb3415ad95b679ab72db06a3c28e80e48a55a7a2d52dbd22177321d8b80dd501",
       "signing_bytes": "776176766f6e2f7265636f766572792d706f6c6963792f763100400000006430346162323332373432626234616233613133363862643436313565346536643032323461623731613031366261663835323061333332633937373837333700000000000000000100000000000000020000008051010000000000020000001500000068747470733a2f2f6875622d622e6578616d706c6540000000333462346439303433313536636236646366306265623061323934396237353539633934306432626362366462653863353361396233303237386533613734361500000068747470733a2f2f6875622d612e6578616d706c6540000000633638323236333763376433313065633537363237626530306261323539643235333734396634616166363434343730636666626535336133356637333234320300000009000000662d706173736b657907000000706173736b657900010000000f010000633638323236333763376433313065633537363237626530306261323539643235333734396634616166363434343730636666626535336133356637333234327c6875622d612e6578616d706c657c6330666665657c2d377c333035393330313330363037326138363438636533643032303130363038326138363438636533643033303130373033343230303034373433316231386630353561633837336231656237643734643837313661643165336466303639303862303063633266393031313533663865623634323831383438363763306664616233333963366334393061333961653730346432396235623463326631323434333530613239303539363232636634396234323131353508000000662d7068726173650600000070687261736500020000004000000066323062656134343263656131323733326633666566633665663739303635666666636665336232343534396630326161333334336661343535363765626161400000006662333131363061396630306639643839326263343964353436346433623764623561343563366164663736343638326461393161363162383733636539313206000000662d746f747004000000746f7470000000000084f4536500000000"
     },
+    "recovery_policy_rules": {
+      "description": "The rules of a RecoveryPolicy with the home hubs hub-a.example and hub-b.example and a wait of 86400: valid is what a hub accepts and a client signs; hub_alone is the url of the first home hub that could reach the threshold by itself (every TOTP plus its own admin), which a client warns about; locks is whether a recovery that proves every guardian can no longer be cancelled (two or more guardians and no home hub that could prove them all).",
+      "cases": [
+        {
+          "name": "no guardian",
+          "threshold": 1,
+          "factors": [],
+          "valid": false
+        },
+        {
+          "name": "one phrase",
+          "threshold": 1,
+          "factors": [
+            {
+              "factor_id": "g-phrase",
+              "kind": "phrase",
+              "public_data": [
+                "@phrase_ed_pub",
+                "@phrase_dh_pub"
+              ]
+            }
+          ],
+          "valid": true,
+          "hub_alone": null,
+          "locks": false
+        },
+        {
+          "name": "threshold zero",
+          "threshold": 0,
+          "factors": [
+            {
+              "factor_id": "g-phrase",
+              "kind": "phrase",
+              "public_data": [
+                "@phrase_ed_pub",
+                "@phrase_dh_pub"
+              ]
+            }
+          ],
+          "valid": false
+        },
+        {
+          "name": "threshold over the guardians",
+          "threshold": 2,
+          "factors": [
+            {
+              "factor_id": "g-phrase",
+              "kind": "phrase",
+              "public_data": [
+                "@phrase_ed_pub",
+                "@phrase_dh_pub"
+              ]
+            }
+          ],
+          "valid": false
+        },
+        {
+          "name": "one authenticator",
+          "threshold": 1,
+          "factors": [
+            {
+              "factor_id": "g-totp",
+              "kind": "totp",
+              "public_data": []
+            }
+          ],
+          "valid": true,
+          "hub_alone": "https://hub-a.example",
+          "locks": false
+        },
+        {
+          "name": "one hub's admins",
+          "threshold": 1,
+          "factors": [
+            {
+              "factor_id": "g-admin-b",
+              "kind": "admin",
+              "admin_hub": "@hub_b_pub",
+              "public_data": []
+            }
+          ],
+          "valid": true,
+          "hub_alone": "https://hub-b.example",
+          "locks": false
+        },
+        {
+          "name": "admins and authenticator, both needed",
+          "threshold": 2,
+          "factors": [
+            {
+              "factor_id": "g-admin-a",
+              "kind": "admin",
+              "admin_hub": "@hub_a_pub",
+              "public_data": []
+            },
+            {
+              "factor_id": "g-totp",
+              "kind": "totp",
+              "public_data": []
+            }
+          ],
+          "valid": true,
+          "hub_alone": "https://hub-a.example",
+          "locks": false
+        },
+        {
+          "name": "phrase and authenticator, both needed",
+          "threshold": 2,
+          "factors": [
+            {
+              "factor_id": "g-phrase",
+              "kind": "phrase",
+              "public_data": [
+                "@phrase_ed_pub",
+                "@phrase_dh_pub"
+              ]
+            },
+            {
+              "factor_id": "g-totp",
+              "kind": "totp",
+              "public_data": []
+            }
+          ],
+          "valid": true,
+          "hub_alone": null,
+          "locks": true
+        },
+        {
+          "name": "phrase and authenticator, one needed",
+          "threshold": 1,
+          "factors": [
+            {
+              "factor_id": "g-phrase",
+              "kind": "phrase",
+              "public_data": [
+                "@phrase_ed_pub",
+                "@phrase_dh_pub"
+              ]
+            },
+            {
+              "factor_id": "g-totp",
+              "kind": "totp",
+              "public_data": []
+            }
+          ],
+          "valid": true,
+          "hub_alone": "https://hub-a.example",
+          "locks": true
+        },
+        {
+          "name": "the admins of two hubs, both needed",
+          "threshold": 2,
+          "factors": [
+            {
+              "factor_id": "g-admin-a",
+              "kind": "admin",
+              "admin_hub": "@hub_a_pub",
+              "public_data": []
+            },
+            {
+              "factor_id": "g-admin-b",
+              "kind": "admin",
+              "admin_hub": "@hub_b_pub",
+              "public_data": []
+            }
+          ],
+          "valid": true,
+          "hub_alone": null,
+          "locks": true
+        },
+        {
+          "name": "phrase, admins and authenticator, two needed",
+          "threshold": 2,
+          "factors": [
+            {
+              "factor_id": "g-phrase",
+              "kind": "phrase",
+              "public_data": [
+                "@phrase_ed_pub",
+                "@phrase_dh_pub"
+              ]
+            },
+            {
+              "factor_id": "g-admin-a",
+              "kind": "admin",
+              "admin_hub": "@hub_a_pub",
+              "public_data": []
+            },
+            {
+              "factor_id": "g-totp",
+              "kind": "totp",
+              "public_data": []
+            }
+          ],
+          "valid": true,
+          "hub_alone": "https://hub-a.example",
+          "locks": true
+        },
+        {
+          "name": "phrase, admins and authenticator, all needed",
+          "threshold": 3,
+          "factors": [
+            {
+              "factor_id": "g-phrase",
+              "kind": "phrase",
+              "public_data": [
+                "@phrase_ed_pub",
+                "@phrase_dh_pub"
+              ]
+            },
+            {
+              "factor_id": "g-admin-a",
+              "kind": "admin",
+              "admin_hub": "@hub_a_pub",
+              "public_data": []
+            },
+            {
+              "factor_id": "g-totp",
+              "kind": "totp",
+              "public_data": []
+            }
+          ],
+          "valid": true,
+          "hub_alone": null,
+          "locks": true
+        }
+      ]
+    },
     "recovery_request": {
       "description": "RecoveryRequest v2, tag wavvon/recovery-request/v2: identity_id, request_id, running_hub, based_on_seq (u64), policy_hash, home_hubs_hash, new_controller, new_subkey, device_label (length-prefixed), opened_at. Signed by the NEW controller key. request_hash = SHA-256(signing_bytes || signature); a passkey challenge is SHA-256(signing_bytes).",
       "inputs": {

@@ -45,7 +45,8 @@ pub fn category(id: &str) -> &'static str {
         "audit.read" => "moderation",
         "members.read"
         | "roles.manage"
-        | "invites.manage"
+        | "invites.create"
+        | "invites.revoke"
         | "badges.manage"
         | "badges.programs"
         | "hub.admission"

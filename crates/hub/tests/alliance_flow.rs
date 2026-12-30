@@ -2319,7 +2319,8 @@ async fn hub_scoped_permissions_cannot_be_granted_to_an_alliance_role() {
     for refused in [
         "moderation.kick",
         "roles.manage",
-        "invites.manage",
+        "invites.create",
+        "invites.revoke",
         "hub.settings",
         "moderation.ban.permanent",
         "moderation.ban.temporary",

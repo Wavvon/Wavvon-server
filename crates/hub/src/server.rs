@@ -911,6 +911,10 @@ pub fn create_router_full(
             post(routes::recovery_totp::post_enrol),
         )
         .route(
+            "/identity/{pubkey}/recovery/totp/{factor_id}",
+            delete(routes::recovery_totp::delete_totp),
+        )
+        .route(
             "/identity/{pubkey}/recovery/totp/{factor_id}/confirm",
             post(routes::recovery_totp::post_confirm),
         )
@@ -925,6 +929,10 @@ pub fn create_router_full(
         .route(
             "/federation/recovery-totp/{pubkey}",
             post(routes::recovery_totp::post_federated_copy),
+        )
+        .route(
+            "/federation/recovery-totp/{pubkey}/{factor_id}/drop",
+            post(routes::recovery_totp::post_federated_drop),
         )
         .route(
             "/identity/{pubkey}/recovery/passkeys",

@@ -30,7 +30,7 @@ use anyhow::{bail, Result};
 use sqlx::{PgConnection, PgPool};
 
 /// The schema version this binary migrates to: the number of the last step.
-pub const SCHEMA_VERSION: i32 = 70;
+pub const SCHEMA_VERSION: i32 = 71;
 
 pub async fn run(pool: &PgPool) -> Result<()> {
     // Single-row table; the CHECK keeps it that way.
@@ -1618,6 +1618,25 @@ async fn step(version: i32, conn: &mut PgConnection) -> Result<()> {
             .execute(&mut *conn)
             .await?;
         }
+        // `invites.manage` became two permissions; whoever held it, and
+        // whatever a program had asked for, gets both.
+        71 => {
+            for sql in [
+                "INSERT INTO role_permissions (role_id, permission)
+                 SELECT role_id, p FROM role_permissions, unnest(ARRAY['invites.create', 'invites.revoke']) AS p
+                 WHERE permission = 'invites.manage'
+                 ON CONFLICT DO NOTHING",
+                "DELETE FROM role_permissions WHERE permission = 'invites.manage'",
+                "INSERT INTO app_needs (app_pubkey, permission, channel_id, position)
+                 SELECT app_pubkey, p, channel_id, position
+                 FROM app_needs, unnest(ARRAY['invites.create', 'invites.revoke']) AS p
+                 WHERE permission = 'invites.manage'
+                 ON CONFLICT DO NOTHING",
+                "DELETE FROM app_needs WHERE permission = 'invites.manage'",
+            ] {
+                sqlx::query(sql).execute(&mut *conn).await?;
+            }
+        }
         _ => unreachable!("no schema step {version}"),
     }
     Ok(())
@@ -2202,7 +2221,14 @@ async fn baseline(pool: &PgPool) -> Result<()> {
     //
     // Idempotent by construction: after the first run there is nothing left
     // that is not in the catalogue, so it matches no rows.
-    let ids: Vec<String> = ALL_PERMISSIONS.iter().map(|s| (*s).to_string()).collect();
+    // Ids a numbered step turns into others: the steps run after this, so
+    // dropping them here would lose the grant before it is converted.
+    const CONVERTED_LATER: [&str; 1] = ["invites.manage"];
+    let ids: Vec<String> = ALL_PERMISSIONS
+        .iter()
+        .chain(&CONVERTED_LATER)
+        .map(|s| (*s).to_string())
+        .collect();
     let dropped_roles = sqlx::query("DELETE FROM role_permissions WHERE permission <> ALL($1)")
         .bind(&ids)
         .execute(pool)

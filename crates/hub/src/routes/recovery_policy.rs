@@ -126,6 +126,11 @@ pub async fn put_policy(
     Path(identity_id): Path<String>,
     Json(policy): Json<RecoveryPolicy>,
 ) -> Result<StatusCode, ApiErr> {
+    let held = way_back::current(&state.db, &identity_id).await?;
+    // Two paths of a client may send the policy it just signed.
+    if held.as_ref().is_some_and(|h| h.policy == policy) {
+        return Ok(StatusCode::OK);
+    }
     if recovery::has_locked_request(&state.db, &identity_id).await? {
         return Err((
             StatusCode::CONFLICT,
@@ -135,7 +140,6 @@ pub async fn put_policy(
     }
     check_policy(&state, &identity_id, &policy).await?;
     // A policy the head no longer carries is dead, and so is its sequence.
-    let held = way_back::current(&state.db, &identity_id).await?;
     if let Some(seq) = held.as_ref().map(|h| h.policy.sequence) {
         if policy.sequence <= seq {
             return Err((

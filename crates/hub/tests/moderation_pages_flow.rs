@@ -396,10 +396,10 @@ async fn an_invite_is_recorded_with_its_code_and_reaches_only_programs_that_may_
     };
     assert!(
         poll().await.is_empty(),
-        "a code admits whoever holds it: not for a program without invites.manage"
+        "a code admits whoever holds it: not for a program without invites.revoke"
     );
 
-    let inviters = role(&hub, "Inviti", &["invites.manage"], 10).await;
+    let inviters = role(&hub, "Inviti", &["invites.revoke"], 10).await;
     give(&hub, &app.public_key_hex(), &inviters).await;
     let events = poll().await;
     assert_eq!(events.len(), 1, "{events:?}");

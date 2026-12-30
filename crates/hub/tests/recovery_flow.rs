@@ -322,6 +322,12 @@ async fn a_policy_is_stored_served_and_found_by_its_phrase_key() {
         .await
         .json();
     assert_eq!(got, t.policy);
+    // The same policy again changes nothing.
+    t.server
+        .put(&format!("/identity/{}/recovery-policy", t.owner.id))
+        .json(&t.policy)
+        .await
+        .assert_status_ok();
 
     let hits: Value = t
         .server
@@ -690,7 +696,10 @@ async fn a_request_that_proves_every_guardian_is_locked_against_cancel_transfer_
 
     t.prove(&req, 0).await;
     let locked = t.prove(&req, 1).await;
-    assert_eq!(locked["locked"], true);
+    assert_eq!(
+        (&locked["locked"], &locked["cancellable"]),
+        (&json!(true), &json!(false))
+    );
 
     t.server
         .post(&format!("/identity/{}/recovery/cancel", t.owner.id))
@@ -718,6 +727,43 @@ async fn a_request_that_proves_every_guardian_is_locked_against_cancel_transfer_
     let view = t.view("req-1").await;
     let record = t.recovery_record(&claimant, &view);
     t.post_chain(&record).await.assert_status_ok();
+}
+
+#[tokio::test]
+async fn one_guardian_is_enough_and_the_owner_can_cancel_to_the_end() {
+    let t = one_hub(1, 1).await;
+    let cancel_url = format!("/identity/{}/recovery/cancel", t.owner.id);
+
+    // Proven, waited for and vouched: still stopped by the owner, and what it
+    // had gathered no longer moves the chain.
+    let thief = Claimant::new();
+    let (stolen, _) = t.open(&thief, "stolen").await;
+    let proven = t.prove(&stolen, 0).await;
+    assert_eq!(
+        (&proven["locked"], &proven["cancellable"]),
+        (&json!(false), &json!(true))
+    );
+    t.tick_after_wait().await;
+    let vouched = t.view("stolen").await;
+    assert!(!vouched["vouch"].is_null());
+    t.server
+        .post(&cancel_url)
+        .json(&cancel(&t.owner, &stolen.request_hash().unwrap()))
+        .await
+        .assert_status_ok();
+    t.post_chain(&t.recovery_record(&thief, &vouched))
+        .await
+        .assert_status(StatusCode::CONFLICT);
+
+    // Left alone, it completes.
+    let me = Claimant::new();
+    let (req, _) = t.open(&me, "mine").await;
+    t.prove(&req, 0).await;
+    t.tick_after_wait().await;
+    let view = t.view("mine").await;
+    t.post_chain(&t.recovery_record(&me, &view))
+        .await
+        .assert_status_ok();
 }
 
 #[tokio::test]
@@ -1374,18 +1420,23 @@ mod two_hubs {
         let factor_id = enrol["factor_id"].as_str().unwrap().to_string();
         let secret = enrol["secret_base32"].as_str().unwrap().to_string();
         assert_eq!(enrol["home_hubs"].as_array().unwrap().len(), 2);
-        let code = totp_rs::TOTP::new(
-            totp_rs::Algorithm::SHA1,
-            6,
-            1,
-            30,
-            totp_rs::Secret::Encoded(secret).to_bytes().unwrap(),
-            None,
-            "t".to_string(),
-        )
-        .unwrap()
-        .generate_current()
-        .unwrap();
+        let code_now = |secret: &str| {
+            totp_rs::TOTP::new(
+                totp_rs::Algorithm::SHA1,
+                6,
+                1,
+                30,
+                totp_rs::Secret::Encoded(secret.to_string())
+                    .to_bytes()
+                    .unwrap(),
+                None,
+                "t".to_string(),
+            )
+            .unwrap()
+            .generate_current()
+            .unwrap()
+        };
+        let code = code_now(&secret);
         let confirm = client
             .post(format!(
                 "{}/identity/{}/recovery/totp/{factor_id}/confirm",
@@ -1416,6 +1467,57 @@ mod two_hubs {
             .unwrap();
         assert_eq!(view["totp"][0]["factor_id"], factor_id.as_str());
         assert_eq!(view["totp"][0]["every_home_hub_holds_secret"], true);
+
+        // One dropped before a policy names it goes from both hubs; a second
+        // drop changes nothing.
+        let extra: Value = client
+            .post(format!("{}/identity/{}/recovery/totp", a.url, owner.id))
+            .bearer_auth(&token_a)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let extra_id = extra["factor_id"].as_str().unwrap();
+        let extra_url = format!("{}/identity/{}/recovery/totp/{extra_id}", a.url, owner.id);
+        let confirmed: Value = client
+            .post(format!("{extra_url}/confirm"))
+            .bearer_auth(&token_a)
+            .json(&json!({ "code": code_now(extra["secret_base32"].as_str().unwrap()) }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(confirmed["every_home_hub_holds_secret"], true);
+        for _ in 0..2 {
+            let r = client
+                .delete(&extra_url)
+                .bearer_auth(&token_a)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 204);
+        }
+        for (hub, token) in [(&a, &token_a), (&b, &token_b)] {
+            let view: Value = client
+                .get(format!(
+                    "{}/identity/{}/recovery/guardians",
+                    hub.url, owner.id
+                ))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let held = view["totp"].as_array().unwrap();
+            assert_eq!(held.len(), 1, "{}: {held:?}", hub.url);
+            assert_eq!(held[0]["factor_id"], factor_id.as_str());
+        }
 
         // The second hub now accepts a policy naming the factor.
         let phrases = [RecoveryPhrase::generate(), RecoveryPhrase::generate()];
@@ -1462,6 +1564,10 @@ mod factors {
     const RP: &str = "hub-a.test";
 
     fn code_for(secret_b32: &str) -> String {
+        code_at(secret_b32, unix_timestamp())
+    }
+
+    fn code_at(secret_b32: &str, at: i64) -> String {
         TOTP::new(
             Algorithm::SHA1,
             6,
@@ -1472,8 +1578,7 @@ mod factors {
             "t".to_string(),
         )
         .unwrap()
-        .generate_current()
-        .unwrap()
+        .generate(at as u64)
     }
 
     /// A hub that is the identity's only home hub, with no policy yet.
@@ -1727,6 +1832,58 @@ mod factors {
     }
 
     #[tokio::test]
+    async fn an_authenticator_is_dropped_only_while_no_recovery_can_ask_for_it() {
+        let mut t = bare_hub().await;
+        let url = |t_owner: &str, id: &str| format!("/identity/{t_owner}/recovery/totp/{id}");
+        let owner_id = t.owner.id.clone();
+        // More than the hub holds at once: each is dropped before the next.
+        for _ in 0..10 {
+            let (id, _) = t.enrol_totp().await;
+            t.server
+                .delete(&url(&owner_id, &id))
+                .await
+                .assert_status(StatusCode::UNAUTHORIZED);
+            t.server
+                .delete(&url(&owner_id, &id))
+                .authorization_bearer(&t.token)
+                .await
+                .assert_status(StatusCode::NO_CONTENT);
+        }
+        let (id, _) = t.enrol_totp().await;
+        t.set_policy(
+            vec![
+                totp_factor(&id),
+                phrase_factor("p1", &RecoveryPhrase::generate()),
+            ],
+            1,
+        )
+        .await;
+        t.server
+            .delete(&url(&owner_id, &id))
+            .authorization_bearer(&t.token)
+            .await
+            .assert_status(StatusCode::CONFLICT);
+
+        // One never dropped by the client goes by itself after a day, and the
+        // named one stays however old it is.
+        let (lost, _) = t.enrol_totp().await;
+        sqlx::query("UPDATE recovery_totp SET created_at = created_at - 90000")
+            .execute(&t.server.state().db)
+            .await
+            .unwrap();
+        let (fresh, _) = t.enrol_totp().await;
+        wavvon_hub::recovery_worker::tick(&t.server.state_arc(), unix_timestamp()).await;
+        let held: Vec<String> = sqlx::query_scalar("SELECT factor_id FROM recovery_totp")
+            .fetch_all(&t.server.state().db)
+            .await
+            .unwrap();
+        assert!(
+            held.contains(&id) && held.contains(&fresh) && !held.contains(&lost),
+            "{held:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn the_admins_write_how_they_decide_and_a_user_reads_it_with_the_guardians() {
         let t = bare_hub().await;
         let guardians = format!("/identity/{}/recovery/guardians", t.owner.id);
@@ -1818,42 +1975,52 @@ mod factors {
             .await
             .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
 
-        // Two authenticator apps with K = 2 let one hub reach K alone.
+        // One hub could prove two authenticators by itself: the user's choice,
+        // warned about by the client and taken here.
         let (a, _) = t.enrol_totp().await;
         let (b, _) = t.enrol_totp().await;
-        let both = policy(
-            &t.owner,
-            &[(HUB_URL, &t.hub_key)],
-            vec![totp_factor(&a), totp_factor(&b), other.clone()],
-            2,
-            1,
-        );
-        let resp = t.server.put(&url).json(&both).await;
-        resp.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(resp.text().contains("could reach the threshold alone"));
+        t.set_policy(vec![totp_factor(&a), totp_factor(&b), other], 2)
+            .await;
+    }
 
-        // A TOTP plus any admin of the same hub too.
+    /// Whoever runs the hub could prove all of these: proven or not, the owner
+    /// can cancel until the recovery is on the chain.
+    #[tokio::test]
+    async fn guardians_one_hub_could_prove_alone_never_lock_the_request() {
+        let mut t = bare_hub().await;
+        let (totp_id, secret) = t.enrol_totp().await;
         let admin = Factor {
             factor_id: "admin-1".into(),
             kind: FactorKind::Admin,
             admin_hub: Some(t.hub_key.clone()),
             public_data: vec![],
         };
-        let admin_and_totp = policy(
-            &t.owner,
-            &[(HUB_URL, &t.hub_key)],
-            vec![totp_factor(&a), admin.clone(), other.clone()],
-            2,
-            1,
-        );
-        t.server
-            .put(&url)
-            .json(&admin_and_totp)
-            .await
-            .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+        t.set_policy(vec![totp_factor(&totp_id), admin], 2).await;
 
-        // With a user-held factor to spare it is accepted.
-        t.set_policy(vec![totp_factor(&a), admin, other], 3).await;
+        let claimant = Claimant::new();
+        let (req, _) = t.open(&claimant, "req-1").await;
+        let hash = req.request_hash().unwrap();
+        // The code of the enrolment's own step is spent, the next one is not.
+        let next = code_at(&secret, unix_timestamp() + 30);
+        t.send_code(&claimant, "req-1", &totp_id, &next)
+            .await
+            .assert_status_ok();
+        t.server
+            .post(&format!("/admin/identity-recovery/{hash}/decision"))
+            .authorization_bearer(&t.token)
+            .json(&json!({ "factor_id": "admin-1", "decision": "approve" }))
+            .await
+            .assert_status_ok();
+        let view = t.view("req-1").await;
+        assert_eq!(view["proven_factor_ids"].as_array().unwrap().len(), 2);
+        assert_eq!(view["locked"], false);
+
+        t.server
+            .post(&format!("/identity/{}/recovery/cancel", t.owner.id))
+            .json(&cancel(&t.owner, &hash))
+            .await
+            .assert_status_ok();
+        assert_eq!(t.view("req-1").await["state"], "cancelled");
     }
 
     struct Friend {
@@ -2750,6 +2917,29 @@ mod way_back {
         assert_eq!(head(&mine).await, record.hash().unwrap());
     }
 
+    /// The lone guardian of the policy from before the change opens the same
+    /// door it always did, and the owner can still close it.
+    #[tokio::test]
+    async fn a_way_back_with_one_guardian_works_and_can_be_cancelled() {
+        let t = one_hub(1, 1).await;
+        let later = change_everything(&t).await;
+        let (req, opened) = t.open(&Claimant::new(), "stolen").await;
+        assert_eq!(
+            (&opened["earlier"], &opened["cancellable"]),
+            (&json!(true), &json!(true))
+        );
+        assert_eq!(t.prove(&req, 0).await["locked"], false);
+        t.server
+            .post(&format!("/identity/{}/recovery/cancel", t.owner.id))
+            .json(&cancel(&later.owner, &req.request_hash().unwrap()))
+            .await
+            .assert_status_ok();
+        assert_eq!(t.view("stolen").await["state"], "cancelled");
+
+        let (_, record) = recover(&t, "mine").await;
+        assert_eq!(head(&t).await, record.hash().unwrap());
+    }
+
     #[tokio::test]
     async fn the_way_back_needs_every_guardian_and_ends_after_thirty_days() {
         let t = one_hub(3, 2).await;
@@ -2760,6 +2950,7 @@ mod way_back {
             (&opened["earlier"], &opened["threshold"]),
             (&json!(true), &json!(3))
         );
+        assert_eq!(opened["cancellable"], false);
         t.prove(&req, 0).await;
         assert_eq!(t.prove(&req, 1).await["locked"], false);
         t.tick_after_wait().await;

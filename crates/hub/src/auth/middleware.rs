@@ -186,6 +186,7 @@ fn peer_path_allowed(method: &axum::http::Method, path: &str) -> bool {
         (&Method::GET, ["federation", "device-seen", _]) => true,
         (&Method::POST, ["federation", "dm-member-change"]) => true,
         (&Method::POST, ["federation", "recovery-totp", _]) => true,
+        (&Method::POST, ["federation", "recovery-totp", _, _, "drop"]) => true,
         (&Method::POST, ["federation", "recovery-approval-request"]) => true,
         (&Method::POST | &Method::DELETE, ["federation", "alliance-member"]) => true,
         (&Method::POST, ["federation", "alliance-invite"]) => true,

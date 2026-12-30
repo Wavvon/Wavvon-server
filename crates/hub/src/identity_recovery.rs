@@ -306,7 +306,7 @@ pub async fn store_designation(db: &PgPool, list: &HomeHubList) -> Result<(), Ap
 
 /// Is a locked request open for the identity? A hub then refuses a new policy,
 /// a new home hub list and a transfer: nothing may change under a recovery that
-/// proved every guardian.
+/// proved every guardian (`RecoveryPolicy::locks_when_all_proven`).
 pub async fn has_locked_request(db: &PgPool, identity_id: &str) -> Result<bool, ApiErr> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM recovery_requests
@@ -610,7 +610,7 @@ pub async fn accept_proof(
             .fetch_one(&state.db)
             .await
             .map_err(db_err)?;
-    let locked = proven as usize >= policy.factors.len();
+    let locked = policy.locks_when_all_proven() && proven as usize >= policy.factors.len();
     if locked {
         sqlx::query("UPDATE recovery_requests SET locked = TRUE WHERE request_hash = $1")
             .bind(&stored.request_hash)
@@ -629,8 +629,9 @@ pub async fn accept_proof(
 
 /// Verifies and stores a cancel. Returns whether it was new here. A locked
 /// request refuses it, and so does one that starts before the last change: it
-/// needs every guardian, and the key made since has no say on it; a cancel for a request this hub has not heard of yet is
-/// kept, so the request is born cancelled when the announcement arrives.
+/// needs every guardian, and the key made since has no say on it. A policy that
+/// does not lock (`RecoveryPolicy::locks_when_all_proven`) can always be
+/// cancelled. A cancel for a request this hub has not heard of yet is kept, so the request is born cancelled when the announcement arrives.
 pub async fn accept_cancel(
     state: &AppState,
     identity_id: &str,
@@ -672,7 +673,7 @@ pub async fn accept_cancel(
         if stored.is_open()
             && basis_of(&state.db, &stored, &chain)
                 .await?
-                .is_some_and(|b| b.earlier)
+                .is_some_and(|b| b.earlier && b.policy.locks_when_all_proven())
         {
             return Err((
                 StatusCode::CONFLICT,
@@ -741,7 +742,9 @@ pub async fn check_incoming_records(
                 // last proof does not stop it.
                 let proven: std::collections::HashSet<&str> =
                     evidence.proofs.iter().map(|p| p.factor_id()).collect();
-                if proven.len() >= evidence.policy.factors.len() {
+                if evidence.policy.locks_when_all_proven()
+                    && proven.len() >= evidence.policy.factors.len()
+                {
                     continue;
                 }
                 if let Some(stored) = load_request_by_hash(db, &hash).await? {
@@ -825,8 +828,12 @@ pub struct RequestView {
     pub request_hash: String,
     /// `open`, `cancelled`, `void`, `completed` or `expired`.
     pub state: String,
-    /// Every guardian is proven: nobody can cancel it any more.
+    /// Every guardian is proven: nobody can cancel it any more. Never set for a
+    /// policy that does not lock (`RecoveryPolicy::locks_when_all_proven`).
     pub locked: bool,
+    /// The master may still cancel it: open, not locked, and not one from
+    /// before the last change under a policy that locks.
+    pub cancellable: bool,
     /// How many guardians this request needs: all of them when `earlier`.
     pub threshold: u32,
     /// The request starts before the last change of the head, the policy or the
@@ -867,6 +874,11 @@ pub async fn view(db: &PgPool, stored: StoredRequest) -> Result<RequestView, Api
         request_hash: stored.request_hash.clone(),
         state: stored.state.clone(),
         locked: stored.locked,
+        cancellable: stored.is_open()
+            && !stored.locked
+            && !basis
+                .as_ref()
+                .is_some_and(|b| b.earlier && b.policy.locks_when_all_proven()),
         threshold: basis.as_ref().map_or(0, |b| b.needed() as u32),
         earlier: basis.as_ref().is_some_and(|b| b.earlier),
         factor_count: basis.as_ref().map_or(0, |b| b.policy.factors.len()),

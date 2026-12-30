@@ -250,6 +250,10 @@ pub const CAPABILITIES: &[&str] = &[
     // `POST /invites` takes an optional `code` the creator chooses (3–32 of
     // a-z, 0-9, - and _, case-insensitive; 409 when taken).
     "invites.customcode",
+    // `invites.create` and `invites.revoke` took the place of `invites.manage`:
+    // `GET /invites` answers a holder of the first with their own invites only,
+    // and an invite with a `grant_role_id` also needs `roles.manage`.
+    "invites.permissions",
     // Names on the hub-to-hub links: `GET /alliances/pending-invites` carries
     // `member_hub_names` and `shared_channel_count` (null from an inviter
     // that did not send them), `GET /alliances` carries `member_hub_names`,
@@ -348,7 +352,7 @@ pub const CAPABILITIES: &[&str] = &[
     // Recovery by guardians (identity-recovery-guardians.md): the signed
     // policy at `/identity/{id}/recovery-policy`, recovery requests opened at
     // any home hub and forwarded between them, factor proofs, the master's
-    // cancel (refused once every guardian is proven), the vouch the running
+    // cancel (refused once a request locks), the vouch the running
     // hub signs when the wait ends, and the phrase lookup.
     "recovery.guardians",
     // A passkey guardian is registered at this hub on the page it serves at
@@ -357,6 +361,11 @@ pub const CAPABILITIES: &[&str] = &[
     // `POST /recovery/passkey/lookups` and the page's `?lookup=` mode: the
     // recover screen finds an identity by a discoverable passkey.
     "recovery.passkey.lookup",
+    // A policy may have one guardian and a threshold of one, and may be one that
+    // a single home hub could complete. An older hub answers 422 to it. A
+    // request says whether the master may cancel it (`cancellable`), and an authenticator
+    // no policy names can be taken back.
+    "recovery.simple",
     // An authenticator-app guardian: enrolled here, the secret copied to every
     // home hub, checked at the hub running the recovery.
     "recovery.totp",
