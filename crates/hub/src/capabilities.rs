@@ -364,7 +364,8 @@ pub const CAPABILITIES: &[&str] = &[
     // An authenticator-app guardian: enrolled here, the secret copied to every
     // home hub, checked at the hub running the recovery.
     // A policy may have one guardian and a threshold of one, and may be one that
-    // a single home hub could complete. An older hub answers 422 to it.
+    // a single home hub could complete. An older hub answers 422 to it. A
+    // request says whether the master may cancel it (`cancellable`).
     "recovery.simple",
     "recovery.totp",
     // `PUT /roles/order` reorders every role below the caller in one call.

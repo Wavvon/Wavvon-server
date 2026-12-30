@@ -690,7 +690,10 @@ async fn a_request_that_proves_every_guardian_is_locked_against_cancel_transfer_
 
     t.prove(&req, 0).await;
     let locked = t.prove(&req, 1).await;
-    assert_eq!(locked["locked"], true);
+    assert_eq!(
+        (&locked["locked"], &locked["cancellable"]),
+        (&json!(true), &json!(false))
+    );
 
     t.server
         .post(&format!("/identity/{}/recovery/cancel", t.owner.id))
@@ -729,7 +732,11 @@ async fn one_guardian_is_enough_and_the_owner_can_cancel_to_the_end() {
     // had gathered no longer moves the chain.
     let thief = Claimant::new();
     let (stolen, _) = t.open(&thief, "stolen").await;
-    assert_eq!(t.prove(&stolen, 0).await["locked"], false);
+    let proven = t.prove(&stolen, 0).await;
+    assert_eq!(
+        (&proven["locked"], &proven["cancellable"]),
+        (&json!(false), &json!(true))
+    );
     t.tick_after_wait().await;
     let vouched = t.view("stolen").await;
     assert!(!vouched["vouch"].is_null());
@@ -2803,7 +2810,10 @@ mod way_back {
         let t = one_hub(1, 1).await;
         let later = change_everything(&t).await;
         let (req, opened) = t.open(&Claimant::new(), "stolen").await;
-        assert_eq!(opened["earlier"], true);
+        assert_eq!(
+            (&opened["earlier"], &opened["cancellable"]),
+            (&json!(true), &json!(true))
+        );
         assert_eq!(t.prove(&req, 0).await["locked"], false);
         t.server
             .post(&format!("/identity/{}/recovery/cancel", t.owner.id))
@@ -2826,6 +2836,7 @@ mod way_back {
             (&opened["earlier"], &opened["threshold"]),
             (&json!(true), &json!(3))
         );
+        assert_eq!(opened["cancellable"], false);
         t.prove(&req, 0).await;
         assert_eq!(t.prove(&req, 1).await["locked"], false);
         t.tick_after_wait().await;

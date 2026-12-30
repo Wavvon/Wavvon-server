@@ -831,6 +831,9 @@ pub struct RequestView {
     /// Every guardian is proven: nobody can cancel it any more. Never set for a
     /// policy that does not lock (`RecoveryPolicy::locks_when_all_proven`).
     pub locked: bool,
+    /// The master may still cancel it: open, not locked, and not one from
+    /// before the last change under a policy that locks.
+    pub cancellable: bool,
     /// How many guardians this request needs: all of them when `earlier`.
     pub threshold: u32,
     /// The request starts before the last change of the head, the policy or the
@@ -871,6 +874,11 @@ pub async fn view(db: &PgPool, stored: StoredRequest) -> Result<RequestView, Api
         request_hash: stored.request_hash.clone(),
         state: stored.state.clone(),
         locked: stored.locked,
+        cancellable: stored.is_open()
+            && !stored.locked
+            && !basis
+                .as_ref()
+                .is_some_and(|b| b.earlier && b.policy.locks_when_all_proven()),
         threshold: basis.as_ref().map_or(0, |b| b.needed() as u32),
         earlier: basis.as_ref().is_some_and(|b| b.earlier),
         factor_count: basis.as_ref().map_or(0, |b| b.policy.factors.len()),
