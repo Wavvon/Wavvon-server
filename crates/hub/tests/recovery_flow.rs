@@ -322,6 +322,12 @@ async fn a_policy_is_stored_served_and_found_by_its_phrase_key() {
         .await
         .json();
     assert_eq!(got, t.policy);
+    // The same policy again changes nothing.
+    t.server
+        .put(&format!("/identity/{}/recovery-policy", t.owner.id))
+        .json(&t.policy)
+        .await
+        .assert_status_ok();
 
     let hits: Value = t
         .server
