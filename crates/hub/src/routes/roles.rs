@@ -217,7 +217,14 @@ pub async fn update_role(
 
     if let Some(ref new_perms) = req.permissions {
         permissions::validate_permissions(new_perms.iter().map(String::as_str))?;
-        perms.require_can_grant(new_perms.iter().map(String::as_str))?;
+        // What the role already carries is not being granted by this editor.
+        let held = role_permissions(&state.db, &role_id).await?;
+        perms.require_can_grant(
+            new_perms
+                .iter()
+                .filter(|p| !held.contains(p))
+                .map(String::as_str),
+        )?;
     }
 
     if let Some(talk_power) = req.talk_power {

@@ -154,7 +154,10 @@ permission_catalogue! {
     HUB_ADMISSION => "hub.admission", Hub,
     /// Nothing about an invite is a channel; it used to ask for `channels.manage`
     /// only by accident (permissions.md §3, Hub).
-    INVITES_MANAGE => "invites.manage", Hub,
+    INVITES_CREATE => "invites.create", Hub,
+    /// Also sees every invite; creating alone lists only one's own. Asked for
+    /// one's own invite too: who may let people in is not who may shut a door.
+    INVITES_REVOKE => "invites.revoke", Hub,
 
     // ── Events ──────────────────────────────────────────────────────────
     EVENTS_CREATE => "events.create", HubAndChannel,
@@ -911,7 +914,8 @@ mod tests {
             "roles.manage",
             "hub.settings",
             "hub.admission",
-            "invites.manage",
+            "invites.create",
+            "invites.revoke",
             "banlist.settings",
             "certs.issue",
             "directory.publish",
@@ -984,7 +988,7 @@ mod tests {
     /// end. It came back twice during the rebuild itself, both times because a
     /// bulk rename flattened a mapping that was one-to-two:
     /// `manage_channels` became `channels.manage` everywhere, including on
-    /// the invite routes where the catalogue says `invites.manage`; and
+    /// the invite routes where the catalogue has the invite permissions; and
     /// `manage_roles` became `roles.manage` everywhere, including on the
     /// channel-overwrite routes where it should be `channels.permissions`.
     ///

@@ -902,3 +902,24 @@ async fn step_70_lets_whoever_may_join_an_allied_room_share_in_it() {
     .unwrap();
     assert_eq!(columns, ["author_hub"]);
 }
+
+#[tokio::test]
+async fn step_71_splits_the_invite_permission_for_roles_and_programs() {
+    let (pool, _guard) = common::create_test_db().await;
+    for sql in [
+        "INSERT INTO roles (id, name, priority, created_at) VALUES ('r-inv', 'Inv', 1, 1)",
+        "INSERT INTO role_permissions (role_id, permission) VALUES ('r-inv', 'invites.manage')",
+        "UPDATE schema_version SET version = 70",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    db::migrations::run(&pool).await.unwrap();
+
+    let held: Vec<String> = sqlx::query_scalar(
+        "SELECT permission FROM role_permissions WHERE role_id = 'r-inv' ORDER BY permission",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(held, ["invites.create", "invites.revoke"]);
+}

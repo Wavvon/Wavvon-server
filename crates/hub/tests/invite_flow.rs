@@ -343,7 +343,7 @@ async fn join_with_invite_priority_guard_blocks_grant_above_inviters_current_pri
     let manager_resp = server
         .post("/roles")
         .authorization_bearer(&owner_token)
-        .json(&json!({ "name": "Manager", "permissions": ["invites.manage"], "priority": 500 }))
+        .json(&json!({ "name": "Manager", "permissions": ["invites.create", "roles.manage"], "priority": 500 }))
         .await;
     manager_resp.assert_status(axum::http::StatusCode::CREATED);
     let manager_role: RoleResponse = manager_resp.json();
@@ -673,7 +673,7 @@ async fn non_admin_member_with_invite_permission_can_grant_role_below_own_priori
     let manager_resp = server
         .post("/roles")
         .authorization_bearer(&owner_token)
-        .json(&json!({ "name": "Manager", "permissions": ["invites.manage"], "priority": 500 }))
+        .json(&json!({ "name": "Manager", "permissions": ["invites.create", "roles.manage"], "priority": 500 }))
         .await;
     manager_resp.assert_status(axum::http::StatusCode::CREATED);
     let manager_role: RoleResponse = manager_resp.json();
@@ -732,7 +732,7 @@ async fn non_admin_member_with_invite_permission_cannot_grant_role_at_or_above_o
     let manager_resp = server
         .post("/roles")
         .authorization_bearer(&owner_token)
-        .json(&json!({ "name": "Manager", "permissions": ["invites.manage"], "priority": 500 }))
+        .json(&json!({ "name": "Manager", "permissions": ["invites.create", "roles.manage"], "priority": 500 }))
         .await;
     manager_resp.assert_status(axum::http::StatusCode::CREATED);
     let manager_role: RoleResponse = manager_resp.json();
@@ -1210,9 +1210,7 @@ async fn invite_cannot_grant_a_role_carrying_a_permission_the_creator_lacks() {
         .authorization_bearer(&owner_token)
         .json(&json!({
             "name": "Delegate",
-            // Minting a role-granting invite needs invites.manage; roles.manage
-            // is what the ceiling then bounds.
-            "permissions": ["roles.manage", "invites.manage"],
+            "permissions": ["roles.manage", "invites.create"],
             "priority": 50,
         }))
         .await;
@@ -1890,4 +1888,189 @@ async fn a_chosen_invite_code_works_in_any_case_and_only_once() {
 
     let token = authenticate_with_invite(&server, &Identity::generate(), Some("GAMENIGHT")).await;
     assert!(!token.is_empty(), "the code redeems whatever its case");
+}
+
+/// A member holding exactly these permissions, below the owner.
+async fn member_holding(
+    server: &TestServer,
+    owner_token: &str,
+    permissions: &[&str],
+) -> (Identity, String, String) {
+    let resp = server
+        .post("/roles")
+        .authorization_bearer(owner_token)
+        .json(
+            &json!({ "name": permissions.join(" "), "permissions": permissions, "priority": 500 }),
+        )
+        .await;
+    resp.assert_status(axum::http::StatusCode::CREATED);
+    let role: RoleResponse = resp.json();
+    let who = Identity::generate();
+    let token = common::authenticate(server, &who).await;
+    server
+        .put(&format!(
+            "/users/{}/roles/{}",
+            who.public_key_hex(),
+            role.id
+        ))
+        .authorization_bearer(owner_token)
+        .await
+        .assert_status_ok();
+    (who, token, role.id)
+}
+
+async fn mint(server: &TestServer, token: &str, body: serde_json::Value) -> axum::http::StatusCode {
+    server
+        .post("/invites")
+        .authorization_bearer(token)
+        .json(&body)
+        .await
+        .status_code()
+}
+
+async fn listed(server: &TestServer, token: &str) -> Vec<String> {
+    let resp = server.get("/invites").authorization_bearer(token).await;
+    resp.assert_status_ok();
+    let mut codes: Vec<String> = resp
+        .json::<Vec<InviteResponse>>()
+        .into_iter()
+        .map(|i| i.code)
+        .collect();
+    codes.sort();
+    codes
+}
+
+#[tokio::test]
+async fn creating_and_revoking_invites_are_two_permissions() {
+    use axum::http::StatusCode;
+    let server = common::setup().await;
+    let owner = Identity::generate();
+    let owner_token = common::authenticate(&server, &owner).await;
+    let (_, creator, _) = member_holding(&server, &owner_token, &["invites.create"]).await;
+    let (_, revoker, _) = member_holding(&server, &owner_token, &["invites.revoke"]).await;
+    let (_, nobody, _) = member_holding(&server, &owner_token, &["roles.manage"]).await;
+
+    assert_eq!(
+        mint(&server, &owner_token, json!({ "code": "owners" })).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        mint(&server, &creator, json!({ "code": "creators" })).await,
+        StatusCode::CREATED
+    );
+    for token in [&revoker, &nobody] {
+        assert_eq!(mint(&server, token, json!({})).await, StatusCode::FORBIDDEN);
+    }
+
+    // Who creates sees their own; who revokes sees them all.
+    assert_eq!(listed(&server, &creator).await, ["creators"]);
+    assert_eq!(listed(&server, &revoker).await, ["creators", "owners"]);
+    server
+        .get("/invites")
+        .authorization_bearer(&nobody)
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+
+    // Not even one's own.
+    for code in ["creators", "owners"] {
+        server
+            .delete(&format!("/invites/{code}"))
+            .authorization_bearer(&creator)
+            .await
+            .assert_status(StatusCode::FORBIDDEN);
+    }
+    server
+        .delete("/invites/creators")
+        .authorization_bearer(&revoker)
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    assert_eq!(listed(&server, &owner_token).await, ["owners"]);
+}
+
+#[tokio::test]
+async fn an_invite_with_a_role_needs_roles_manage_when_made_and_when_used() {
+    use axum::http::StatusCode;
+    let server = common::setup().await;
+    let owner = Identity::generate();
+    let owner_token = common::authenticate(&server, &owner).await;
+    let low = create_role(&server, &owner_token, "Low", 50).await;
+    let (_, creator, _) = member_holding(&server, &owner_token, &["invites.create"]).await;
+    assert_eq!(
+        mint(&server, &creator, json!({ "grant_role_id": low })).await,
+        StatusCode::FORBIDDEN
+    );
+
+    let (_, giver, giver_role) =
+        member_holding(&server, &owner_token, &["invites.create", "roles.manage"]).await;
+    assert_eq!(
+        mint(
+            &server,
+            &giver,
+            json!({ "code": "with-role", "grant_role_id": low })
+        )
+        .await,
+        StatusCode::CREATED
+    );
+    // They lose the right to give roles, not their rank.
+    server
+        .patch(&format!("/roles/{giver_role}"))
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "permissions": ["invites.create"] }))
+        .await
+        .assert_status_ok();
+    let joiner = Identity::generate();
+    let joiner_token = common::authenticate(&server, &joiner).await;
+    server
+        .post("/join/with-role")
+        .authorization_bearer(&joiner_token)
+        .await
+        .assert_status(StatusCode::NO_CONTENT);
+    let roles: Vec<RoleResponse> = server
+        .get(&format!("/users/{}/roles", joiner.public_key_hex()))
+        .authorization_bearer(&owner_token)
+        .await
+        .json();
+    assert!(!roles.iter().any(|r| r.id == low));
+}
+
+#[tokio::test]
+async fn editing_a_role_checks_only_what_is_added() {
+    use axum::http::StatusCode;
+    let server = common::setup().await;
+    let owner = Identity::generate();
+    let owner_token = common::authenticate(&server, &owner).await;
+    let resp = server
+        .post("/roles")
+        .authorization_bearer(&owner_token)
+        .json(&json!({ "name": "Guard", "permissions": ["moderation.ban.permanent"], "priority": 20 }))
+        .await;
+    let guard: RoleResponse = resp.json();
+    let (_, editor, _) =
+        member_holding(&server, &owner_token, &["roles.manage", "moderation.kick"]).await;
+    let set = |permissions: serde_json::Value| {
+        let req = server
+            .patch(&format!("/roles/{}", guard.id))
+            .authorization_bearer(&editor)
+            .json(&json!({ "permissions": permissions }));
+        async move { req.await.status_code() }
+    };
+
+    assert_eq!(
+        set(json!(["moderation.ban.permanent", "moderation.kick"])).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        set(json!([
+            "moderation.ban.permanent",
+            "moderation.ban.temporary"
+        ]))
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    // Taken away, it is no longer theirs to give back.
+    assert_eq!(set(json!(["moderation.kick"])).await, StatusCode::OK);
+    assert_eq!(
+        set(json!(["moderation.kick", "moderation.ban.permanent"])).await,
+        StatusCode::FORBIDDEN
+    );
 }

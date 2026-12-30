@@ -250,6 +250,10 @@ pub const CAPABILITIES: &[&str] = &[
     // `POST /invites` takes an optional `code` the creator chooses (3–32 of
     // a-z, 0-9, - and _, case-insensitive; 409 when taken).
     "invites.customcode",
+    // `invites.create` and `invites.revoke` took the place of `invites.manage`:
+    // `GET /invites` answers a holder of the first with their own invites only,
+    // and an invite with a `grant_role_id` also needs `roles.manage`.
+    "invites.permissions",
     // Names on the hub-to-hub links: `GET /alliances/pending-invites` carries
     // `member_hub_names` and `shared_channel_count` (null from an inviter
     // that did not send them), `GET /alliances` carries `member_hub_names`,

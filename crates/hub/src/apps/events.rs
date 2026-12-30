@@ -71,10 +71,10 @@ pub fn is_known_event_type(event: &str) -> bool {
 /// The hub-wide permission a subscriber needs to be handed `event_type`, for
 /// events whose payload is itself something only that permission may read.
 /// An invite code admits whoever holds it, so it goes to programs and webhooks
-/// only on the terms `GET /invites` serves it.
+/// only on the terms `GET /invites` serves everyone's.
 fn required_permission(event_type: &str) -> Option<&'static str> {
     match event_type {
-        "invite.created" => Some(crate::permissions::INVITES_MANAGE),
+        "invite.created" => Some(crate::permissions::INVITES_REVOKE),
         _ => None,
     }
 }

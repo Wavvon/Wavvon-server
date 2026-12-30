@@ -7,7 +7,7 @@ use axum::Json;
 use rand::RngCore;
 
 use crate::auth::middleware::AuthUser;
-use crate::permissions::{self, INVITES_MANAGE};
+use crate::permissions::{self, INVITES_CREATE, INVITES_REVOKE, ROLES_MANAGE};
 use crate::routes::invite_models::{invite_status, CreateInviteRequest, InviteResponse};
 use crate::routes::paging::PageQuery;
 use crate::state::AppState;
@@ -53,7 +53,10 @@ pub async fn create_invite(
     Json(req): Json<CreateInviteRequest>,
 ) -> Result<(StatusCode, Json<InviteResponse>), (StatusCode, String)> {
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-    perms.require(INVITES_MANAGE)?;
+    perms.require(INVITES_CREATE)?;
+    if req.grant_role_id.is_some() {
+        perms.require(ROLES_MANAGE)?;
+    }
 
     let now = crate::auth::handlers::unix_timestamp();
     // Absent means unlimited. Zero or negative minted a code that was dead on
@@ -116,10 +119,9 @@ pub async fn create_invite(
         }
 
         // An invite that grants a role is deferred role assignment, so it
-        // needs the same escalation ceiling (permissions.md §1.6). Without it
-        // this is the widest door of the four: creating an invite needs
-        // `invites.manage`, not `roles.manage`, so whoever can invite people
-        // could mint a role-granting code and redeem it as a second identity.
+        // needs the same escalation ceiling (permissions.md §1.6): without it
+        // a role manager could mint a code for a role above what they hold and
+        // redeem it as a second identity.
         // The admin-takeover clamp below is not a substitute — it only looks
         // for `roles.manage`, while ~40 other named permissions remain
         // that this ceiling covers.
@@ -238,7 +240,10 @@ pub async fn list_invites(
     Query(query): Query<ListInvitesQuery>,
 ) -> Result<Json<Vec<InviteResponse>>, (StatusCode, String)> {
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-    perms.require(INVITES_MANAGE)?;
+    if !perms.has(INVITES_REVOKE) {
+        perms.require(INVITES_CREATE)?;
+    }
+    let only_by = (!perms.has(INVITES_REVOKE)).then_some(user.public_key.as_str());
 
     let page = PageQuery {
         limit: query.limit,
@@ -256,6 +261,7 @@ pub async fn list_invites(
                 ((SELECT created_at FROM invites WHERE code = $1), $1))
            AND ($3 OR ((max_uses IS NULL OR uses < max_uses)
                        AND (expires_at IS NULL OR expires_at > $4)))
+           AND ($5::text IS NULL OR created_by = $5)
          ORDER BY created_at DESC, code DESC
          LIMIT $2",
     )
@@ -263,6 +269,7 @@ pub async fn list_invites(
     .bind(page.limit())
     .bind(query.include_inactive)
     .bind(now)
+    .bind(only_by)
     .fetch_all(&state.db)
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
@@ -290,7 +297,7 @@ pub async fn revoke_invite(
     Path(code): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let perms = permissions::user_permissions(&state.db, &user.public_key).await?;
-    perms.require(INVITES_MANAGE)?;
+    perms.require(INVITES_REVOKE)?;
 
     sqlx::query("DELETE FROM invites WHERE code = $1")
         .bind(&code)
@@ -461,8 +468,8 @@ pub async fn apply_invite_role_grant(
                 };
 
                 let creator_perms = permissions::user_permissions(db, invite_created_by).await?;
-                if role_priority >= creator_perms.max_priority {
-                    // The creator no longer outranks this role (demoted, or
+                if role_priority >= creator_perms.max_priority || !creator_perms.has(ROLES_MANAGE) {
+                    // The creator may no longer give this role (demoted, or
                     // the role's own priority changed since the invite was
                     // minted) — withhold the grant instead of failing the
                     // redemption.
@@ -522,7 +529,7 @@ pub async fn apply_invite_role_grant(
 /// that has no users yet (task #31/#34). Fresh hubs default to
 /// `invite_only=true`, which would otherwise leave no way for anyone —
 /// including the intended owner — to ever register: creating an invite
-/// requires `invites.manage`, which requires already having a role, which
+/// requires `invites.create`, which requires already having a role, which
 /// requires already having registered. This bypasses that deadlock by
 /// minting the invite directly at the DB layer (not through
 /// `create_invite`'s permission/priority-guarded HTTP path), which is also
