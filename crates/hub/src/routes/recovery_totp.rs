@@ -31,6 +31,9 @@ const MAX_WRONG_CODES: i32 = 5;
 const MAX_TOTP_FACTORS: i64 = 8;
 /// How long an enrolment may wait for its first code.
 const PENDING_TTL_SECS: i64 = 3600;
+/// How long a confirmed factor may wait for the policy that names it: a setup
+/// lost with the app that held it is never dropped by the user.
+const UNUSED_TTL_SECS: i64 = 86_400;
 
 fn db_err(e: impl std::fmt::Display) -> ApiErr {
     (StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}"))
@@ -100,6 +103,48 @@ async fn home_hub_urls(state: &AppState, identity_id: &str) -> Result<Vec<String
         .unwrap_or_default())
 }
 
+/// Whether a recovery can still ask this factor's code: today's policy, the
+/// earlier ones a recovery may start from, and those of the open requests.
+async fn in_use(state: &AppState, identity_id: &str, factor_id: &str) -> Result<bool, ApiErr> {
+    let mut policies = Vec::from_iter(recovery::load_policy(&state.db, identity_id).await?);
+    let earlier =
+        crate::recovery_way_back::usable(&state.db, identity_id, unix_timestamp()).await?;
+    policies.extend(earlier.into_iter().map(|e| e.policy));
+    for r in recovery::list_open(&state.db, identity_id).await? {
+        policies.extend(crate::recovery_way_back::policy_of(&state.db, &r.request).await?);
+    }
+    Ok(policies.iter().any(|p| p.factor(factor_id).is_some()))
+}
+
+async fn delete_factor(state: &AppState, identity_id: &str, factor_id: &str) -> Result<(), ApiErr> {
+    sqlx::query("DELETE FROM recovery_totp WHERE identity_id = $1 AND factor_id = $2")
+        .bind(identity_id)
+        .bind(factor_id)
+        .execute(&state.db)
+        .await
+        .map(|_| ())
+        .map_err(db_err)
+}
+
+/// Drops the confirmed factors no policy has named for a day.
+async fn drop_unused(state: &AppState, identity_id: &str) -> Result<(), ApiErr> {
+    let old: Vec<String> = sqlx::query_scalar(
+        "SELECT factor_id FROM recovery_totp
+          WHERE identity_id = $1 AND state = 'active' AND created_at < $2",
+    )
+    .bind(identity_id)
+    .bind(unix_timestamp() - UNUSED_TTL_SECS)
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err)?;
+    for factor in old {
+        if !in_use(state, identity_id, &factor).await? {
+            delete_factor(state, identity_id, &factor).await?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 pub struct EnrolResponse {
     pub factor_id: String,
@@ -135,6 +180,7 @@ pub async fn post_enrol(
         .execute(&state.db)
         .await
         .map_err(db_err)?;
+    drop_unused(&state, &identity_id).await?;
     let held: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM recovery_totp WHERE identity_id = $1")
         .bind(&identity_id)
         .fetch_one(&state.db)
@@ -142,7 +188,7 @@ pub async fn post_enrol(
         .map_err(db_err)?;
     if held >= MAX_TOTP_FACTORS {
         return Err((
-            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::CONFLICT,
             "Too many authenticator factors".to_string(),
         ));
     }
@@ -280,6 +326,64 @@ pub async fn post_replicate(
         .ok_or((StatusCode::NOT_FOUND, "No such enrolment".to_string()))
 }
 
+/// `DELETE /identity/{id}/recovery/totp/{factor_id}`: the master takes back a
+/// factor that no recovery can ask for, here and at the hubs holding a copy.
+/// One already gone is a success: a repeat changes nothing.
+pub async fn delete_totp(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    headers: HeaderMap,
+    Path((identity_id, factor_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiErr> {
+    require_master(&state, &headers, &user, &identity_id).await?;
+    if in_use(&state, &identity_id, &factor_id).await? {
+        return Err((
+            StatusCode::CONFLICT,
+            "A recovery can still use this authenticator".to_string(),
+        ));
+    }
+    let own = state.public_url().await;
+    let holders = status(&state, &identity_id, &factor_id)
+        .await?
+        .map(|s| s.holders)
+        .unwrap_or_default();
+    delete_factor(&state, &identity_id, &factor_id).await?;
+    for url in holders.into_iter().filter(|u| *u != own) {
+        let path = format!("/federation/recovery-totp/{identity_id}/{factor_id}/drop");
+        let body = DropBody {
+            from_url: own.clone(),
+        };
+        if let Err(e) = crate::federation::post_authed(&state, &url, &path, &body).await {
+            tracing::warn!("could not drop a recovery TOTP secret at {url}: {e}");
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DropBody {
+    pub from_url: String,
+}
+
+/// `POST /federation/recovery-totp/{id}/{factor_id}/drop`: the home hub where
+/// the master dropped a factor tells the ones it copied it to.
+pub async fn post_federated_drop(
+    State(state): State<Arc<AppState>>,
+    peer: PeerHub,
+    Path((identity_id, factor_id)): Path<(String, String)>,
+    Json(body): Json<DropBody>,
+) -> Result<StatusCode, ApiErr> {
+    home_hub_sender(&state, &peer, &identity_id, &body.from_url).await?;
+    if in_use(&state, &identity_id, &factor_id).await? {
+        return Err((
+            StatusCode::CONFLICT,
+            "A recovery can still use this authenticator".to_string(),
+        ));
+    }
+    delete_factor(&state, &identity_id, &factor_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct CopyBody {
     pub factor_id: String,
@@ -368,19 +472,17 @@ pub async fn replicate_all(state: &Arc<AppState>, identity_id: &str) {
     }
 }
 
-/// `POST /federation/recovery-totp/{id}`: another home hub copies a secret to
-/// this one. Accepted only from a hub that authenticated with its key, whose
-/// address is in the identity's signed home hub list that this hub holds, and
-/// when this hub is in that list too.
-pub async fn post_federated_copy(
-    State(state): State<Arc<AppState>>,
-    peer: PeerHub,
-    Path(identity_id): Path<String>,
-    Json(body): Json<CopyBody>,
-) -> Result<StatusCode, ApiErr> {
-    let listed = home_hub_urls(&state, &identity_id).await?;
+/// Refuses a call unless its sender and this hub are both home hubs of the
+/// identity; answers the two addresses, this hub's first.
+async fn home_hub_sender(
+    state: &AppState,
+    peer: &PeerHub,
+    identity_id: &str,
+    from_url: &str,
+) -> Result<[String; 2], ApiErr> {
+    let listed = home_hub_urls(state, identity_id).await?;
     let own = state.public_url().await;
-    let from = body.from_url.trim_end_matches('/').to_string();
+    let from = from_url.trim_end_matches('/').to_string();
     if own.is_empty() || !listed.contains(&own) || !listed.contains(&from) {
         return Err((
             StatusCode::FORBIDDEN,
@@ -398,6 +500,20 @@ pub async fn post_federated_copy(
             "The sender is not the hub at that address".to_string(),
         ));
     }
+    Ok([own, from])
+}
+
+/// `POST /federation/recovery-totp/{id}`: another home hub copies a secret to
+/// this one. Accepted only from a hub that authenticated with its key, whose
+/// address is in the identity's signed home hub list that this hub holds, and
+/// when this hub is in that list too.
+pub async fn post_federated_copy(
+    State(state): State<Arc<AppState>>,
+    peer: PeerHub,
+    Path(identity_id): Path<String>,
+    Json(body): Json<CopyBody>,
+) -> Result<StatusCode, ApiErr> {
+    let sender = home_hub_sender(&state, &peer, &identity_id, &body.from_url).await?;
     if body.factor_id.is_empty() || body.factor_id.len() > 64 {
         return Err(bad("bad factor_id"));
     }
@@ -418,7 +534,7 @@ pub async fn post_federated_copy(
         ));
     }
     let mut holders = body.holders;
-    for h in [own, from] {
+    for h in sender {
         if !holders.contains(&h) {
             holders.push(h);
         }

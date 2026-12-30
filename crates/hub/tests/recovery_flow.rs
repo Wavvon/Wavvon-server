@@ -1414,18 +1414,23 @@ mod two_hubs {
         let factor_id = enrol["factor_id"].as_str().unwrap().to_string();
         let secret = enrol["secret_base32"].as_str().unwrap().to_string();
         assert_eq!(enrol["home_hubs"].as_array().unwrap().len(), 2);
-        let code = totp_rs::TOTP::new(
-            totp_rs::Algorithm::SHA1,
-            6,
-            1,
-            30,
-            totp_rs::Secret::Encoded(secret).to_bytes().unwrap(),
-            None,
-            "t".to_string(),
-        )
-        .unwrap()
-        .generate_current()
-        .unwrap();
+        let code_now = |secret: &str| {
+            totp_rs::TOTP::new(
+                totp_rs::Algorithm::SHA1,
+                6,
+                1,
+                30,
+                totp_rs::Secret::Encoded(secret.to_string())
+                    .to_bytes()
+                    .unwrap(),
+                None,
+                "t".to_string(),
+            )
+            .unwrap()
+            .generate_current()
+            .unwrap()
+        };
+        let code = code_now(&secret);
         let confirm = client
             .post(format!(
                 "{}/identity/{}/recovery/totp/{factor_id}/confirm",
@@ -1456,6 +1461,57 @@ mod two_hubs {
             .unwrap();
         assert_eq!(view["totp"][0]["factor_id"], factor_id.as_str());
         assert_eq!(view["totp"][0]["every_home_hub_holds_secret"], true);
+
+        // One dropped before a policy names it goes from both hubs; a second
+        // drop changes nothing.
+        let extra: Value = client
+            .post(format!("{}/identity/{}/recovery/totp", a.url, owner.id))
+            .bearer_auth(&token_a)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let extra_id = extra["factor_id"].as_str().unwrap();
+        let extra_url = format!("{}/identity/{}/recovery/totp/{extra_id}", a.url, owner.id);
+        let confirmed: Value = client
+            .post(format!("{extra_url}/confirm"))
+            .bearer_auth(&token_a)
+            .json(&json!({ "code": code_now(extra["secret_base32"].as_str().unwrap()) }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(confirmed["every_home_hub_holds_secret"], true);
+        for _ in 0..2 {
+            let r = client
+                .delete(&extra_url)
+                .bearer_auth(&token_a)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 204);
+        }
+        for (hub, token) in [(&a, &token_a), (&b, &token_b)] {
+            let view: Value = client
+                .get(format!(
+                    "{}/identity/{}/recovery/guardians",
+                    hub.url, owner.id
+                ))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let held = view["totp"].as_array().unwrap();
+            assert_eq!(held.len(), 1, "{}: {held:?}", hub.url);
+            assert_eq!(held[0]["factor_id"], factor_id.as_str());
+        }
 
         // The second hub now accepts a policy naming the factor.
         let phrases = [RecoveryPhrase::generate(), RecoveryPhrase::generate()];
@@ -1767,6 +1823,55 @@ mod factors {
         assert_eq!(view["totp"][0]["shared_with_every_home_hub"], true);
         assert_eq!(view["totp"][0]["every_home_hub_holds_secret"], true);
         assert_eq!(view["totp"][0]["holders"], json!([HUB_URL]));
+    }
+
+    #[tokio::test]
+    async fn an_authenticator_is_dropped_only_while_no_recovery_can_ask_for_it() {
+        let mut t = bare_hub().await;
+        let url = |t_owner: &str, id: &str| format!("/identity/{t_owner}/recovery/totp/{id}");
+        let owner_id = t.owner.id.clone();
+        // More than the hub holds at once: each is dropped before the next.
+        for _ in 0..10 {
+            let (id, _) = t.enrol_totp().await;
+            t.server
+                .delete(&url(&owner_id, &id))
+                .await
+                .assert_status(StatusCode::UNAUTHORIZED);
+            t.server
+                .delete(&url(&owner_id, &id))
+                .authorization_bearer(&t.token)
+                .await
+                .assert_status(StatusCode::NO_CONTENT);
+        }
+        let (id, _) = t.enrol_totp().await;
+        t.set_policy(
+            vec![
+                totp_factor(&id),
+                phrase_factor("p1", &RecoveryPhrase::generate()),
+            ],
+            1,
+        )
+        .await;
+        t.server
+            .delete(&url(&owner_id, &id))
+            .authorization_bearer(&t.token)
+            .await
+            .assert_status(StatusCode::CONFLICT);
+
+        // One never dropped by the client goes by itself after a day, and the
+        // named one stays however old it is.
+        let (lost, _) = t.enrol_totp().await;
+        sqlx::query("UPDATE recovery_totp SET created_at = created_at - 90000")
+            .execute(&t.server.state().db)
+            .await
+            .unwrap();
+        t.enrol_totp().await;
+        let held: Vec<String> = sqlx::query_scalar("SELECT factor_id FROM recovery_totp")
+            .fetch_all(&t.server.state().db)
+            .await
+            .unwrap();
+        assert!(held.contains(&id) && !held.contains(&lost), "{held:?}");
+        assert_eq!(held.len(), 2);
     }
 
     #[tokio::test]
