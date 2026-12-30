@@ -1083,15 +1083,6 @@ fn recovery_policy_vector() {
     assert_eq!(shuffled.to_signing_bytes(), policy.to_signing_bytes());
 }
 
-fn totp(id: &str) -> Factor {
-    Factor {
-        factor_id: id.into(),
-        kind: FactorKind::Totp,
-        admin_hub: None,
-        public_data: vec![],
-    }
-}
-
 fn admin(id: &str, hub: &str) -> Factor {
     Factor {
         factor_id: id.into(),
@@ -1102,18 +1093,51 @@ fn admin(id: &str, hub: &str) -> Factor {
 }
 
 #[test]
-fn a_policy_is_refused_when_it_is_weak() {
+fn the_shared_policy_rules_hold() {
+    let cases = doc()["vectors"]["recovery_policy_rules"]["cases"]
+        .as_array()
+        .unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let mut p = recovery_policy();
+        p.threshold = case["threshold"].as_u64().unwrap() as u32;
+        p.wait_seconds = 86_400;
+        p.factors = case["factors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| Factor {
+                factor_id: r(&f["factor_id"]),
+                kind: serde_json::from_value(f["kind"].clone()).unwrap(),
+                admin_hub: f.get("admin_hub").map(r),
+                public_data: strings(&f["public_data"]),
+            })
+            .collect();
+        assert_eq!(p.validate().is_ok(), case["valid"] == true, "{name}");
+        if case["valid"] == true {
+            assert_eq!(
+                p.hub_alone().map(|h| h.url.as_str()),
+                case["hub_alone"].as_str(),
+                "{name}"
+            );
+            assert_eq!(p.locks_when_all_proven(), case["locks"] == true, "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_policy_is_refused_when_it_is_malformed() {
     let good = recovery_policy();
     let phrase = good.factors[0].clone();
-    let hub_a = fixture("hub_a_pub");
 
-    let mut one = good.clone();
-    one.factors.truncate(1);
-    assert!(one.validate().is_err());
+    let mut none = good.clone();
+    none.factors.clear();
+    assert!(none.validate().is_err());
 
-    let mut k1 = good.clone();
-    k1.threshold = 1;
-    assert!(k1.validate().is_err());
+    let mut k0 = good.clone();
+    k0.threshold = 0;
+    assert!(k0.validate().is_err());
 
     let mut k_over = good.clone();
     k_over.threshold = 4;
@@ -1126,41 +1150,6 @@ fn a_policy_is_refused_when_it_is_weak() {
     let mut dup = good.clone();
     dup.factors[1].factor_id = dup.factors[0].factor_id.clone();
     assert!(dup.validate().is_err());
-
-    let mut two_totp = good.clone();
-    two_totp.factors = vec![totp("t1"), totp("t2")];
-    assert!(two_totp.validate().is_err(), "two TOTPs reach K = 2 alone");
-
-    let mut totp_admin = good.clone();
-    totp_admin.factors = vec![totp("t1"), admin("a1", &hub_a)];
-    assert!(
-        totp_admin.validate().is_err(),
-        "a TOTP and an admin reach K = 2"
-    );
-
-    let mut admin_elsewhere = good.clone();
-    admin_elsewhere.factors = vec![phrase.clone(), admin("a1", &hub_a), totp("t1")];
-    admin_elsewhere.threshold = 3;
-    assert!(admin_elsewhere.validate().is_ok());
-    admin_elsewhere.threshold = 2;
-    assert!(
-        admin_elsewhere.validate().is_err(),
-        "hub A holds TOTP and its admin"
-    );
-
-    let mut two_admins = good.clone();
-    two_admins.factors = vec![
-        admin("a1", &hub_a),
-        admin("a2", &fixture("hub_b_pub")),
-        totp("t"),
-    ];
-    two_admins.threshold = 3;
-    assert!(
-        two_admins.validate().is_ok(),
-        "each hub reaches only 2 of its own, K stays above one hub"
-    );
-    two_admins.threshold = 2;
-    assert!(two_admins.validate().is_err());
 
     let mut stranger_admin = good.clone();
     stranger_admin.factors = vec![phrase.clone(), admin("a1", &fixture("friend_genesis_pub"))];

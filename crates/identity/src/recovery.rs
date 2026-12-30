@@ -174,16 +174,15 @@ impl RecoveryPolicy {
     }
 
     /// The rules every hub applies on PUT and every client before signing:
-    /// at least 2 factors, K in `2..=factors`, a wait of at least a day, well
-    /// formed factor data, and **no single home hub able to reach K alone**:
-    /// a hub produces by itself every TOTP attestation and its own admin
-    /// factor, so for each home hub those must stay below K.
+    /// at least 1 factor, K in `1..=factors`, a wait of at least a day and well
+    /// formed factor data. A policy one home hub could complete by itself is
+    /// valid, and the user is warned: see [`RecoveryPolicy::hub_alone`].
     pub fn validate(&self) -> Result<()> {
-        if self.factors.len() < 2 {
-            bail!("a policy needs at least 2 guardians");
+        if self.factors.is_empty() {
+            bail!("a policy needs at least 1 guardian");
         }
-        if self.threshold < 2 || self.threshold as usize > self.factors.len() {
-            bail!("the threshold must be between 2 and the number of guardians");
+        if self.threshold < 1 || self.threshold as usize > self.factors.len() {
+            bail!("the threshold must be between 1 and the number of guardians");
         }
         if self.wait_seconds < MIN_WAIT_SECONDS {
             bail!("the waiting period is at least one day");
@@ -204,28 +203,33 @@ impl RecoveryPolicy {
             }
             self.validate_factor(f)?;
         }
-        let totp = self
-            .factors
-            .iter()
-            .filter(|f| f.kind == FactorKind::Totp)
-            .count();
-        for hub in &self.home_hubs {
-            let own_admin = self
-                .factors
-                .iter()
-                .filter(|f| {
-                    f.kind == FactorKind::Admin
-                        && f.admin_hub.as_deref() == Some(hub.hub_pubkey.as_str())
-                })
-                .count();
-            if totp + own_admin >= self.threshold as usize {
-                bail!(
-                    "home hub {} could reach the threshold alone: add a recovery phrase, a passkey or a friend",
-                    hub.url
-                );
-            }
-        }
         Ok(())
+    }
+
+    /// The first home hub that could prove `needed` guardians by itself: a hub
+    /// produces every TOTP attestation and its own admin factors.
+    fn hub_proving(&self, needed: usize) -> Option<&PolicyHub> {
+        self.home_hubs.iter().find(|hub| {
+            let own = self.factors.iter().filter(|f| match f.kind {
+                FactorKind::Totp => true,
+                FactorKind::Admin => f.admin_hub.as_deref() == Some(hub.hub_pubkey.as_str()),
+                _ => false,
+            });
+            own.count() >= needed
+        })
+    }
+
+    /// The home hub whose operator could complete a recovery alone, if any.
+    /// Allowed, and what a client warns about before signing.
+    pub fn hub_alone(&self) -> Option<&PolicyHub> {
+        self.hub_proving(self.threshold as usize)
+    }
+
+    /// Whether a recovery that proves every guardian can no longer be
+    /// cancelled. Not with a single guardian, nor when one hub could prove them
+    /// all: the cancel is then the only thing that stops a theft.
+    pub fn locks_when_all_proven(&self) -> bool {
+        self.factors.len() >= 2 && self.hub_proving(self.factors.len()).is_none()
     }
 
     fn validate_factor(&self, f: &Factor) -> Result<()> {

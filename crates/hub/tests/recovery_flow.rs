@@ -721,6 +721,39 @@ async fn a_request_that_proves_every_guardian_is_locked_against_cancel_transfer_
 }
 
 #[tokio::test]
+async fn one_guardian_is_enough_and_the_owner_can_cancel_to_the_end() {
+    let t = one_hub(1, 1).await;
+    let cancel_url = format!("/identity/{}/recovery/cancel", t.owner.id);
+
+    // Proven, waited for and vouched: still stopped by the owner, and what it
+    // had gathered no longer moves the chain.
+    let thief = Claimant::new();
+    let (stolen, _) = t.open(&thief, "stolen").await;
+    assert_eq!(t.prove(&stolen, 0).await["locked"], false);
+    t.tick_after_wait().await;
+    let vouched = t.view("stolen").await;
+    assert!(!vouched["vouch"].is_null());
+    t.server
+        .post(&cancel_url)
+        .json(&cancel(&t.owner, &stolen.request_hash().unwrap()))
+        .await
+        .assert_status_ok();
+    t.post_chain(&t.recovery_record(&thief, &vouched))
+        .await
+        .assert_status(StatusCode::CONFLICT);
+
+    // Left alone, it completes.
+    let me = Claimant::new();
+    let (req, _) = t.open(&me, "mine").await;
+    t.prove(&req, 0).await;
+    t.tick_after_wait().await;
+    let view = t.view("mine").await;
+    t.post_chain(&t.recovery_record(&me, &view))
+        .await
+        .assert_status_ok();
+}
+
+#[tokio::test]
 async fn the_first_recovery_to_complete_wins_and_voids_the_other() {
     let t = one_hub(3, 2).await;
     let (first, second) = (Claimant::new(), Claimant::new());
@@ -1462,6 +1495,10 @@ mod factors {
     const RP: &str = "hub-a.test";
 
     fn code_for(secret_b32: &str) -> String {
+        code_at(secret_b32, unix_timestamp())
+    }
+
+    fn code_at(secret_b32: &str, at: i64) -> String {
         TOTP::new(
             Algorithm::SHA1,
             6,
@@ -1472,8 +1509,7 @@ mod factors {
             "t".to_string(),
         )
         .unwrap()
-        .generate_current()
-        .unwrap()
+        .generate(at as u64)
     }
 
     /// A hub that is the identity's only home hub, with no policy yet.
@@ -1818,42 +1854,52 @@ mod factors {
             .await
             .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
 
-        // Two authenticator apps with K = 2 let one hub reach K alone.
+        // One hub could prove two authenticators by itself: the user's choice,
+        // warned about by the client and taken here.
         let (a, _) = t.enrol_totp().await;
         let (b, _) = t.enrol_totp().await;
-        let both = policy(
-            &t.owner,
-            &[(HUB_URL, &t.hub_key)],
-            vec![totp_factor(&a), totp_factor(&b), other.clone()],
-            2,
-            1,
-        );
-        let resp = t.server.put(&url).json(&both).await;
-        resp.assert_status(StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(resp.text().contains("could reach the threshold alone"));
+        t.set_policy(vec![totp_factor(&a), totp_factor(&b), other], 2)
+            .await;
+    }
 
-        // A TOTP plus any admin of the same hub too.
+    /// Whoever runs the hub could prove all of these: proven or not, the owner
+    /// can cancel until the recovery is on the chain.
+    #[tokio::test]
+    async fn guardians_one_hub_could_prove_alone_never_lock_the_request() {
+        let mut t = bare_hub().await;
+        let (totp_id, secret) = t.enrol_totp().await;
         let admin = Factor {
             factor_id: "admin-1".into(),
             kind: FactorKind::Admin,
             admin_hub: Some(t.hub_key.clone()),
             public_data: vec![],
         };
-        let admin_and_totp = policy(
-            &t.owner,
-            &[(HUB_URL, &t.hub_key)],
-            vec![totp_factor(&a), admin.clone(), other.clone()],
-            2,
-            1,
-        );
-        t.server
-            .put(&url)
-            .json(&admin_and_totp)
-            .await
-            .assert_status(StatusCode::UNPROCESSABLE_ENTITY);
+        t.set_policy(vec![totp_factor(&totp_id), admin], 2).await;
 
-        // With a user-held factor to spare it is accepted.
-        t.set_policy(vec![totp_factor(&a), admin, other], 3).await;
+        let claimant = Claimant::new();
+        let (req, _) = t.open(&claimant, "req-1").await;
+        let hash = req.request_hash().unwrap();
+        // The code of the enrolment's own step is spent, the next one is not.
+        let next = code_at(&secret, unix_timestamp() + 30);
+        t.send_code(&claimant, "req-1", &totp_id, &next)
+            .await
+            .assert_status_ok();
+        t.server
+            .post(&format!("/admin/identity-recovery/{hash}/decision"))
+            .authorization_bearer(&t.token)
+            .json(&json!({ "factor_id": "admin-1", "decision": "approve" }))
+            .await
+            .assert_status_ok();
+        let view = t.view("req-1").await;
+        assert_eq!(view["proven_factor_ids"].as_array().unwrap().len(), 2);
+        assert_eq!(view["locked"], false);
+
+        t.server
+            .post(&format!("/identity/{}/recovery/cancel", t.owner.id))
+            .json(&cancel(&t.owner, &hash))
+            .await
+            .assert_status_ok();
+        assert_eq!(t.view("req-1").await["state"], "cancelled");
     }
 
     struct Friend {
@@ -2748,6 +2794,26 @@ mod way_back {
         };
         let (_, record) = recover(&mine, "mine").await;
         assert_eq!(head(&mine).await, record.hash().unwrap());
+    }
+
+    /// The lone guardian of the policy from before the change opens the same
+    /// door it always did, and the owner can still close it.
+    #[tokio::test]
+    async fn a_way_back_with_one_guardian_works_and_can_be_cancelled() {
+        let t = one_hub(1, 1).await;
+        let later = change_everything(&t).await;
+        let (req, opened) = t.open(&Claimant::new(), "stolen").await;
+        assert_eq!(opened["earlier"], true);
+        assert_eq!(t.prove(&req, 0).await["locked"], false);
+        t.server
+            .post(&format!("/identity/{}/recovery/cancel", t.owner.id))
+            .json(&cancel(&later.owner, &req.request_hash().unwrap()))
+            .await
+            .assert_status_ok();
+        assert_eq!(t.view("stolen").await["state"], "cancelled");
+
+        let (_, record) = recover(&t, "mine").await;
+        assert_eq!(head(&t).await, record.hash().unwrap());
     }
 
     #[tokio::test]

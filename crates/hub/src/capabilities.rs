@@ -352,7 +352,7 @@ pub const CAPABILITIES: &[&str] = &[
     // Recovery by guardians (identity-recovery-guardians.md): the signed
     // policy at `/identity/{id}/recovery-policy`, recovery requests opened at
     // any home hub and forwarded between them, factor proofs, the master's
-    // cancel (refused once every guardian is proven), the vouch the running
+    // cancel (refused once a request locks), the vouch the running
     // hub signs when the wait ends, and the phrase lookup.
     "recovery.guardians",
     // A passkey guardian is registered at this hub on the page it serves at
@@ -363,6 +363,9 @@ pub const CAPABILITIES: &[&str] = &[
     "recovery.passkey.lookup",
     // An authenticator-app guardian: enrolled here, the secret copied to every
     // home hub, checked at the hub running the recovery.
+    // A policy may have one guardian and a threshold of one, and may be one that
+    // a single home hub could complete. An older hub answers 422 to it.
+    "recovery.simple",
     "recovery.totp",
     // `PUT /roles/order` reorders every role below the caller in one call.
     // Without it a client renumbers roles with one PATCH each, which can

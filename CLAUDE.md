@@ -360,7 +360,9 @@ home hubs before its clock starts, and its worker (30 s pass) signs the `Recover
 once K factors are proven, the wait has elapsed and head and policy are unchanged. A proof,
 a cancel and the lock travel hub to hub (`/federation/recovery/...`); a hub that already
 holds one forwards nothing, which ends the exchange. When every factor is proven the request
-is *locked*: that hub refuses its cancel, a transfer and a new policy. A new head voids every
+is *locked*: that hub refuses its cancel, a transfer and a new policy. One guardian is a valid
+policy, and so is one a single hub could complete: those never lock
+(`RecoveryPolicy::locks_when_all_proven`), because the cancel is then what stops a theft. A new head voids every
 other open request, and a recovery also deletes the identity's certs and sessions. The
 worker's `tick` takes `now`, so tests do not wait a day.
 
